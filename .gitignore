@@ -1,0 +1,15 @@
+# XcodeGen owns the generated project.
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+build/
+*.ipa
+*.dSYM*
+*.xcresult
+*.xcuserstate
+xcuserdata/
+.DS_Store
+Thumbs.db
+.checks/
+.delivery/
+LumenRaw-*.json

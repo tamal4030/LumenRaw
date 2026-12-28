@@ -1,0 +1,93 @@
+name: Build unsigned LumenRaw IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Build configuration
+        type: choice
+        options: [Release, Debug]
+        default: Release
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    env:
+      CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify the Apple toolchain
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          xcodebuild -showsdks
+          xcrun swiftc --version
+          [[ "$(uname -m)" == arm64 ]]
+          [[ "$(xcodebuild -version)" == "Xcode 27."* ]]
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 27.* ]]
+
+      - name: Generate project
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          plutil -lint App/Info.plist
+          xcodegen generate --spec project.yml
+
+      - name: Run host checks
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx swiftc -swift-version 6 -warnings-as-errors \
+            Diagnostics/Measurements.swift Export/HEIFInspector.swift Tests/ProbeChecks.swift \
+            -o "$RUNNER_TEMP/ProbeChecks"
+          "$RUNNER_TEMP/ProbeChecks"
+
+      - name: Build unsigned arm64 device application
+        run: |
+          set -euo pipefail
+          xcodebuild -project LumenRaw.xcodeproj -scheme LumenRaw \
+            -configuration "$CONFIGURATION" -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Validate bundle and package Payload
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/DerivedData/Build/Products/$CONFIGURATION-iphoneos/LumenRaw.app"
+          plutil -lint "$app/Info.plist"
+          [[ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" == com.lumenraw.app ]]
+          [[ "$(plutil -extract MinimumOSVersion raw "$app/Info.plist")" == 27.0 ]]
+          [[ -x "$app/LumenRaw" && -f "$app/Assets.car" ]]
+          [[ ! -e "$app/embedded.mobileprovision" && ! -e "$app/_CodeSignature" ]]
+          xcrun lipo "$app/LumenRaw" -verify_arch arm64
+          mkdir -p build/Payload
+          ditto "$app" build/Payload/LumenRaw.app
+          cd build
+          zip -q -r -y LumenRaw.ipa Payload
+          unzip -tq LumenRaw.ipa
+          unzip -Z1 LumenRaw.ipa > entries.txt
+          grep -Fx 'Payload/LumenRaw.app/LumenRaw' entries.txt
+          shasum -a 256 LumenRaw.ipa
+
+      - name: Publish unsigned IPA
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/LumenRaw.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
