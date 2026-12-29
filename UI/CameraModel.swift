@@ -369,6 +369,7 @@ final class CameraModel {
                 let fix = geotag ? sensors.position : nil
                 let still = try await engine.take(plan, controls: controls, orientation: rotation.isMultiple(of: 2) ? FinderGeometry.exif(rotation) : sensors.orientation, location: fix)
                 let delivered = try await exporter.save(still, into: album)
+                await engine.flushPreview()
                 statusTask?.cancel()
                 status = still.shot.plan.deliveryNotice(delivered)
                 if let status {
@@ -516,6 +517,7 @@ extension CameraModel {
                 if save {
                     let image = try await CheckpointStore.shared.recover()
                     try await exporter.saveLong(image,into: album)
+                    await engine.flushPreview()
                     Task { await refresh() }
                 }
                 await CheckpointStore.shared.clear()
@@ -585,6 +587,7 @@ extension CameraModel {
                 backgroundSave()
                 do {
                     try await exporter.saveLong(image,into: album)
+                    await engine.flushPreview()
                     await CheckpointStore.shared.clear()
                     Task { await refresh() }
                 } catch {
@@ -618,7 +621,8 @@ extension CameraModel {
 final class ExposurePower {
     private var screen: UIScreen?
     var isActive: Bool { screen != nil }
-    private var brightness: CGFloat?
+    private var startBrightness: CGFloat = 0
+    private var target: CGFloat = 0
     private var dimmed = false
     private var battery = false
 
@@ -627,27 +631,54 @@ final class ExposurePower {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive }) else { return }
         screen = scene.screen
-        brightness = scene.screen.brightness
+        startBrightness = scene.screen.brightness
+        target = startBrightness
         battery = UIDevice.current.isBatteryMonitoringEnabled
         UIDevice.current.isBatteryMonitoringEnabled = true
         UIApplication.shared.isIdleTimerDisabled = true
     }
     func dim() {
-        guard let screen, !dimmed, screen.brightness > 0.05 else { return }
-        brightness = screen.brightness
-        screen.brightness = 0.05
+        guard let screen, !dimmed else { return }
+        target = screen.brightness
+        screen.brightness = min(target,0.01)
         dimmed = true
     }
-    @discardableResult func restore() -> Bool {
-        guard let screen, let brightness else { return false }
-        if dimmed { screen.brightness = brightness }
+
+    // Write immediately, including from resignation and termination handlers.
+    // Keep an immutable copy for delayed readback even after the UI has reset.
+    private func restoreScreen() -> (@MainActor () -> Bool)? {
+        guard let screen else { return nil }
+        let start = startBrightness
+        let target = self.target
+        let low = screen.brightness
+        let check = dimmed
+        if check { screen.brightness = target }
         dimmed = false
-        let restored = abs(screen.brightness-brightness) < 0.01
-        LogStore.shared.notice("Brightness restore target=\(brightness) actual=\(screen.brightness) matched=\(restored)")
         self.screen = nil
-        self.brightness = nil
         UIApplication.shared.isIdleTimerDisabled = false
         UIDevice.current.isBatteryMonitoringEnabled = battery
-        return restored
+        guard check else { return nil }
+        return {
+            let actual = screen.brightness
+            let restored = abs(actual-target) <= 0.06 ||
+                (target <= 0.15 && actual >= min(target,0.04) && actual > low)
+            LogStore.shared.notice("Brightness start=\(start) dimmed=\(low) target=\(target) actual=\(actual) matched=\(restored)")
+            return restored
+        }
+    }
+
+    func restore(onReadback: (@MainActor (Bool) -> Void)? = nil) {
+        guard let readback = restoreScreen() else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            let restored = readback()
+            onReadback?(restored)
+        }
+    }
+
+    func restoreAndVerify() async -> Bool {
+        guard let readback = restoreScreen() else { return false }
+        try? await Task.sleep(for: .milliseconds(150))
+        return readback()
     }
 }

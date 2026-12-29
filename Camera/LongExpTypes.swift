@@ -35,6 +35,45 @@ struct LongSettings: Sendable {
         return longRun || seconds >= 30 ? 15 : 30
     }
 
+    // Incremental allocations only. The live footprint includes the session,
+    // preview and driver. Export starts after the blend state has been released.
+    var captureBytes: Int {
+        let pixels = PixelSize.gate.pixels
+        let frame = pixels * (raw ? 4+2 : 16) // linear texture + RAW upload
+        let states: Int
+        switch style {
+        case .lightTrails: states = 16+8+16+8
+        case .motionSmooth: states = 16+16
+        case .lowLightBulb: states = 4+4+4+4 // hi, lo, weights, peak sensor code
+        }
+        let blend = pixels * (calibration ? 5*4+4 : states+16) // train + hot or state + snapshot
+        var registration = 0
+        if !raw && !tripod && !calibration {
+            for i in 1...5 {
+                let div = 1 << i
+                registration += (4032/div) * ((3024+div-1)/div) * 2 * 2
+            }
+        }
+        // Reserve the largest RAW bracket plus per-photo DNG inspection.
+        let photos = raw ? pixels * (2*bracketLimit + 2) : 0
+        return frame + blend + registration + photos + 16*1024*1024
+    }
+
+    var bracketLimit: Int { calibration ? 5 : (seconds == 0 ? 1 : min(8,seconds)) }
+
+    func fitsMemory(footprint: UInt64, available: Int) -> Bool {
+        let delta = captureBytes
+        let limit = 1450*1024*1024
+        return delta <= limit && available >= delta + 400*1024*1024 &&
+            footprint <= UInt64(limit-delta)
+    }
+
+    static func matchesISO(_ measured: Double, target: Double) -> Bool {
+        if target == 35 { return (32...40).contains(measured) }
+        // EXIF sensitivity is rounded to a nominal one-third stop.
+        return target > 0 && abs(log2(measured/target)) <= 1.0/6.0 + 0.01
+    }
+
     func suggestsDark(_ reading: Reading, controls: Controls, elevated: Bool) -> Bool {
         guard raw && (seconds == 0 || seconds >= 15) else { return false }
         let iso = controls.iso ?? reading.iso

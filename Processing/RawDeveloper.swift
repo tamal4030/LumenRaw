@@ -68,7 +68,7 @@ func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: MTLTextur
                 let red = profile.redSite
                 let rgb = SIMD3(site(red), (site(red ^ 1) + site(red ^ 2)) * 0.5, site(red ^ 3))
                 let linear = profile.transform * (rgb * profile.gains)
-                values.append(SIMD4(simd_max(linear, .zero), 1))
+                values.append(SIMD4(linear, 1))
             }
         }
         log.notice("DNG cell estimate linear P3 min/median/max \(try SensorSamples.linearStats(values))")
@@ -79,7 +79,6 @@ func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: MTLTextur
 struct RawDeveloper: StillDeveloping {
     let device: MTLDevice
     private let queue: MTLCommandQueue
-    private let green: MTLComputePipelineState
     private let color: MTLComputePipelineState
 
     init(_ device: MTLDevice) throws {
@@ -87,7 +86,6 @@ struct RawDeveloper: StillDeveloping {
         guard let queue = device.makeCommandQueue() else { throw CameraFailure("Metal is busy.") }
         self.device = device
         self.queue = queue
-        green = try cache.pipeline("directionalGreen")
         color = try cache.pipeline("developBayer")
     }
 
@@ -101,13 +99,17 @@ struct RawDeveloper: StillDeveloping {
     }
 
     func develop(_ still: CapturedStill, report: (LinearP3Stats) -> Void) throws -> CGImage {
+        try autoreleasepool { try render(still, report: report) }
+    }
+
+    private func render(_ still: CapturedStill, report: (LinearP3Stats) -> Void) throws -> CGImage {
         let size = PixelSize.gate
         let crop = still.shot.plan.ratio.crop(size)
         func texture(_ format: MTLPixelFormat, _ dimensions: PixelSize) throws -> MTLTexture {
             guard max(dimensions.width, dimensions.height) <= 16384 else { throw CameraFailure("Texture too large.") }
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: dimensions.width,
                                                                height: dimensions.height, mipmapped: false)
-            desc.storageMode = format == .r32Float ? .private : .shared
+            desc.storageMode = .shared
             desc.usage = format == .r16Uint ? .shaderRead : [.shaderRead, .shaderWrite]
             guard let result = device.makeTexture(descriptor: desc) else { throw CameraFailure("RAW allocation failed.") }
             return result
@@ -119,7 +121,6 @@ struct RawDeveloper: StillDeveloping {
             }
             return try inspect(buffer, dng: NativeDNG(bytes), shot: still.shot, raw: raw)
         }
-        let greens = try texture(.r32Float, size)
         let result = try texture(.rgba16Unorm, crop.size)
         let count = ((crop.size.width + 14) / 15) * ((crop.size.height + 14) / 15)
         guard let samples = device.makeBuffer(length: count * MemoryLayout<SIMD4<Float>>.stride,
@@ -127,20 +128,15 @@ struct RawDeveloper: StillDeveloping {
             throw CameraFailure("Cannot allocate linear RGB samples.")
         }
         guard let command = queue.makeCommandBuffer() else { throw CameraFailure("Metal is busy.") }
-        for (pipeline, target) in [(green, greens), (color, result)] {
-            guard let encoder = command.makeComputeCommandEncoder() else { throw CameraFailure("Metal encoder unavailable.") }
-            encoder.setComputePipelineState(pipeline)
-            encoder.setTexture(raw, index: 0)
-            encoder.setTexture(greens, index: 1)
-            if target === result {
-                encoder.setTexture(result, index: 2)
-                encoder.setBuffer(samples, offset: 0, index: 1)
-            }
-            encoder.setBytes(&constants, length: MemoryLayout<Calibration>.stride, index: 0)
-            encoder.dispatchThreads(MTLSize(width: target.width, height: target.height, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-            encoder.endEncoding()
-        }
+        guard let encoder = command.makeComputeCommandEncoder() else { throw CameraFailure("Metal encoder unavailable.") }
+        encoder.setComputePipelineState(color)
+        encoder.setTexture(raw, index: 0)
+        encoder.setTexture(result, index: 1)
+        encoder.setBuffer(samples, offset: 0, index: 1)
+        encoder.setBytes(&constants, length: MemoryLayout<Calibration>.stride, index: 0)
+        encoder.dispatchThreads(MTLSize(width: result.width, height: result.height, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed, let space = CGColorSpace(name: CGColorSpace.displayP3) else {

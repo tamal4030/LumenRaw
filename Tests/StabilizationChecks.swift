@@ -86,7 +86,7 @@ enum StabilizationChecks {
             precondition(c.gains == SIMD3(2, 1, 4) && c.redSite == bayer.redSite)
             for site in 0..<4 {
                 let black = UInt16(c.black[site])
-                precondition(c.normalized(black - 1, site: site, scale: 1) == 0)
+                precondition(c.normalized(black - 1, site: site, scale: 1) < 0)
                 precondition(c.normalized(black * 4, site: site, scale: scaled.factor) == 0)
                 precondition(c.normalized(1088, site: site, scale: 1) == 1)
                 let middle = (black + 1088) / 2

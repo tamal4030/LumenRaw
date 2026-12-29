@@ -4,10 +4,11 @@ import ImageIO
 import os
 import simd
 
-private struct ResolveParams {
+struct ResolveParams {
     var flags: SIMD4<UInt32>
     var gains = SIMD4<Float>(repeating: 1)
     var matrix = matrix_identity_float3x3
+    var limits = SIMD4<Float>.zero
 }
 
 private final class OwnedMTLTexture: @unchecked Sendable {
@@ -110,7 +111,8 @@ final class MetalComputeEngine: @unchecked Sendable {
               let queue = device.makeCommandQueue(maxCommandBufferCount: 2),
               CVMetalTextureCacheCreate(nil,nil,device,nil,&textureCache) == kCVReturnSuccess,
               let textureCache else { throw failure }
-        guard MemoryLayout<ResolveParams>.stride == 80,
+        guard MemoryLayout<ResolveParams>.stride == 96,
+              MemoryLayout<ResolveParams>.offset(of: \.limits) == 80,
               MemoryLayout<ResolveParams>.offset(of: \.matrix) == 32,
               MemoryLayout<simd_float3x3>.stride == 48,
               MemoryLayout<Calibration>.stride == 128,
@@ -156,7 +158,7 @@ final class MetalComputeEngine: @unchecked Sendable {
             switch opt.style {
             case .lightTrails: formats = [.rgba32Float,.rg32Float,.rgba32Float,.rg32Float]
             case .motionSmooth: formats = [.rgba32Float,.rgba32Float]
-            case .lowLightBulb: formats = opt.raw ? [.r32Float,.r32Float,.r32Float] : [.rgba32Float,.rgba32Float]
+            case .lowLightBulb: formats = opt.raw ? [.r32Float,.r32Float,.r32Float,.r32Float] : [.rgba32Float,.rgba32Float]
             }
         }
         // Store each logical RG32 pair as adjacent R32 texels. This preserves
@@ -268,12 +270,19 @@ final class MetalComputeEngine: @unchecked Sendable {
             throw CameraFailure("Missing RAW Bulb frame.")
         }
         let c = try inspect(buffer,dng: NativeDNG(bytes),shot: still.shot,raw: sensor)
+        let exif = still.photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue
+        let seconds = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue
         if run.options.diagnostic {
-            let exif = still.photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
             run.control.observedRAW(code: CVPixelBufferGetPixelFormatType(buffer),
-                iso: (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue,
-                seconds: (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue, scale: c.gains.w)
+                                    iso: iso, seconds: seconds, scale: c.gains.w)
         }
+        guard let iso, let seconds, abs(seconds-1) <= 0.02,
+              LongSettings.matchesISO(iso,target: run.shot.reading.iso) else {
+            throw CameraFailure("Bulb frame \(count+1) EXIF mismatch. Expected 1 s ISO \(run.shot.reading.iso), got \(seconds ?? 0) s ISO \(iso ?? 0).")
+        }
+        LogStore.shared.notice("Bulb frame \(count+1) EXIF S=\(seconds)s ISO=\(iso)")
+        resolve.limits = c.limits
         resolve.gains = c.gains
         resolve.matrix = c.transform
         resolve.flags.w = c.geometry.z

@@ -149,13 +149,15 @@ enum Phase12Checks {
                 try shaders(device, profile, layout, storage, edge: true)
             }
         }
-        if device != nil { print("PASS  Both production Metal kernels, padded Bayer sky patches") }
+        if device != nil { print("PASS  Production Metal MHC kernel, padded Bayer sky patches") }
     }
 
     static func shaders(_ device: MTLDevice, _ profile: BayerCalibration,
                         _ layout: SensorLayout, _ storage: [UInt16], edge: Bool = false,
                         scale: Float = 1, look: ZeroProcessLook = .flat, ramp: Bool = false) throws {
+        let common = try String(contentsOfFile: "Metal/BayerPipeline.h", encoding: .utf8)
         let source = try String(contentsOfFile: "Metal/Demosaic.metal", encoding: .utf8)
+            .replacingOccurrences(of: "#include \"BayerPipeline.h\"", with: common)
         let library = try device.makeLibrary(source: source, options: nil)
         let queue = device.makeCommandQueue()!
         let command = queue.makeCommandBuffer()!
@@ -168,7 +170,7 @@ enum Phase12Checks {
             desc.usage = [.shaderRead, .shaderWrite]
             return device.makeTexture(descriptor: desc)!
         }
-        let raw = texture(.r16Uint), green = texture(.r32Float), output = texture(.rgba16Unorm)
+        let raw = texture(.r16Uint), output = texture(.rgba16Unorm)
         storage.withUnsafeBufferPointer {
             raw.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress! + layout.offset,
                         bytesPerRow: layout.stride * 2)
@@ -177,18 +179,15 @@ enum Phase12Checks {
         var data = profile.constants(crop: crop, scale: scale, look: look)
         let count = ((size.width + 14) / 15) * ((size.height + 14) / 15)
         let samples = device.makeBuffer(length: count * 16, options: .storageModeShared)!
-        for name in ["directionalGreen", "developBayer"] {
-            let pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
-            let encoder = command.makeComputeCommandEncoder()!
-            encoder.setComputePipelineState(pipeline)
-            encoder.setTexture(raw, index: 0)
-            encoder.setTexture(green, index: 1)
-            encoder.setTexture(output, index: 2)
-            encoder.setBuffer(samples, offset: 0, index: 1)
-            encoder.setBytes(&data, length: MemoryLayout<Calibration>.stride, index: 0)
-            encoder.dispatchThreads(region.size, threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 1))
-            encoder.endEncoding()
-        }
+        let pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "developBayer")!)
+        let encoder = command.makeComputeCommandEncoder()!
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(raw, index: 0)
+        encoder.setTexture(output, index: 1)
+        encoder.setBuffer(samples, offset: 0, index: 1)
+        encoder.setBytes(&data, length: MemoryLayout<Calibration>.stride, index: 0)
+        encoder.dispatchThreads(region.size, threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 1))
+        encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()
         precondition(command.status == .completed)

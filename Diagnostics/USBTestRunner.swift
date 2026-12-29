@@ -19,6 +19,7 @@ private struct USBStep: Encodable {
     var status = "pass"
     var seconds = 0.0
     var peakFootprintMB = 0.0
+    var idleFootprintMB: Double?
     var thermal = SystemSnapshot.thermalStateName
     var frames = 0
     var settleMS: Double?
@@ -165,6 +166,18 @@ actor USBTestRunner {
         catch { current.errors.append(error.localizedDescription) }
         monitor.cancel()
         await monitor.value
+        if ["wide_flat","ultra_natural","trails","smooth","bulb_auto","bulb_iso35","pro_recovery"].contains(name) {
+            await engine.flushPreview()
+            // Let completed command handlers and ImageIO release their last references.
+            for _ in 0..<10 {
+                try await Task.sleep(for: .milliseconds(50))
+                if LRProcessFootprint() < 300_000_000 { break }
+            }
+            let idle = Double(LRProcessFootprint()) / 1_000_000
+            current.idleFootprintMB = idle
+            LogStore.shared.notice("USB \(name) idle footprint=\(idle) MB")
+            if idle >= 300 { current.errors.append("Idle footprint remains at or above 300 MB.") }
+        }
         current.peakFootprintMB = Double(peak.withLock { max($0, LRProcessFootprint()) }) / 1_000_000
         current.seconds = ProcessInfo.processInfo.systemUptime - start
         current.thermal = SystemSnapshot.thermalStateName
@@ -222,10 +235,13 @@ actor USBTestRunner {
         }
         power.dim()
         try await Task.sleep(for: .seconds(3))
-        return power.restore()
+        return await power.restoreAndVerify()
     }
 
     private func smoke() async throws {
+        try await step("highlight_neutrality") {
+            current.ramp = try autoreleasepool { try USBInspection.neutrality() }
+        }
         try await step("wide_raw") {
             try await switchTo(.wide)
             let still = try await engine.take(CapturePlan(), controls: Controls(), orientation: 1, location: nil)
@@ -237,13 +253,14 @@ actor USBTestRunner {
             try await render(source, .heic, .natural)
             naturalPeak = current.linearP3?.peak
             naturalWhite = current.image?.whiteFraction
-            current.ramp = try USBInspection.highlightRamp()
+            current.ramp = try autoreleasepool { try USBInspection.highlightRamp() }
         }
         try await step("wide_tiff") {
             guard let source else { throw CameraFailure("Wide source unavailable.") }
             try await render(source, .tiff, .natural)
         }
         try await step("wide_flat") {
+            defer { self.source = nil }
             guard let source else { throw CameraFailure("Wide source unavailable.") }
             try await render(source, .heic, .flat)
             guard let naturalPeak, let flat = current.linearP3?.peak,
@@ -254,7 +271,6 @@ actor USBTestRunner {
                 current.errors.append("Natural produced excess near-white pixels compared with Flat.")
             }
         }
-        source = nil
         try await step("ultra_natural") {
             try await switchTo(.ultraWide)
             let still = try await engine.take(CapturePlan(lens: .ultraWide, format: .heic), controls: Controls(),
@@ -268,7 +284,7 @@ actor USBTestRunner {
         try await step("trails") { try await long(.lightTrails) }
         try await step("smooth") {
             try await long(.motionSmooth)
-            current.linearBlendMean = try USBInspection.verifyBlend()
+            current.linearBlendMean = try autoreleasepool { try USBInspection.verifyBlend() }
         }
         try await step("bulb_auto") { try await long(.lowLightBulb) }
         try await step("bulb_iso35") { try await long(.lowLightBulb, iso: 35) }
@@ -276,6 +292,10 @@ actor USBTestRunner {
         try await step("pro_recovery") {
             let still = try await engine.take(CapturePlan(format: .heic), controls: Controls(), orientation: 1, location: nil)
             try await render(still, .heic, .natural)
+            guard still.shot.reading.seconds < 0.2, let measured = current.image?.exposureSeconds,
+                  measured > 0, measured < 0.2 else {
+                throw CameraFailure("PRO retained the Bulb exposure.")
+            }
         }
     }
 
@@ -320,7 +340,9 @@ actor USBTestRunner {
             current.frames = control.progress.count
         }
         let controls = Controls(iso: iso)
-        try await engine.apply(controls)
+        // Pass ISO directly to the bracket. Applying ISO-only controls here
+        // would start PRO companion metering just before the capture.
+        if !options.raw { try await engine.apply(controls) }
         guard let image = try await engine.exposeLong(plan: CapturePlan(format: .heic), controls: controls,
             orientation: 1, location: nil, options: options, control: control, fixed: nil) else {
             throw CameraFailure("No integrated exposure delivered.")
@@ -330,10 +352,12 @@ actor USBTestRunner {
         if metrics.outOfBuffers != 0 { current.errors.append("Camera buffer starvation.") }
         if options.raw {
             if metrics.observedFormat != "bgg4" || image.frames != 3 ||
-                metrics.measuredFrames != 3 || abs(metrics.measuredSeconds - 3) > 0.06 {
+                metrics.wordToDNG != 0.25 || metrics.measuredFrames != 3 ||
+                !metrics.frameSeconds.allSatisfy({ abs($0-1) <= 0.02 }) || abs(metrics.measuredSeconds - 3) > 0.06 {
                 current.errors.append("Expected three one-second 14-bit Wide Bayer frames.")
             }
-            if let iso, abs((metrics.measuredISO ?? 0) - iso) > 1 {
+            let target = iso ?? image.shot.reading.iso
+            if metrics.frameISO.count != 3 || !metrics.frameISO.allSatisfy({ LongSettings.matchesISO($0,target: target) }) {
                 current.errors.append("RAW EXIF does not confirm the requested ISO.")
             }
         } else if image.frames < Int(Double(metrics.fps)*2.7) {
@@ -342,7 +366,7 @@ actor USBTestRunner {
         if style != .motionSmooth && abs(image.effective - 3) > 0.30 {
             current.errors.append("Integrated shutter time outside 10% tolerance.")
         }
-        let stats = try USBInspection.linear(image)
+        let stats = try autoreleasepool { try USBInspection.linear(image) }
         if style == .motionSmooth, stats.peak > 16 || stats.minimum.contains(where: { $0 < -4 }) {
             current.errors.append("Unexpected linear blend range.")
         }

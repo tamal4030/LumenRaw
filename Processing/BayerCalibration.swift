@@ -155,7 +155,7 @@ struct BayerCalibration {
     }
 
     func normalized(_ word: UInt16, site: Int, scale: Float) -> Float {
-        max(0, (Float(word) * scale - black[site]) / (white - black[site]))
+        (Float(word) * scale - black[site]) / (white - black[site])
     }
 }
 
@@ -174,28 +174,41 @@ extension BayerCalibration {
         Float(min(0.012, 0.00075 * sqrt(max(1, iso / 100))))
     }
 
+    static func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
+        let t = min(1, max(0, (x-a)/(b-a)))
+        return t*t*(3-2*t)
+    }
+
+    static func naturalY(_ y: Float, toe: Float) -> Float {
+        let gain: Float = 0.64 + 0.36*smooth(0, min(0.015,max(0.010,4*toe)), y)
+            + 0.32*smooth(0.015,0.06,y)*(1-smooth(0.28,0.65,y))
+        if y <= 0.65 { return y*gain }
+        let span: Float = 1.263-0.65
+        let t = min(1,(y-0.65)/span)
+        return 1-(1-t)*(1-t)*(0.35+(0.70-span)*t)
+    }
+
     func renderPatch(_ raw: SIMD3<Float>, look: ZeroProcessLook = .flat) -> SIMD3<Float> {
-        let t = min(1, max(0, (raw.max() - (safeClip)) / (clip - safeClip)))
-        let clipped = t * t * (3 - 2 * t)
-        let rgb = raw * gains
-        let flat = (transform * rgb) / (white == 4095 ? clip : 1)
-        let y = simd_dot(flat, SIMD3(0.2289746, 0.6917385, 0.0792869))
-        let linear = flat * (1 - clipped) + SIMD3(repeating: y * clipped)
-        let light = max(0, y)
+        let rgb = transform * (raw * gains)
+        let light = simd_dot(rgb, SIMD3(0.2289746,0.6917385,0.0792869))
+        let sensor = Self.smooth(0.76*safeClip,0.99*safeClip,raw.max())
+        var keep = (1-0.99*sensor)*(1-Self.smooth(safeClip,clip,raw.max()))
+        keep *= 1-Self.smooth(0.54,0.91,light)
+        keep *= 1-Self.smooth(0.82,1.32,rgb.max())
+        let neutral = SIMD3(repeating: light)
+        let linear = (neutral+(rgb-neutral)*keep) / (white == 4095 ? clip : 1)
+        let y = simd_dot(linear, SIMD3(0.2289746,0.6917385,0.0792869))
+        guard y > 0 else { return .zero }
         let natural = look == .natural
-        let toe = 2.5 * Self.readNoise(100)
-        let u = min(1, max(0, (light - 0.22) / 0.58))
-        let gain: Float = 1 + 0.42 * (1 - u * u * (3 - 2 * u)) * light / (light + toe)
-        let lifted = light * gain
-        let mapped: Float = natural
-            ? (lifted > 0.65 ? 1 - 0.1225 / (lifted - 0.30) : lifted)
-            : min(1, light)
-        let saturation = (linear.max() - linear.min()) / max(linear.max(), 1e-7)
-        let vibrance: Float = natural ? 1 + 0.22 * max(0, 1 - saturation) : 1
-        let chroma = (linear - SIMD3(repeating: y)) * (vibrance * mapped / max(light, 1e-7))
-        let scale = min(1, (1 - mapped) / max(chroma.max(), 1e-7), mapped / max(-chroma.min(), 1e-7))
-        let result = SIMD3(repeating: mapped) + chroma * scale
-        return result
+        let mapped = natural ? Self.naturalY(y, toe: 2.5*Self.readNoise(100)) : y
+        if mapped >= 1 { return SIMD3(repeating: 1) }
+        let saturation = (linear.max()-linear.min()) / max(linear.max(),1e-7)
+        let vibrance: Float = natural ? 1 + 0.22*max(0,1-saturation) : 1
+        let fade = Self.smooth(0,0.015,y)*(1-Self.smooth(0.56,0.93,y))
+        let chroma = (linear-SIMD3(repeating: y)) * (fade*vibrance*mapped/y)
+        let extent = max(chroma.max()/(1-mapped),-chroma.min()/mapped)
+        let scale: Float = extent > 0.8 ? (1-0.04/(extent-0.6))/extent : 1
+        return SIMD3(repeating: mapped) + chroma*scale
     }
 }
 

@@ -125,11 +125,11 @@ enum Phase13Checks {
         precondition(CapturePlan().look == .natural && !CapturePlan().rendersBayer)
         let shadow = c.neutral * Float(0.05)
         precondition(c.renderPatch(.zero, look: .natural) == .zero)
-        precondition(c.renderPatch(shadow, look: .natural).min() > 0.08)
+        precondition(c.renderPatch(shadow, look: .natural).min() > 0.078)
         precondition(abs(c.renderPatch(shadow, look: .flat).y - 0.05 / c.clip) < 0.0001)
         let mid = c.neutral * Float(0.18)
         let stops = log2(c.renderPatch(mid, look: .natural).y / c.renderPatch(mid, look: .flat).y)
-        precondition(stops > 0.45 && stops < 0.55)
+        precondition(stops > 0.35 && stops < 0.45)
         let high = c.neutral * Float(0.78)
         precondition(c.renderPatch(high, look: .natural).y < c.renderPatch(high, look: .flat).y)
         var previous: Float = 0

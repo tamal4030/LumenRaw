@@ -311,8 +311,10 @@ struct DeviceProbeRunner: View {
     }
     private func restore() {
         guard power.isActive else { return }
-        let restored = power.restore()
-        if step == 5 { add(["probe":"7","brightnessRestored":String(restored)]) }
+        let record = step == 5
+        power.restore { restored in
+            if record { add(["probe":"7","brightnessRestored":String(restored)]) }
+        }
     }
     private func start() {
         guard task == nil, !running else { return }
@@ -333,7 +335,8 @@ struct DeviceProbeRunner: View {
                 if step == 5 {
                     power.dim()
                     try await Task.sleep(for: .seconds(3))
-                    restore()
+                    let restored = await power.restoreAndVerify()
+                    add(["probe":"7","brightnessRestored":String(restored)])
                 } else {
                     for row in try await lab.run(step) { add(row) }
                 }

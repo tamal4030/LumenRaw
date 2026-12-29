@@ -14,10 +14,10 @@ All phases (`PRO`, `LONG EXP`, `HDR`, `ULTRA HD`) compile against this contract 
 | **Single Plane Bytes** | `r16U`: `23.26 MiB` · `r32F`: `46.51 MiB` · `rgba32F`: `186.05 MiB` | `r16U`: `24.36 MiB` · **`r32F`: `48.73 MiB`** · **`rgba32F`: `194.91 MiB`** | `rgba16F` (active 12 MP) = `93.02 MiB` |
 | **DNG `BlackLevel` / `WhiteLevel`** | `528` / `4095` (span `3,567`) | `528` / `4095` (span `3,567`) | Verify scalar vs 4-element `0xC61A` per frame (`[VERIFY-iOS27.3]`) |
 | **Physical Clip (Nominal / Post-BL)** | **`0.855` / `0.83354`** (`c_safe = 0.78353`) | **`0.893` / `0.87716`** (`c_safe = 0.82453`) | `(W_nom*clip - B)/(W_nom - B)`; `c_safe = 0.94 * c_clip_norm` |
-| **ISO / Shutter / Focus / OIS** | `35–7840`, `15 µs – 1.0 s`, AF, Sensor-Shift OIS, `f/1.6` | `18–1728`, `15 µs – 1.0 s`, fixed focus, no OIS, `f/2.4` | Verify ISO `35`/`18` analog vs extended low gain on device |
+| **ISO / Shutter / Focus / OIS** | `35–7840`, `15 µs – 1.0 s`, AF, Sensor-Shift OIS, `f/1.6` | `18–1728`, `15 µs – 1.0 s`, fixed focus, no OIS, `f/2.4` | Wide ISO `35` unresolved, Ultra Wide ISO `18` consistent with analog gain (§7) |
 | **Focal Length (`f_px` @ 4032 w)** | `~26 mm` eq, **`f_px ≈ 2,980 px`** | `~13 mm` eq, `p ≈ 1.00–1.06 µm`, **`f_px ≈ 1,455–1,514 px`** | Always derive `f_px` live from `K` (`CameraIntrinsicMatrix`) |
 | **48 MP ISP Still / Bracket Cap** | `8064 × 6048` ISP still, `maxBracketedCapturePhotoCount = 8`, no ProRAW | `maxBracketedCapturePhotoCount = 8` | Chaining `⌈N/8⌉` bursts bypasses 8-frame cap |
-| **Video (`AVCaptureVideoDataOutput`)** | `xf20` (full) / `x420` (video) 10-bit 4:2:0; `420f` fallback | Same | **NO `x422`, NO Apple Log** on non-Pro iPhone 15 Plus |
+| **Video (`AVCaptureVideoDataOutput`)** | `420f` on Format 54 (Build 7), see §7 | Same | **NO `x422`, NO Apple Log** on non-Pro iPhone 15 Plus |
 | **`ImageIO` Encoders** | `HEIC`, `JPEG`, `TIFF` | Same | **NO `com.adobe.raw-image` destination** → custom DNG 1.4 writer |
 | **GPU (`G15P` / `MTLGPUFamily.apple8`)** | 5 cores (640 ALUs), ~1.79 FP32 / ~3.58 FP16 TFLOPS, 51.2 GB/s LPDDR5, 32-thread SIMD, 1024 thr/tg, **32 KB** tg/imageblock pool | `supports32BitFloatFiltering == false`, `readWriteTextureTier == 2`, `16,384 px` max 2D edge | Use MSL 3.x baseline; Metal 4 (`MTL4CommandQueue`) optional only |
 
@@ -182,3 +182,37 @@ inline float2 neumaierAdd(float2 acc /* .x=hi, .y=lo */, float x) {
 | `.fair` / `800 ≤ avail < 1,200 MB` | Viewfinder `30 Hz`, pause background MFSR while shooting, mild inter-tile yield (`5 ms`), OLED dim on long-exp |
 | `.serious` / `450 ≤ avail < 800 MB` | Viewfinder `15 Hz`, shrink tile **`1024 → 512`** (`32 MiB` heap), flush `CVMetalTextureCache`, 1 in-flight CB, stop live heavy filters |
 | `.critical` / `avail < 450 MB` | Viewfinder `10 Hz` / black HUD, **abort new tiles**, atomically flush `"LRAWCHK1"` checkpoint via `beginBackgroundTask`, surface partial-save recovery |
+
+---
+
+## 7. Verified iPhone 15 Plus (iPhone15,5, iOS 27.3) Empirical Calibration Table (Build 7)
+
+Source — USB suite `20261230-025103-444`, version `2.0.1`, OS build `24C69`. The reported `osProcAvailableMemoryBytes` was **3,183,884,592 B (3,036.4 MiB)** at the snapshot. The 6 GB device reported `physicalMemoryBytes = 5,936,807,936`. Query remaining memory again before each capture.
+
+| Measurement | 1× Wide | 0.5× Ultra Wide |
+|---|---|---|
+| Format 54, 1–30 fps | `420v, 420f, BGRA, &8v0, -8v0, &8f0, -8f0, &BGA, -BGA` | Same |
+| `420f` frames in 120 s at 30 / 15 fps | 3,601 / 1,800 | 3,601 / 1,800 |
+| Bayer packing | `bgg4`, `rawShift=0`, `wordToDNG=0.25`, `BlackLevel=528` | `rgg4`, same packing and black level |
+| `observedMaxADU` | 14,685 in packing probe, up to 15,244 in session samples | 15,857 in packing probe |
+| Low ISO | ISO 35 fit inconclusive | ISO 18 consistent with analog gain, `normalizedSlopeRatio=0.9569821` |
+| OpcodeList1 (51008) / OpcodeList2 (51009) | 0 B / 0 B | 0 B / 0 B |
+| OpcodeList3 (51022) | 76 B, ID 3 FixVignetteRadial (56 B parameters) | 268 B, ID 14 WarpRectilinear (176 B parameters), then ID 3 FixVignetteRadial (56 B parameters) |
+
+**Neither `xf20` nor `x420` was exposed on Format 54.** The four stream passes received 10,802 frames with zero drops, zero `OutOfBuffers`, peak footprint 137.0 MB and nominal thermal state. These measurements cover streaming alone. Both motion fits reported insufficient clean motion.
+
+Ultra Wide’s `4224×3024` buffer has `ActiveArea [0, 96, 3024, 4128]`. Both 96 px strips were zero-padded (mean 0, SD 0) in both samples. Exclude them from optical black estimation.
+
+**OpcodeList3 payloads** (base64, version 16973824, flags 0 for each opcode)
+
+1× Wide, 76 B
+
+```text
+AAAAAQAAAAMBAwAAAAAAAAAAADhAB+tI4AAAAMAPGcTgAAAAQCxlteAAAADAM5+7AAAAAEAimwMgAAAAP9/PaxdEIhU/4BrjoxG4RQ==
+```
+
+0.5× Ultra Wide, 268 B
+
+```text
+AAAAAgAAAA4BAwAAAAAAAAAAALAAAAABP/BZROAAAAAAAAAAAAAAAL/S8NEIH5LjAAAAAAAAAAA/71Z4xCOBZQAAAAAAAAAAv/LaSiIZmeYAAAAAAAAAAD/pYYnmAciLAAAAAAAAAAC/qhgIE/sv+QAAAAAAAAAAv8+Z+CdtNBsAAAAAAAAAAD+4FRINjQTTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/AAAAAAAAA/4AAAAAAAAD/gAAAAAAAAAAAAAQAAAAMBAwAAAAAAAAAAADhAC3+tYAAAAL//KDdgAAAAQCKXjSAAAADAM49i4AAAAEArP7mAAAAAP9/rz+uCcvY/4BMl17VGDg==
+```

@@ -1,4 +1,5 @@
 #include "../Docs/Codex/SharedABI/LumenRawABI.h"
+#include "BayerPipeline.h"
 using FRead = texture2d<float, access::read>;
 using FWrite = texture2d<float, access::write>;
 using FRW = texture2d<float, access::read_write>;
@@ -229,7 +230,8 @@ inline float localMedian(FRead t, uint2 g, int step) {
 }
 kernel void longexp_bulb_accumulate_ds(FRead rawLin [[texture(0)]], FRead darkSm [[texture(1)]],
     device const LRSparseDarkEntry* dSparse [[buffer(0)]], FRW sumHi [[texture(2)]], FRW sumLo [[texture(3)]],
-    FRW wValid [[texture(4)]], constant LRBulbParams& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    FRW wValid [[texture(4)]], FRW peakRaw [[texture(5)]],
+    constant LRBulbParams& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
     float2 acc = p.frameIndex ? float2(sumHi.read(gid).x,sumLo.read(gid).x) : float2(0);
     float n = p.frameIndex ? wValid.read(gid).x : 0;
     float2 uv = (float2(gid)+0.5f)/float2(float(p.width),float(p.height));
@@ -249,6 +251,16 @@ kernel void longexp_bulb_accumulate_ds(FRead rawLin [[texture(0)]], FRead darkSm
     if ((hot && abs(sampleValue-med)>3*sigma) ||
         (p.kTempReject>0 && sampleValue>med+p.kTempReject*sigma &&
          (n>=2 && sampleValue>(acc.x+acc.y)/max(n,1.0f)+dark+p.kTempReject*sigma))) sampleValue=med;
+    // Preserve the highest supported sensor code of ANY exposure. Dividing
+    // the sum by N would hide a single clipped frame in a moving highlight.
+    int2 q(gid), last=int2(p.width,p.height)-1, dx(1,0), dy(0,1);
+    float4 axis(rawLin.read(bayer::reflectSite(q-dx,last)).x,rawLin.read(bayer::reflectSite(q+dx,last)).x,
+                rawLin.read(bayer::reflectSite(q-dy,last)).x,rawLin.read(bayer::reflectSite(q+dy,last)).x);
+    float4 diag(rawLin.read(bayer::reflectSite(q-dx-dy,last)).x,rawLin.read(bayer::reflectSite(q+dx+dy,last)).x,
+                rawLin.read(bayer::reflectSite(q+dx-dy,last)).x,rawLin.read(bayer::reflectSite(q-dx+dy,last)).x);
+    float measured = max(sampleValue,max(bayer::supported(axis),bayer::supported(diag)));
+    if (p.frameIndex) measured = max(measured,peakRaw.read(gid).r);
+    peakRaw.write(float4(measured),gid);
     float x = max((sampleValue-dark*p.kappaDark)*p.exposureScale,-p.kNegGuard*p.sigmaReadLin);
     acc=neumaierAdd(acc,x);
     sumHi.write(float4(acc.x),gid);
@@ -300,14 +312,15 @@ struct ResolveParams {
     uint4 flags; // style, RAW, rotation, red site
     float4 gains;
     float3x3 matrix;
+    float4 limits;
 };
-static_assert(sizeof(ResolveParams)==80, "ResolveParams stride");
+static_assert(sizeof(ResolveParams)==96, "ResolveParams stride");
 static_assert(__builtin_offsetof(ResolveParams, matrix)==32, "ResolveParams matrix");
+static_assert(__builtin_offsetof(ResolveParams, limits)==80, "ResolveParams limits");
 
 inline float mosaic(FRead hi, FRead lo, int2 q, uint2 dim) {
-    int2 last=int2(dim)-1;
-    uint2 p=uint2(last-int2(abs(last-int2(abs(q)))));
-    return max(hi.read(p).x+lo.read(p).x,0.0f);
+    uint2 p=bayer::reflectSite(q,int2(dim)-1);
+    return hi.read(p).x+lo.read(p).x;
 }
 inline float3 resolve(FRead a, FRead b, FRead c, FRead d, uint2 g, constant ResolveParams& p) {
     float4 base=a.read(g);
@@ -320,29 +333,22 @@ inline float3 resolve(FRead a, FRead b, FRead c, FRead d, uint2 g, constant Reso
         return min(mix(base.rgb,streak,smoothstep(base.a,2.5f*base.a,dy)),float3(8.0f));
     }
     if (p.flags.x==1) return base.rgb;
-    if (!p.flags.y) return max(base.rgb+b.read(g).rgb,0.0f);
+    if (!p.flags.y) return base.rgb+b.read(g).rgb;
     int2 q=int2(g), x(1,0), y(0,1);
     uint2 size(a.get_width(),a.get_height());
-    float own=mosaic(a,b,q,size);
-    float h=0.5f*(mosaic(a,b,q-x,size)+mosaic(a,b,q+x,size));
-    float v=0.5f*(mosaic(a,b,q-y,size)+mosaic(a,b,q+y,size));
-    float diag=0.25f*(mosaic(a,b,q-x-y,size)+mosaic(a,b,q+x+y,size)+
-                      mosaic(a,b,q-x+y,size)+mosaic(a,b,q+x-y,size));
-    uint channel=((g.x&1u)+2u*(g.y&1u))^p.flags.w;
-    float3 rgb=channel==0 ? float3(own,(h+v)*0.5f,diag) :
-              (channel==3 ? float3(diag,(h+v)*0.5f,own) :
-              (channel==1 ? float3(h,own,v) : float3(v,own,h)));
-    return max(p.matrix*(rgb*p.gains.xyz),0.0f);
+    bayer::Stencil tile = {
+        base.x+b.read(g).x,
+        float4(mosaic(a,b,q-x,size),mosaic(a,b,q+x,size),mosaic(a,b,q-y,size),mosaic(a,b,q+y,size)),
+        float4(mosaic(a,b,q-x-y,size),mosaic(a,b,q+x+y,size),mosaic(a,b,q+x-y,size),mosaic(a,b,q-x+y,size)),
+        float4(mosaic(a,b,q-2*x,size),mosaic(a,b,q+2*x,size),mosaic(a,b,q-2*y,size),mosaic(a,b,q+2*y,size))
+    };
+    float3 rgb=bayer::mhc(tile,bayer::site(q)^p.flags.w,p.gains.xyz);
+    return bayer::recover(p.matrix*rgb,d.read(g).r,p.limits.xy);
 }
 kernel void resolve_snapshot(FRead a [[texture(0)]], FRead b [[texture(1)]], FRead c [[texture(2)]],
     FRead d [[texture(3)]], device float4* out [[buffer(0)]], constant ResolveParams& p [[buffer(1)]],
     uint2 g [[thread_position_in_grid]]) {
     out[g.y*a.get_width()+g.x]=float4(resolve(a,b,c,d,g,p),1);
-}
-inline float3 displayRGB(float3 rgb) {
-    float m=peak(rgb);
-    if (m>0.78f) rgb *= (1-0.22f*exp(-(m-0.78f)/0.22f))/m;
-    return saturate(rgb);
 }
 struct LongVertex { float4 position [[position]]; float2 uv; };
 fragment half4 developing(LongVertex v [[stage_in]], FRead a [[texture(0)]], FRead b [[texture(1)]],
@@ -353,7 +359,7 @@ fragment half4 developing(LongVertex v [[stage_in]], FRead a [[texture(0)]], FRe
     if (p.flags.z==3) t=float2(1-t.y,t.x);
     uint2 dim(a.get_width(),a.get_height());
     uint2 g=min(uint2(saturate(t)*float2(dim)),dim-1);
-    float3 rgb=displayRGB(resolve(a,b,c,d,g,p));
+    float3 rgb=bayer::longDisplay(resolve(a,b,c,d,g,p));
     float3 s=float3x3(float3(1.22494f,-0.042057f,-0.019638f),
                       float3(-0.22494f,1.042057f,-0.078636f),float3(0,0,1.098274f))*rgb;
     return half4(half3(select(1.055f*pow(max(s,0.0f),float3(1.0f/2.4f))-0.055f,12.92f*s,s<=0.0031308f)),1);
@@ -361,8 +367,8 @@ fragment half4 developing(LongVertex v [[stage_in]], FRead a [[texture(0)]], FRe
 kernel void long_master(device const float4* src [[buffer(0)]], device ushort4* pixels [[buffer(1)]],
     constant uint4& crop [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x>=crop.z || g.x+crop.x>=crop.w || g.y+crop.y>=LR_WIDE_HEIGHT) return;
-    float3 rgb=displayRGB(src[(g.y+crop.y)*crop.w+g.x+crop.x].rgb);
-    float3 encoded=select(1.055f*pow(rgb,float3(1.0f/2.4f))-0.055f,12.92f*rgb,rgb<=0.0031308f);
+    float3 rgb=bayer::longDisplay(src[(g.y+crop.y)*crop.w+g.x+crop.x].rgb);
+    float3 encoded=bayer::encodeP3(rgb);
     pixels[g.y*crop.z+g.x]=ushort4(ushort3(round(saturate(encoded)*65535.0f)),65535);
 }
 

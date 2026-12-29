@@ -32,8 +32,6 @@ actor PhotoExporter: PhotoExporting {
     // ImageIO and the single-frame RAW renderer do synchronous work.
     private let executor = DispatchSerialQueue(label: "com.lumenraw.export", qos: .userInitiated)
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
-    private var context: CIContext?
-    private var developer: RawDeveloper?
     private(set) var linearP3: LinearP3Stats?
 
     func save(_ still: CapturedStill, into album: PhotoAlbum) async throws -> PixelSize {
@@ -82,12 +80,9 @@ actor PhotoExporter: PhotoExporting {
         guard let device = MTLCreateSystemDefaultDevice(), let space = CGColorSpace(name: CGColorSpace.displayP3) else {
             throw CameraFailure("Display P3 unavailable.")
         }
-        if context == nil {
-            // For already-encoded P3 masters this is a depth conversion only.
-            context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false,
-                .workingColorSpace: space, .workingFormat: CIFormat.RGBAh])
-        }
-        guard let context else { throw CameraFailure("Rendering unavailable.") }
+        let context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false,
+            .workingColorSpace: space, .workingFormat: CIFormat.RGBAh])
+        defer { context.clearCaches() }
         var gainMap: GainMap?
         var makerNotes: Any?
         let master: CGImage
@@ -138,8 +133,7 @@ actor PhotoExporter: PhotoExporting {
             delivered = .gate
             crop = plan.ratio.crop(delivered)
             try WorkBudget.check(delivered)
-            if developer == nil { developer = try RawDeveloper(device) }
-            guard let developer else { throw CameraFailure("RAW developer unavailable.") }
+            let developer = try RawDeveloper(device)
             master = try developer.develop(still) { linearP3 = $0 }
         }
         return try encode(shot,master: master,delivered: delivered,crop: crop,context: context,
@@ -258,6 +252,7 @@ extension PhotoExporter {
               let device = MTLCreateSystemDefaultDevice(), os_proc_available_memory() > 1_200_000_000,
               LRProcessFootprint() < 650_000_000, CapturePressure.current == .nominal else { return false }
         let ctx = CIContext(mtlDevice: device,options: [.workingColorSpace: linear,.cacheIntermediates: false])
+        defer { ctx.clearCaches() }
         let pixels = Data(bytesNoCopy: image.buffer.contents(),count: image.buffer.length,deallocator: .none)
         let scene = CIImage(bitmapData: pixels,bytesPerRow: 4032*16,size: CGSize(width: 4032,height: 3024),
                             format: .RGBAf,colorSpace: linear)
@@ -328,6 +323,7 @@ extension PhotoExporter {
                                        bitmapInfo: [.byteOrder16Little,alpha],provider: provider,decode: nil,
                                        shouldInterpolate: false,intent: .defaultIntent) else { throw failure }
             let ctx = CIContext(mtlDevice: device,options: [.workingColorSpace: space,.cacheIntermediates: false])
+            defer { ctx.clearCaches() }
             _ = try withExtendedLifetime(out) {
                 try encode(shot,master: master,delivered: .gate,crop: crop,context: ctx,metadata: [:],long: image,to: url)
             }

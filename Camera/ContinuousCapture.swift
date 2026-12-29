@@ -51,8 +51,12 @@ final class ExposureControl: Sendable {
         state.withLock { s in
             s.metrics.observedFormat = FourCC(code).fourCC
             s.metrics.wordToDNG = scale
-            if let iso, iso.isFinite { s.metrics.measuredISO = iso }
+            if let iso, iso.isFinite {
+                s.metrics.measuredISO = iso
+                s.metrics.frameISO.append(iso)
+            }
             if let seconds, seconds.isFinite {
+                s.metrics.frameSeconds.append(seconds)
                 s.metrics.measuredFrames += 1
                 s.metrics.measuredSeconds += seconds
             }
@@ -82,6 +86,9 @@ final class ExposureControl: Sendable {
             $0.lastProgress = ProcessInfo.processInfo.systemUptime
         }
     }
+    func receivedPhoto() {
+        state.withLock { $0.lastProgress = ProcessInfo.processInfo.systemUptime }
+    }
     var stalled: Bool {
         state.withLock { $0.lastProgress > 0 && ProcessInfo.processInfo.systemUptime-$0.lastProgress > 10 }
     }
@@ -97,6 +104,8 @@ struct CaptureMetrics: Sendable, Codable {
     var observedFormat: String?
     var wordToDNG: Float?
     var measuredISO: Double?
+    var frameISO = [Double]()
+    var frameSeconds = [Double]()
     var measuredSeconds = 0.0
     var measuredFrames = 0
     var dropped = 0
@@ -143,7 +152,7 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
         let frame = StreamFrame(pixels: image, pts: pts, k: k)
         do {
-            if let gpu { try gpu.submit(frame) }
+            if let gpu { try autoreleasepool { try gpu.submit(frame) } }
             if let ring { trace.add(frame,gyro: ring.drain()) }
             received += 1
         } catch {
@@ -166,9 +175,9 @@ enum CapturePressure: Int {
         let free = os_proc_available_memory()
         let state = ProcessInfo.processInfo.thermalState
         let footprint = LRProcessFootprint()
-        if footprint > 1_440_000_000 { return .critical }
-        if footprint > 1_350_000_000 && free >= 450_000_000 && state != .critical { return .serious }
-        if free < 450_000_000 || state == .critical { return .critical }
+        if footprint > 1450*1024*1024 { return .critical }
+        if footprint > 1_350_000_000 && free >= 400*1024*1024 && state != .critical { return .serious }
+        if free < 400*1024*1024 || state == .critical { return .critical }
         if free < 800_000_000 || state == .serious { return .serious }
         if free < 1_200_000_000 || state == .fair { return .fair }
         return .nominal

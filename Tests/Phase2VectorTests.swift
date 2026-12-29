@@ -46,6 +46,20 @@ enum Phase2VectorTests {
         try blend(data)
         try checkpoint()
         try calibration()
+        for style in LongExpStyle.allCases {
+            var settings = LongSettings()
+            settings.style = style
+            settings.seconds = 3
+            precondition(settings.fitsMemory(footprint: 498_829_872,available: 3_183_884_592))
+            let delta = settings.captureBytes
+            let maxFootprint = UInt64(1450*1024*1024-delta)
+            let required = delta+400*1024*1024
+            precondition(settings.fitsMemory(footprint: maxFootprint,available: required))
+            precondition(!settings.fitsMemory(footprint: maxFootprint+1,available: required))
+            precondition(!settings.fitsMemory(footprint: 0,available: required-1))
+        }
+        for iso in [32.0,35,40] { precondition(LongSettings.matchesISO(iso,target: 35)) }
+        precondition(!LongSettings.matchesISO(500,target: 35))
         let base = Reading(iso: 35,seconds: 0.001)
         var options = LongSettings()
         options.seconds = 600
