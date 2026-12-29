@@ -1,7 +1,5 @@
-# Processing
+# Still processing
 
-Reserved for image processing. Phase 0 inspects the device without capturing photos or dispatching shaders.
+The camera hands off an immutable CapturedStill. StillDeveloping returns a cropped, sensor-oriented CIImage tagged with its working space. RawDeveloper uses per-shot DNG calibration and the two Metal kernels in Metal/Demosaic.metal. PhotoExporting owns file formats and album delivery. The untouched sensor resource stays separate from the rendered branch. ReviewDecoder only operates on the selected Photos original.
 
-Future capture modes should produce a common linear image description, with explicit color space, precision, crop and tile bounds. Keep mode selection independent of the HEIC, JPEG, 16-bit lossless TIFF and Linear DNG writers. Preserve original Bayer data separately whenever available.
-
-Budget tiles and temporary surfaces against live process headroom and thermal pressure. Keep any estimated file size inline. Never require a file-size confirmation.
+Keep future capture strategies behind StillCapturing. Bound every surface by actual process headroom and the texture edge limit. Preserve absolute sensor parity when introducing tiles.

@@ -4,12 +4,12 @@ import os
 @main
 struct LumenRawApp: App {
     init() {
-        ProbeLog.logger.notice("=== LUMENRAW | PHASE 0 | HARDWARE PROBE | STARTUP ===")
+        ProbeLog.logger.notice("LUMENRAW | PHASE 1 | CAMERA STARTUP")
     }
 
     var body: some Scene {
         WindowGroup {
-            ProbeView()
+            CameraView()
                 .preferredColorScheme(.dark)
         }
     }

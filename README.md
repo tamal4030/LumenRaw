@@ -1,52 +1,47 @@
-# LumenRaw · Phase 0
+# LumenRaw · Phase 1
 
-An iPhone hardware and sensor probe for the iPhone 15 Plus. The project targets iOS 27.0 on arm64, with iOS 27.3 or later as the intended test environment. All reported capabilities come from the running device or a documented Metal family limit. The app contains no camera viewfinder, shutter, processing pipeline, shaders, account system or network client.
+A single-shot manual camera for iPhone 15 Plus. The app targets arm64 iOS 27.0 and the measured configuration is iPhone15,5 on iOS 27.3. The device report stays local. No increased memory entitlement, third-party runtime, network service or multi-frame mode is required.
 
-## Manual Release build on Codemagic
+## Shooting
 
-After pushing to `main`, open LumenRaw in Codemagic, select **Start new build**, choose `main` and **Build unsigned LumenRaw IPA**, then start the build. Download `LumenRaw.ipa` from the build artifacts and sign it with Sideloadly or SideStore.
+- Start on **1× · 12 MP · RAW**. Use the top-left menu for 48 MP processed capture on Wide and the top-right menu for a single output format. Changing to Ultra Wide restores 12 MP. If RAW was selected, switching to 48 MP selects HEIC.
+- Open Camera tools for guides, exposure and focus aids, histogram type, geotagging, crop and Hardware Diagnostics. The grid follows the chosen crop. Dimmed regions remain visible in the 4:3 viewfinder.
+- Tap a parameter and drag the scale. Tap it again to return to the lens selector. Auto applies separately to ISO and shutter. The [iOS 27 priority modes](https://developer.apple.com/documentation/avfoundation/avcapturedevice/autoiso) keep the other variable metered. EV is available in full AE. Temperature and tint share one auto setting. A tap on the viewfinder sets the metering point and autofocus point where applicable. A locked manual focus stays locked.
+- The timer supports Off, 3, 5 and 10 seconds. Press either hardware shutter or the screen shutter to start or cancel it. Tapping the countdown also cancels it. The shutter indicates when one image is being captured and saved.
+- Photos read/write permission enables automatic album creation and review. Limited access supports the app's own albums. Location is opt-in. Fixes older than 15 seconds, invalid or less accurate than 100 m are omitted, and the camera indicates a missing fix. A shot with a usable fix includes file GPS and a Photos location. Sharing sends the original, including any GPS.
+- Open the thumbnail for the latest 100 album images. Swipe when fitted, double-tap for pixel inspection, pinch and pan, or use the paging arrows. Info shows the full decoded image histogram and capture details. Delete uses the system Photos confirmation.
 
-Codemagic uses an M2 Mac mini with a 30-minute limit. Builds are manual only. The workflow checks that `latest` supplies Xcode 27.x and the iPhoneOS 27.x SDK before installing tools or compiling.
+## Capture and export
 
-## GitHub Actions fallback from Windows
+| Physical camera | Full-range format 54 | ISO | Focus | Native Bayer | Still dimensions |
+| --- | --- | --- | --- | --- | --- |
+| Wide | 4032 × 3024 · 1–30 FPS | 35–7840 | Auto and manual | bgg4 · BGGR | 4032 × 3024 or 8064 × 6048 |
+| Ultra Wide | 4032 × 3024 · 1–30 FPS | 18–1728 | Fixed | rgg4 · RGGB | 4032 × 3024 |
 
-The source ZIP expands directly into a repository root. Keep the hidden `.github` folder. If you use the prepared workspace, it already has a new local `main` branch. If you extracted into an empty folder, run `git init -b main` there first.
+Both cameras support 15 µs to 1 s and gains up to 4. The viewfinder requests 30 FPS. Exposures longer than 1/30 s extend the frame interval. The session actor validates the profile and connected RAW type. A separate video queue renders the full-range 420f planes to a BGRA8 MTKView with at most three frames in flight. Preview aids reflect the live video feed. The sampled live histogram runs every third delivered frame.
 
-With an empty GitHub repository configured as `origin`, run these commands in PowerShell from the project root.
+- **RAW** starts with AVFoundation's native Bayer DNG. The metadata editor appends TIFF directories and redirects their offsets, preserving strips, tiles and maker data. DefaultCropOrigin and DefaultCropSize are relative to ActiveArea. Readers can ignore the suggested crop.
+- **12 MP rendered files** use the same Bayer capture. Metal reads the 16-bit container, subtracts per-site black levels, applies the as-shot neutral, reconstructs directional green and interpolates color differences. Camera matrices are interpolated by reciprocal color temperature, adapted to D65 and transformed into linear Display P3 with a highlight shoulder. No edge enhancement is baked in. Float32 intermediates use integer-coordinate reads. Missing essential calibration fails explicitly.
+- **48 MP** uses the processed Wide capture. The 16-bit TIFF and 10-bit HEIC containers cannot recover precision already lost in the camera source. The exporter checks actual dimensions before use. There is no 48 MP RAW or ProRAW option.
+- ImageIO writes a physically cropped P3 image to a temporary URL. TIFF requests 16-bit LZW, HEIC uses RGB10 at quality 1 and JPEG uses quality 1. The writer checks dimensions and depth or compression for the precision formats. A failed check is reported instead of silently changing the requested format. Photos imports a single resource. The temporary file is removed at completion.
+- At capture and before large renders the app checks thermal pressure and live process headroom against the probe's 12 bytes per pixel plus 768 MiB budget. The measured 3,181,951,184 bytes of available memory were a snapshot. The standard entitlement is used.
 
-```powershell
-git add .
-git status --short
-git commit -m "Build LumenRaw Phase 0 hardware probe"
-git push -u origin main
-```
+## Build and validation
 
-If the remote is missing, use `git remote add origin <your-repository-URL>` with your own URL before pushing. For an existing repository with history, copy these files into its checkout and use its usual commit workflow.
+Both workflows run `bash Tests/run.sh` before Xcode. It compiles the original probe tests plus capture plans, CFA selection, crop geometry, exposure, gain bounds, synthetic little- and big-endian DNG metadata and GPS checks under Swift 6 complete concurrency with warnings as errors. XcodeGen reads `project.yml`. The unsigned arm64 build verifies the executable, icon catalog, Metal library and IPA structure.
 
-1. Open **Actions → Build unsigned LumenRaw IPA**. A push to `main` builds Release. **Run workflow** also offers Debug.
-2. The [Apple Silicon runner](https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job) checks Xcode 27 and the active iPhoneOS 27 SDK, uses Homebrew for [XcodeGen](https://github.com/yonaskolb/XcodeGen), and generates the project and shared scheme. The small Swift host suite runs before the unsigned device build.
-3. Download **LumenRaw.ipa** from the successful run. [Artifact upload](https://github.com/actions/upload-artifact) uses single-file mode. The IPA already contains `Payload/LumenRaw.app`. You can compare `Get-FileHash .\LumenRaw.ipa -Algorithm SHA256` with the hash in the packaging log.
-4. Use Sideloadly or SideStore to sign and install the IPA. Allow the signer to adjust the bundle ID if needed. Logging keeps the fixed subsystem `com.lumenraw.app` even after re-signing. The workflow requires no Apple credentials, signing certificate or provisioning profile.
+GitHub Actions runs on pushes to main, with a manual Debug or Release option. Codemagic remains a manual M2 workflow. Download the unsigned LumenRaw.ipa and sign it for the target device. No signing credentials are stored in the project.
 
-The project treats Swift and Clang warnings as errors. Generated projects and derived data are disposable. Add new Swift files under the module folders and rerun XcodeGen through the workflow.
+### Physical acceptance checks
 
-The app has no third-party runtime dependencies. Standard hosted runners are free for public repos. For a private repo, keep macOS runs and artifact storage within your [included GitHub Actions usage](https://docs.github.com/en/billing/concepts/product-billing/github-actions) to avoid charges.
+1. Launch cold, switch lenses repeatedly, interrupt and resume, and open and close Hardware Diagnostics. Inspect preview orientation, tap coordinates and the frame interval with Instruments. Check GPU and memory pressure during a sequence of 48 MP TIFF shots.
+2. Check all three timer delays with both shutter inputs. Cancel mid-countdown and background the app. Test manual focus on Wide, fixed focus on Ultra Wide, both exposure priority modes and WB extremes.
+3. Shoot a color chart, fine detail and gray steps under tungsten and daylight. Compare DNG sensor layout, color, highlight response, corners, crop and rotation to the rendered outputs on both lenses. Inspect the files with ExifTool and a HEIF bitstream inspector. The Phase 0 HEIC check covered 8-bit SDR only.
+4. Check one Photos asset per successful shutter, album creation, denied access, location on/off and stale fixes. Test original sharing, full-resolution zoom, histogram, deletion and cloud-only originals. The device report alone does not establish frame pacing, 10-bit encoder behavior or any of these end-to-end results.
 
-## USB and first measurement
+## Hardware Diagnostics
 
-Connect the unlocked and trusted phone over USB. Start logging before opening the app.
-
-```powershell
-pymobiledevice3 syslog live --subsystem com.lumenraw.app --label
-```
-
-Look for `=== LUMENRAW | PHASE 0 | HARDWARE PROBE | STARTUP ===`. The logger category is `HardwareProbe`. To watch for new process crashes in a second shell, use `pymobiledevice3 crash watch LumenRaw`.
-
-1. Put the phone on a stable surface where it cannot rock. Tap **Run hardware probe** and allow the camera prompt. Keep the app in the foreground, leave the USB cable slack and avoid touching the table.
-2. There is a two-second settle interval and a 750 ms sensor warm-up before three seconds of measurements. The rear lenses are checked one at a time after motion sampling. The system camera indicator may appear. No photos are captured. The app never requests Photos or location access during this phase.
-3. Wait for the HEIC checks to finish. A large encode can take a few seconds. **Stop probe** and backgrounding cancel the run at a safe boundary. A synchronous system encode already in progress may finish before cancellation takes effect.
-4. **Copy JSON Report** copies the complete UTF-8 JSON. **Share JSON** passes the same bytes as `LumenRaw-Report.json` to the iOS share sheet. Results are held in memory. Export before quitting. A cancelled repeat leaves the previous result available.
-5. Repeat at least twice on a still surface before choosing stability thresholds. A complete sample describes timing and coverage only. It cannot prove the table was still. Compare the peaks and p95 values across runs.
+Run the preserved Phase 0 probe from Camera tools on a stable surface. After a two-second settle and 750 ms warm-up, it measures three seconds of motion, inspects each rear camera, then checks Metal and the encoders. Copy or share the resulting JSON before closing. A probe captures no pictures. The camera session is released during diagnostics and review.
 
 ## How to read schema 1
 
@@ -77,19 +72,3 @@ If permission, a lens, a stream or a connection is unavailable, the affected sta
 | Failed, mismatched or skipped | Inspect the control, OSStatus, thermal state and byte budget. Repeat on a cool device before deciding that a custom writer is needed. |
 
 The large writes run serially with an autorelease pool per size. The app skips them under serious or critical thermal pressure or when process headroom is below 12 bytes per pixel plus 768 MiB. This estimate cannot guarantee immunity from memory termination. ImageIO controls its own internal buffers and does not identify which encoder performed a given write. A flat SDR sample cannot validate real-world peak usage, 10-bit HEIC, HDR, gain maps or full-resolution decode.
-
-## Module boundaries
-
-| Folder | Responsibility |
-| --- | --- |
-| `App/` | SwiftUI entry point, usage strings, icon and startup banner |
-| `Camera/` | Short-lived physical rear photo sessions and format inventory |
-| `Diagnostics/` | Main-actor run state, serialized worker, system snapshot, measurements and report |
-| `Metal/` | Metal feature queries and bounded resource probes |
-| `Motion/` | Timed device-motion sampling and cleanup |
-| `Export/` | Destination probes, HEIC tests and primary-item inspection |
-| `Processing/` | Reserved for future linear, tiled image processing |
-| `UI/` | Probe controls, compact results and sharing |
-| `Tests/` | Deterministic Swift host checks outside the app target |
-
-Future modes, including 48, 100 and 200 MP, must keep HEIC, JPEG, 16-bit lossless TIFF and Linear DNG selectable independently of capture mode. File-size estimates may be shown inline. Never add blocking size warnings. Phase 0 implements diagnostics only.

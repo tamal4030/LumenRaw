@@ -9,6 +9,11 @@ workflows:
       vars:
         HOMEBREW_NO_INSTALL_CLEANUP: "1"
     scripts:
+      - name: Run host checks
+        script: |
+          #!/bin/bash
+          bash Tests/run.sh
+
       - name: Verify the Apple toolchain
         script: |
           #!/bin/bash
@@ -32,23 +37,18 @@ workflows:
           plutil -lint App/Info.plist
           xcodegen generate --spec project.yml
 
-      - name: Run host checks
-        script: |
-          #!/bin/bash
-          set -euo pipefail
-          mkdir -p /tmp/lumenraw-ci
-          xcrun --sdk macosx swiftc -swift-version 6 -warnings-as-errors \
-            Diagnostics/Measurements.swift Export/HEIFInspector.swift Tests/ProbeChecks.swift \
-            -o /tmp/lumenraw-ci/ProbeChecks
-          /tmp/lumenraw-ci/ProbeChecks
-
       - name: Build unsigned arm64 device application
         script: |
           #!/bin/bash
           set -euo pipefail
+          if ! xcrun -sdk iphoneos metal --version > /dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
           xcodebuild -project LumenRaw.xcodeproj -scheme LumenRaw \
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' -derivedDataPath /tmp/lumenraw-ci/DerivedData \
+            SWIFT_VERSION=6.0 SWIFT_STRICT_CONCURRENCY=complete \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build
 
@@ -60,7 +60,7 @@ workflows:
           plutil -lint "$app/Info.plist"
           [[ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" == com.lumenraw.app ]]
           [[ "$(plutil -extract MinimumOSVersion raw "$app/Info.plist")" == 27.0 ]]
-          [[ -x "$app/LumenRaw" && -f "$app/Assets.car" ]]
+          [[ -x "$app/LumenRaw" && -f "$app/Assets.car" && -s "$app/default.metallib" ]]
           [[ ! -e "$app/embedded.mobileprovision" && ! -e "$app/_CodeSignature" ]]
           xcrun lipo "$app/LumenRaw" -verify_arch arm64
           mkdir -p build/Payload

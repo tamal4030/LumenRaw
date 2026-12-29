@@ -1,0 +1,252 @@
+import Foundation
+
+struct Position: Equatable, Sendable {
+    let latitude: Double
+    let longitude: Double
+    let altitude: Double?
+    let accuracy: Double
+    let date: Date
+
+    init?(latitude: Double, longitude: Double, altitude: Double?, accuracy: Double, date: Date, now: Date) {
+        guard (-90...90).contains(latitude), (-180...180).contains(longitude),
+              (0...100).contains(accuracy), abs(date.timeIntervalSince(now)) <= 15 else { return nil }
+        self.latitude = latitude
+        self.longitude = longitude
+        self.altitude = altitude.flatMap { (-12000...100000).contains($0) ? $0 : nil }
+        self.accuracy = accuracy
+        self.date = date
+    }
+
+    var northSouth: String { latitude < 0 ? "S" : "N" }
+    var eastWest: String { longitude < 0 ? "W" : "E" }
+    var utc: DateComponents {
+        Calendar(identifier: .gregorian).dateComponents(in: TimeZone.gmt, from: date)
+    }
+    var day: String {
+        let c = utc
+        return String(format: "%04d:%02d:%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+    var time: String {
+        let c = utc
+        return String(format: "%02d:%02d:%02d", c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+    }
+    var gps: [String: Any] {
+        var values: [String: Any] = [
+            "Latitude": abs(latitude), "LatitudeRef": northSouth,
+            "Longitude": abs(longitude), "LongitudeRef": eastWest,
+            "DateStamp": day, "TimeStamp": time, "HPositioningError": accuracy
+        ]
+        if let altitude {
+            values["AltitudeRef"] = altitude < 0 ? 1 : 0
+            values["Altitude"] = abs(altitude)
+        }
+        return values
+    }
+}
+
+extension Shot {
+    var description: String {
+        "LumenRaw | \(plan.lens.title) | \(plan.ratio.rawValue) | \(Int(reading.kelvin.rounded())) K"
+    }
+}
+
+/// Classic TIFF directory editor for AVFoundation's native Bayer DNG.
+/// Relocate only directories, never the strips, tiles, MakerNote or previews.
+/// All original value offsets are absolute from the start of the TIFF header.
+struct NativeDNG {
+    private(set) var data: Data
+    private let little: Bool
+    private let root: Int
+    private let raw: Int
+
+    private struct Directory {
+        var entries: [Int: Data]
+        let next: Int
+    }
+
+    private static let invalid = CameraFailure("Unrecognized native Bayer DNG structure.")
+
+    init(_ bytes: Data) throws {
+        guard bytes.count >= 8, bytes.startIndex == 0, bytes[0] == bytes[1],
+              bytes[0] == 73 || bytes[0] == 77 else { throw Self.invalid }
+        little = bytes[0] == 73
+        data = bytes
+        let endian = little
+        guard try Self.number(bytes, 2, 2, endian) == 42 else { throw Self.invalid }
+        let start = try Self.number(bytes, 4, 4, endian)
+        root = start
+        let main = try Self.directory(bytes, start, endian)
+        var offsets = [start]
+        if let entry = main.entries[330] {
+            offsets += try Self.values(bytes, entry, endian).map { Int($0) }
+        }
+        var found: Int?
+        for offset in offsets {
+            let dir = try Self.directory(bytes, offset, endian)
+            if let type = dir.entries[262], try Self.values(bytes, type, endian).first == 32803 {
+                found = offset
+                break
+            }
+        }
+        guard let found else { throw Self.invalid }
+        raw = found
+    }
+
+    private static func number(_ bytes: Data, _ start: Int, _ count: Int, _ little: Bool) throws -> Int {
+        guard start >= 0, start <= bytes.count - count else { throw invalid }
+        var result = 0
+        for index in 0..<count {
+            result |= Int(bytes[start + index]) << (8 * (little ? index : count - 1 - index))
+        }
+        return result
+    }
+
+    private static func directory(_ bytes: Data, _ start: Int, _ little: Bool) throws -> Directory {
+        let count = try number(bytes, start, 2, little)
+        let end = start + 2 + count * 12
+        guard count < 4096, end + 4 <= bytes.count else { throw invalid }
+        var entries = [Int: Data]()
+        for i in stride(from: start + 2, to: end, by: 12) {
+            let tag = try number(bytes, i, 2, little)
+            entries[tag] = bytes.subdata(in: i..<(i + 12))
+        }
+        return Directory(entries: entries, next: try number(bytes, end, 4, little))
+    }
+
+    private static func values(_ bytes: Data, _ entry: Data, _ little: Bool) throws -> [Double] {
+        let type = try number(entry, 2, 2, little)
+        let count = try number(entry, 4, 4, little)
+        guard count <= 256, let width = [1: 1, 3: 2, 4: 4, 5: 8, 10: 8, 13: 4][type] else {
+            throw invalid
+        }
+        let inline = count * width <= 4
+        let storage = inline ? entry : bytes
+        let start = inline ? 8 : try number(entry, 8, 4, little)
+        return try (0..<count).map { index in
+            let at = start + index * width
+            let n = try number(storage, at, min(width, 4), little)
+            guard width == 8 else { return Double(n) }
+            let d = try number(storage, at + 4, 4, little)
+            guard d != 0 else { throw invalid }
+            if type == 10 {
+                return Double(Int32(truncatingIfNeeded: n)) / Double(Int32(truncatingIfNeeded: d))
+            }
+            return Double(n) / Double(d)
+        }
+    }
+
+    func tag(_ key: Int) throws -> [Double] {
+        let sensor = try Self.directory(data, raw, little)
+        let main = try Self.directory(data, root, little)
+        guard let entry = sensor.entries[key] ?? main.entries[key] else { return [] }
+        return try Self.values(data, entry, little)
+    }
+
+    func gpsTag(_ key: Int) throws -> [Double] {
+        guard let offset = try tag(34853).first,
+              let entry = try Self.directory(data, Int(offset), little).entries[key] else { return [] }
+        return try Self.values(data, entry, little)
+    }
+
+    private func pack(_ n: Int, _ width: Int = 4) -> Data {
+        Data((0..<width).map { UInt8(truncatingIfNeeded: n >> (8 * (little ? $0 : width - 1 - $0))) })
+    }
+
+    private mutating func align() -> Int {
+        if !data.count.isMultiple(of: 2) { data.append(0) }
+        return data.count
+    }
+
+    private mutating func entry(_ key: Int, _ type: Int, _ count: Int, _ value: Data) -> Data {
+        var field = pack(key, 2) + pack(type, 2) + pack(count)
+        if value.count <= 4 {
+            field += value + Data(repeating: 0, count: 4 - value.count)
+        } else {
+            let offset = align()
+            field += pack(offset)
+            data += value
+        }
+        return field
+    }
+
+    private mutating func ascii(_ key: Int, _ value: String) -> Data {
+        let bytes = Data(value.utf8) + Data([0])
+        return entry(key, 2, bytes.count, bytes)
+    }
+
+    private mutating func longs(_ key: Int, _ values: [Int]) -> Data {
+        let payload = values.reduce(into: Data()) { $0 += pack($1) }
+        return entry(key, 4, values.count, payload)
+    }
+
+    private mutating func append(_ dir: Directory) -> Int {
+        let offset = align()
+        data += pack(dir.entries.count, 2)
+        for key in dir.entries.keys.sorted() {
+            if let value = dir.entries[key] { data += value }
+        }
+        data += pack(dir.next)
+        return offset
+    }
+
+    private func rational(_ n: Double, scale: Int = 1) -> Data {
+        pack(Int((n * Double(scale)).rounded())) + pack(scale)
+    }
+
+    private func dms(_ value: Double) -> Data {
+        let units = Int((abs(value) * 3600 * 1_000_000).rounded())
+        return rational(Double(units / 3_600_000_000))
+            + rational(Double(units / 60_000_000 % 60))
+            + pack(units % 60_000_000) + pack(1_000_000)
+    }
+
+    private mutating func appendGPS(_ location: Position) -> Int {
+        let c = location.utc
+        let clock = rational(Double(c.hour ?? 0)) + rational(Double(c.minute ?? 0)) + rational(Double(c.second ?? 0))
+        var tags: [Int: Data] = [:]
+        tags[0] = entry(0, 1, 4, Data([2, 3, 0, 0]))
+        tags[1] = ascii(1, location.northSouth)
+        tags[2] = entry(2, 5, 3, dms(location.latitude))
+        tags[3] = ascii(3, location.eastWest)
+        tags[4] = entry(4, 5, 3, dms(location.longitude))
+        if let height = location.altitude {
+            tags[5] = entry(5, 1, 1, Data([height < 0 ? 1 : 0]))
+            tags[6] = entry(6, 5, 1, rational(abs(height), scale: 100))
+        }
+        tags[7] = entry(7, 5, 3, clock)
+        tags[29] = ascii(29, location.day)
+        tags[31] = entry(31, 5, 1, rational(location.accuracy, scale: 100))
+        return append(Directory(entries: tags, next: 0))
+    }
+
+    mutating func annotate(_ shot: Shot) throws {
+        guard let w = try tag(256).first, let h = try tag(257).first else { throw Self.invalid }
+        let area = try tag(50829)
+        let width = area.count == 4 ? area[3] - area[1] : w
+        let height = area.count == 4 ? area[2] - area[0] : h
+        guard width >= 4032, height >= 3024, width <= w, height <= h else { throw Self.invalid }
+        let crop = shot.plan.ratio.crop(.gate)
+        let x = Int(width - 4032) / 2 + crop.x
+        let y = Int(height - 3024) / 2 + crop.y
+        var sensor = try Self.directory(data, raw, little)
+        sensor.entries[50719] = longs(50719, [x, y])
+        sensor.entries[50720] = longs(50720, [crop.size.width, crop.size.height])
+        var main = sensor
+        if root != raw {
+            let newRaw = append(sensor)
+            main = try Self.directory(data, root, little)
+            guard let original = main.entries[330] else { throw Self.invalid }
+            let offsets = try Self.values(data, original, little).map { Int($0) == raw ? newRaw : Int($0) }
+            main.entries[330] = longs(330, offsets)
+        }
+        main.entries[274] = entry(274, 3, 1, pack(shot.orientation, 2))
+        main.entries[270] = ascii(270, shot.description.replacingOccurrences(of: "×", with: "x"))
+        main.entries[34853] = nil
+        if let position = shot.location {
+            let offset = appendGPS(position)
+            main.entries[34853] = longs(34853, [offset])
+        }
+        let updated = append(main)
+        data.replaceSubrange(4..<8, with: pack(updated))
+    }
+}

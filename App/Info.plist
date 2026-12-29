@@ -23,11 +23,15 @@
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSCameraUsageDescription</key>
-    <string>LumenRaw checks the rear lenses, exposure limits and supported RAW photo formats. This diagnostic takes no photos.</string>
+    <string>Use the rear cameras for the live viewfinder, manual photography and hardware diagnostics.</string>
     <key>NSMotionUsageDescription</key>
-    <string>LumenRaw measures three seconds of rotation and acceleration to calibrate camera stability.</string>
+    <string>Show the horizon level, orient photos and measure stability during diagnostics.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>LumenRaw saves finished photographs to your library when you choose to export them.</string>
+    <string>Automatically save each picture to Photos.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Create the LumenRaw album and let you review, share and delete your pictures.</string>
+    <key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
+    <true/>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>LumenRaw adds the capture location to photos when you enable geotagging.</string>
     <key>UIApplicationSceneManifest</key>

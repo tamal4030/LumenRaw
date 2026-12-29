@@ -45,8 +45,10 @@ extension ProbeWorker {
         return types.map { label, type in
             let uti = type.identifier
             let listed = advertised.contains(uti)
-            let created = listed && CGImageDestinationCreateWithData(
-                NSMutableData() as CFMutableData, uti as CFString, 1, nil
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let created = listed && CGImageDestinationCreateWithURL(
+                url as CFURL, uti as CFString, 1, nil
             ) != nil
             return DestinationCheck(format: label, uti: uti, advertised: listed, destinationCreated: created)
         }
@@ -61,7 +63,7 @@ extension ProbeWorker {
             let thermal = SystemSnapshot.thermalStateName
             // Allow three full RGBA8 equivalents plus 768 MiB for transient work.
             // A guardrail only. ImageIO owns the encoder's internal allocations.
-            let budget = size.pixels * 12 + 768 * 1_024 * 1_024
+            let budget = size.headroom
             let result: ImageIOResult
             if Task.isCancelled {
                 result = ImageIOResult(status: "Cancelled")
@@ -119,28 +121,30 @@ extension ProbeWorker {
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
            ) else { return ImageIOResult(status: "Synthetic image unavailable") }
 
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            data as CFMutableData, UTType.heic.identifier as CFString, 1, nil
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".heic")
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL, UTType.heic.identifier as CFString, 1, nil
         ) else { return ImageIOResult(status: "Destination creation failed") }
         let options = [kCGImageDestinationLossyCompressionQuality as String: 0.95]
         CGImageDestinationAddImage(destination, image, options as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             return ImageIOResult(status: "HEIC finalization failed")
         }
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let sourceType = CGImageSourceGetType(source),
               (sourceType as String) == UTType.heic.identifier,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
               let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
               let height = properties[kCGImagePropertyPixelHeight as String] as? Int else {
-            return ImageIOResult(status: "Header read failed", encodedBytes: data.length)
+            return ImageIOResult(status: "Header read failed")
         }
         let actual = PixelSize(width: width, height: height)
         return ImageIOResult(
             status: actual == size ? "verified" : "Dimension mismatch",
-            encodedBytes: data.length, decodedHeaderSize: actual,
-            primaryItemType: HEIFInspector.primaryItemType(data as Data)
+            encodedBytes: data.count, decodedHeaderSize: actual,
+            primaryItemType: HEIFInspector.primaryItemType(data)
         )
     }
 }

@@ -2,12 +2,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 
-enum RearLens: String, CaseIterable, Encodable, Sendable {
-    case wide = "builtInWideAngleCamera"
-    case ultraWide = "builtInUltraWideCamera"
-
-    var title: String { self == .wide ? "1× Wide" : "0.5× Ultra Wide" }
-
+extension RearLens {
     var deviceType: AVCaptureDevice.DeviceType {
         self == .wide ? .builtInWideAngleCamera : .builtInUltraWideCamera
     }

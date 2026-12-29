@@ -17,6 +17,7 @@ enum ProbeChecks {
         precondition(dict?["fourCC"] as? String == "rggb")
         checkMotion()
         checkContainers()
+        try CameraChecks.run()
         print("PASS  FourCC, dimensions, JSON, motion timing and HEIF primary item parsing")
     }
 
