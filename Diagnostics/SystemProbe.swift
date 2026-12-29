@@ -2,10 +2,6 @@ import Darwin
 import Foundation
 import os
 
-enum ProbeLog {
-    static let logger = Logger(subsystem: "com.lumenraw.app", category: "HardwareProbe")
-}
-
 struct SystemSnapshot: Encodable, Sendable {
     let modelIdentifier: String
     let iOSVersion: String

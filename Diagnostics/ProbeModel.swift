@@ -2,7 +2,6 @@ import AVFoundation
 import Foundation
 import Observation
 import UIKit
-import os
 
 @MainActor
 @Observable
@@ -29,13 +28,13 @@ final class ProbeModel {
             do {
                 result = try await collect()
                 update("Report ready", 1)
-                ProbeLog.logger.notice("LUMENRAW | REPORT READY")
+                LogStore.shared.notice("LUMENRAW | REPORT READY")
             } catch is CancellationError {
                 message = result == nil ? "Probe stopped." : "Probe stopped. Showing the previous report."
-                ProbeLog.logger.notice("LUMENRAW | PROBE STOPPED")
+                LogStore.shared.notice("LUMENRAW | PROBE STOPPED")
             } catch {
                 message = "Could not create the report. \(error.localizedDescription)"
-                ProbeLog.logger.error("LUMENRAW | REPORT ERROR | \(error.localizedDescription, privacy: .public)")
+                LogStore.shared.error("LUMENRAW | REPORT ERROR | \(error.localizedDescription)")
             }
         }
     }
@@ -55,7 +54,7 @@ final class ProbeModel {
     private func update(_ text: String, _ fraction: Double) {
         step = text
         progress = fraction
-        ProbeLog.logger.notice("LUMENRAW | \(text, privacy: .public)")
+        LogStore.shared.notice("LUMENRAW | \(text)")
     }
 
     private func authorization() async -> String {
@@ -106,7 +105,7 @@ final class ProbeModel {
             update("Testing HEIC at \(size.label)", 0.68 + Double(index) * 0.08)
             let test = await worker.inspectHEIC(size, imageIOAvailable: canWriteHEIC)
             tests.append(test)
-            ProbeLog.logger.notice("HEIC \(size.width) | \(test.imageIO.status, privacy: .public)")
+            LogStore.shared.notice("HEIC \(size.width) | \(test.imageIO.status)")
         }
         try Task.checkCancellation()
         update("Preparing JSON", 0.97)

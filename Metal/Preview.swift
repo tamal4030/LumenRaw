@@ -59,6 +59,7 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
     private let cache: CVMetalTextureCache
     private let slots = DispatchSemaphore(value: 3)
     private var frame = 0
+    private var lastPeaking = false
 
     init(surface: PreviewSurface) throws {
         var textureCache: CVMetalTextureCache?
@@ -102,6 +103,10 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
             let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
             let is601 = matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String)
             var params = SIMD4<UInt32>(flags.rotation, flags.zebra ? 1 : 0, flags.peak ? 1 : 0, is601 ? 1 : 0)
+            if lastPeaking != flags.peak {
+                lastPeaking = flags.peak
+                LogStore.shared.notice("Viewfinder focus peaking \(flags.peak ? "on" : "off")")
+            }
             frame = (frame + 1) % 3
             var bins: MTLBuffer?
             if flags.scope != .off, frame == 0,

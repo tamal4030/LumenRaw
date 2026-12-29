@@ -3,7 +3,8 @@ using namespace metal;
 
 struct Calibration {
     float4 black;
-    float4 gains; // RGB neutral multipliers, white code
+    float4 reciprocalRange; // 1 / (DNG white - site black)
+    float4 gains; // RGB neutral multipliers, UInt16 to DNG scale
     float3x3 transform;
     uint4 geometry; // crop origin, red parity, reserved
 };
@@ -23,8 +24,9 @@ inline float sampleRaw(Mosaic raw, int2 p, constant Calibration& c) {
     uint channel = site(p) ^ c.geometry.z;
     float gain = channel == 0 ? c.gains.x : (channel == 3 ? c.gains.z : 1.0f);
     float black = c.black[site(p)];
-    float code = float(raw.read(uint2(reflectPixel(raw, p))).r);
-    return gain * saturate((code - black) / (c.gains.w - black));
+    float code = float(raw.read(uint2(reflectPixel(raw, p))).r) * c.gains.w;
+    float normalized = max(0.0f, (code - black) * c.reciprocalRange[site(p)]);
+    return normalized * gain;
 }
 
 // Hamilton–Adams green with second differences and a continuous direction blend.
@@ -55,8 +57,9 @@ inline float interpolate(Mosaic raw, Green g, int2 p, int2 axis, constant Calibr
 }
 
 kernel void developBayer(Mosaic raw [[texture(0)]], Green g [[texture(1)]],
-                         texture2d<half, access::write> target [[texture(2)]],
-                         constant Calibration& c [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {
+                         texture2d<float, access::write> target [[texture(2)]],
+                         constant Calibration& c [[buffer(0)]], device float4* samples [[buffer(1)]],
+                         uint2 at [[thread_position_in_grid]]) {
     constexpr int2 X(1, 0), Y(0, 1);
     int2 p = int2(at + c.geometry.xy);
     uint channel = site(p) ^ c.geometry.z;
@@ -73,9 +76,20 @@ kernel void developBayer(Mosaic raw [[texture(0)]], Green g [[texture(1)]],
         float own = sampleRaw(raw,p,c);
         rgb.rb = channel == 0 ? float2(own, other) : float2(other, own);
     }
-    float3 linear = max(c.transform * rgb, 0.0f);
+    // At three-channel sensor saturation WB no longer carries chromatic
+    // information. Fade only those blown highlights toward neutral white.
+    float3 sensor = rgb / c.gains.xyz;
+    float clipped = smoothstep(0.92f, 1.0f, min(sensor.r, min(sensor.g, sensor.b)));
+    float3 linear = max(c.transform * mix(rgb, float3(1), clipped), 0.0f);
+    if (at.x % 15 == 0 && at.y % 15 == 0) {
+        uint stride = (target.get_width() + 14) / 15;
+        samples[(at.y / 15) * stride + at.x / 15] = float4(linear, 1);
+    }
     // Linear shadows and midtones. A differentiable shoulder preserves hue.
     float peak = max(max(linear.r,linear.g),linear.b);
     if (peak > 0.75f) linear *= (1.0f - 0.25f * exp(-4.0f * (peak-0.75f))) / peak;
-    target.write(half4(half3(linear), 1), uint2(at.x, target.get_height()-1-at.y));
+    // Display P3 uses the sRGB transfer curve. Encode once into RGBA16Unorm.
+    float3 encoded = select(1.055f * pow(linear, float3(1.0f/2.4f)) - 0.055f,
+                            12.92f * linear, linear <= 0.0031308f);
+    target.write(float4(encoded, 1), at);
 }

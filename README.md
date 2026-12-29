@@ -1,4 +1,4 @@
-# LumenRaw · Phase 1
+# LumenRaw · Phase 1.1
 
 A single-shot manual camera for iPhone 15 Plus. The app targets arm64 iOS 27.0 and the measured configuration is iPhone15,5 on iOS 27.3. The device report stays local. No increased memory entitlement, third-party runtime, network service or multi-frame mode is required.
 
@@ -6,7 +6,8 @@ A single-shot manual camera for iPhone 15 Plus. The app targets arm64 iOS 27.0 a
 
 - Start on **1× · 12 MP · RAW**. Use the top-left menu for 48 MP processed capture on Wide and the top-right menu for a single output format. Changing to Ultra Wide restores 12 MP. If RAW was selected, switching to 48 MP selects HEIC.
 - Open Camera tools for guides, exposure and focus aids, histogram type, geotagging, crop and Hardware Diagnostics. The grid follows the chosen crop. Dimmed regions remain visible in the 4:3 viewfinder.
-- Tap a parameter and drag the scale. Tap it again to return to the lens selector. Auto applies separately to ISO and shutter. The [iOS 27 priority modes](https://developer.apple.com/documentation/avfoundation/avcapturedevice/autoiso) keep the other variable metered. EV is available in full AE. Temperature and tint share one auto setting. A tap on the viewfinder sets the metering point and autofocus point where applicable. A locked manual focus stays locked.
+- Tap a parameter and drag the scale. Tap it again to return to the lens selector. Auto applies separately to ISO and shutter. The first change locks a numeric pair using the live meter. When one dial remains automatic, the camera checks [priority support for the active format](https://developer.apple.com/documentation/avfoundation/avcapturedevice/format/supportsexposuremodecustom%28lensaperture%3Aduration%3Aiso%3A%29) after settling. On unsupported formats the app uses the exposure meter to adjust that dial. EV is available in full AE. Temperature and tint share one auto setting. Tap the viewfinder to meter and autofocus. A locked manual focus stays locked.
+- Focus peaking marks edges in cyan. It also appears while the Wide focus dial is open. It never changes the saved photo.
 - The timer supports Off, 3, 5 and 10 seconds. Press either hardware shutter or the screen shutter to start or cancel it. Tapping the countdown also cancels it. The shutter indicates when one image is being captured and saved.
 - Photos read/write permission enables automatic album creation and review. Limited access supports the app's own albums. Location is opt-in. Fixes older than 15 seconds, invalid or less accurate than 100 m are omitted, and the camera indicates a missing fix. A shot with a usable fix includes file GPS and a Photos location. Sharing sends the original, including any GPS.
 - Open the thumbnail for the latest 100 album images. Swipe when fitted, double-tap for pixel inspection, pinch and pan, or use the paging arrows. Info shows the full decoded image histogram and capture details. Delete uses the system Photos confirmation.
@@ -21,14 +22,22 @@ A single-shot manual camera for iPhone 15 Plus. The app targets arm64 iOS 27.0 a
 Both cameras support 15 µs to 1 s and gains up to 4. The viewfinder requests 30 FPS. Exposures longer than 1/30 s extend the frame interval. The session actor validates the profile and connected RAW type. A separate video queue renders the full-range 420f planes to a BGRA8 MTKView with at most three frames in flight. Preview aids reflect the live video feed. The sampled live histogram runs every third delivered frame.
 
 - **RAW** starts with AVFoundation's native Bayer DNG. The metadata editor appends TIFF directories and redirects their offsets, preserving strips, tiles and maker data. DefaultCropOrigin and DefaultCropSize are relative to ActiveArea. Readers can ignore the suggested crop.
-- **12 MP rendered files** use the same Bayer capture. Metal reads the 16-bit container, subtracts per-site black levels, applies the as-shot neutral, reconstructs directional green and interpolates color differences. Camera matrices are interpolated by reciprocal color temperature, adapted to D65 and transformed into linear Display P3 with a highlight shoulder. No edge enhancement is baked in. Float32 intermediates use integer-coordinate reads. Missing essential calibration fails explicitly.
+- **12 MP rendered files** use the same Bayer capture. The developer checks the CFA phase and, for supported strips or tiles, compares sensor words against the first DNG codes. Metal subtracts each site's black level before applying green-normalized inverse AsShotNeutral gains. It reconstructs directional green and interpolates color differences. Forward matrices or inverse color matrices map the camera data to XYZ. Bradford adaptation to D65, linear Display P3, a highlight shoulder and one display transfer curve produce the 16-bit master. No sharpening is applied. Missing essential calibration fails explicitly.
 - **48 MP** uses the processed Wide capture. The 16-bit TIFF and 10-bit HEIC containers cannot recover precision already lost in the camera source. The exporter checks actual dimensions before use. There is no 48 MP RAW or ProRAW option.
-- ImageIO writes a physically cropped P3 image to a temporary URL. TIFF requests 16-bit LZW, HEIC uses RGB10 at quality 1 and JPEG uses quality 1. The writer checks dimensions and depth or compression for the precision formats. A failed check is reported instead of silently changing the requested format. Photos imports a single resource. The temporary file is removed at completion.
+- ImageIO writes a physically cropped P3 image to a temporary URL. TIFF requests 16-bit LZW, HEIC uses RGB10 at quality 0.95 and JPEG uses quality 1. Actual sizes depend on scene detail and noise. The writer checks dimensions and depth or compression for the precision formats. Photos imports a single resource. The temporary file is removed at completion.
 - At capture and before large renders the app checks thermal pressure and live process headroom against the probe's 12 bytes per pixel plus 768 MiB budget. The measured 3,181,951,184 bytes of available memory were a snapshot. The standard entitlement is used.
+
+## Error & Crash Logs
+
+Open Camera tools → Error & Crash Logs. An orange dot marks a crash recovered from the preceding launch. Crash reports appear first. Copy and Share use the selected filter. Clear removes every retained report and log after confirmation.
+
+App events are mirrored to the unified log and two rolling 256 KiB UTF-8 files under `Application Support/LumenRaw/logs/`. The console retains the latest 1,000 events and five crash reports. The export entries give sensor statistics, DNG calibration, linear P3 samples before the highlight shoulder, file size and timing. Native DNG saves report a sampled 2×2 cell estimate and bypass the renderer. Inspect reports before sharing because they may include device details, exception reasons and file paths.
+
+An uncaught Objective-C exception records its name, reason and symbolic stack. Fatal signals record the signal name through a pre-opened descriptor, then restore normal fatal termination. These local reports are best effort. A force quit, memory termination or power loss may leave no report.
 
 ## Build and validation
 
-Both workflows run `bash Tests/run.sh` before Xcode. It compiles the original probe tests plus capture plans, CFA selection, crop geometry, exposure, gain bounds, synthetic little- and big-endian DNG metadata and GPS checks under Swift 6 complete concurrency with warnings as errors. XcodeGen reads `project.yml`. The unsigned arm64 build verifies the executable, icon catalog, Metal library and IPA structure.
+Both workflows run `bash Tests/run.sh` on the macOS host before Xcode. The tests cover capture plans, exposure transitions, DNG tags, Bayer normalization, P3 color, log persistence and all five fatal signals in isolated child processes. Swift 6 complete concurrency and warnings as errors are enabled. XcodeGen reads `project.yml`. The unsigned arm64 build verifies the executable, icon catalog, Metal library and IPA structure.
 
 GitHub Actions runs on pushes to main, with a manual Debug or Release option. Codemagic remains a manual M2 workflow. Download the unsigned LumenRaw.ipa and sign it for the target device. No signing credentials are stored in the project.
 

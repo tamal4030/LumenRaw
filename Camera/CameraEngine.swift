@@ -70,6 +70,9 @@ actor CameraEngine: StillCapturing {
     private var stopAfterShot = false
     private var preview: PreviewRenderer?
     private var pending: Set<UUID> = []
+    private enum Priority { case none, waiting, native, metered }
+    private var priority = Priority.none
+    private var preparingShot = false
 
     func start(_ lens: RearLens, controls: Controls, surface: PreviewSurface) throws {
         stopAfterShot = false
@@ -80,6 +83,7 @@ actor CameraEngine: StillCapturing {
                 if preview == nil { preview = try PreviewRenderer(surface: surface) }
                 try configure(lens)
                 session.startRunning()
+                LogStore.shared.notice("Started \(lens.title) format 54")
             }
             guard session.isRunning, !session.isInterrupted,
                   let output, output.connection(with: .video)?.isActive == true,
@@ -89,6 +93,7 @@ actor CameraEngine: StillCapturing {
             }
             try apply(controls)
         } catch {
+            LogStore.shared.error("Camera start \(lens.title) | \(error.localizedDescription)")
             stop()
             throw error
         }
@@ -96,7 +101,10 @@ actor CameraEngine: StillCapturing {
 
     func stop() {
         if receiver != nil { stopAfterShot = true; return }
-        if session.isRunning { session.stopRunning() }
+        if session.isRunning {
+            session.stopRunning()
+            LogStore.shared.notice("Camera stopped")
+        }
         session.beginConfiguration()
         for output in session.outputs { session.removeOutput(output) }
         for input in session.inputs { session.removeInput(input) }
@@ -105,6 +113,7 @@ actor CameraEngine: StillCapturing {
         output = nil
         current = nil
         applied = nil
+        priority = .none
         pending.removeAll()
     }
 
@@ -145,8 +154,6 @@ actor CameraEngine: StillCapturing {
         // Prefer the probed .photo selection. Only pin the active format if
         // adding the video output changed it (AVFoundation then uses inputPriority).
         if device.activeFormat !== format { device.activeFormat = format }
-        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
-        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
         still.maxPhotoQualityPrioritization = .quality
         still.maxPhotoDimensions = maximum
         video.alwaysDiscardsLateVideoFrames = true
@@ -166,13 +173,80 @@ actor CameraEngine: StillCapturing {
         current = lens
     }
 
-    private func completion() -> @Sendable (CMTime) -> Void {
-        let id = UUID()
+    private func completion(_ id: UUID = UUID()) -> @Sendable (CMTime) -> Void {
         pending.insert(id)
         return { [weak self] _ in Task { await self?.settled(id) } }
     }
 
-    private func settled(_ id: UUID) { pending.remove(id) }
+    private func settled(_ id: UUID) {
+        guard pending.remove(id) != nil, pending.isEmpty, priority == .waiting,
+              let device = camera, let applied else { return }
+        // The initial numeric pair is already valid. Only now try to unlock
+        // the companion parameter, and only on a format that supports it.
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            try expose(device, applied, usePriority: true)
+            priority = .native
+        } catch {
+            priority = .metered
+            LogStore.shared.warning("Using metered companion | \(error.localizedDescription)")
+        }
+    }
+
+    /// Called only under the session actor's device configuration lock.
+    private func expose(_ d: AVCaptureDevice, _ c: Controls, setBias: Bool = false,
+                        usePriority: Bool = false, correction: Double = 1) throws {
+        let f = d.activeFormat
+        let low = f.minExposureDuration, high = f.maxExposureDuration
+        let preview = CMTime(value: 1, timescale: 30)
+        guard low.isNumeric, high.isNumeric, low.epoch == 0, high.epoch == 0,
+              let range = f.videoSupportedFrameRateRanges.first(where: {
+                  $0.minFrameDuration.isNumeric && $0.maxFrameDuration.isNumeric &&
+                  $0.minFrameDuration <= preview && preview <= $0.maxFrameDuration && $0.minFrameRate <= 1
+              }), d.isExposureModeSupported(c.autoExposure ? .continuousAutoExposure : .custom) else {
+            throw CameraFailure("The active format cannot apply this exposure.")
+        }
+        let live = d.exposureDuration
+        let liveISO = d.iso
+        let plan = try ExposurePlan(c, liveSeconds: live.isNumeric ? live.seconds : .nan, liveISO: Double(liveISO),
+                                    minSeconds: low.seconds, maxSeconds: high.seconds, minISO: f.minISO,
+                                    maxISO: f.maxISO, maxFrameSeconds: range.maxFrameDuration.seconds,
+                                    correction: correction)
+        let rounded = plan.seconds == ExposurePlan.preview ? preview :
+            CMTime(seconds: plan.seconds, preferredTimescale: 1_000_000_000)
+        let duration = min(high, range.maxFrameDuration, max(low, rounded))
+        let frame = c.autoExposure ? preview : max(preview, duration)
+        if correction != 1 {
+            if c.iso == nil && abs(liveISO - plan.iso) < 0.5 { return }
+            if c.shutter == nil && abs(live.seconds - duration.seconds) < 0.000001 { return }
+        }
+        guard duration.isNumeric, duration.value > 0, duration.timescale > 0, duration.epoch == 0,
+              duration >= low, duration <= high, frame <= range.maxFrameDuration,
+              plan.iso.isFinite, plan.iso >= f.minISO, plan.iso <= f.maxISO else {
+            throw CameraFailure("Custom shutter or ISO is outside the current format.")
+        }
+        let time = usePriority && c.shutter == nil ? AVCaptureDevice.autoExposureDuration : duration
+        let iso = usePriority && c.iso == nil ? AVCaptureDevice.autoISO : plan.iso
+        if !c.autoExposure {
+            guard (!usePriority || d.exposureMode == .custom),
+                  f.supportsExposureModeCustom(lensAperture: AVCaptureDevice.currentLensAperture,
+                                               duration: time, iso: iso) else {
+                throw CameraFailure("Unsupported exposure combination on \(current?.title ?? "camera").")
+            }
+        }
+        let bias = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, Float(c.autoExposure ? c.ev : 0)))
+        let mode = c.autoExposure ? "AE" : (usePriority ? (c.iso == nil ? "auto ISO" : "auto S") : "custom")
+        LogStore.shared.notice("Exposure \(current?.title ?? "") \(mode) live=\(live.seconds)s/\(liveISO) " +
+            "S=\(duration.value)/\(duration.timescale) ISO=\(plan.iso) EV=\(bias) " +
+            "limits=\(low.seconds)...\(high.seconds)s/\(f.minISO)...\(f.maxISO) frame=\(preview.seconds)...\(frame.seconds)s")
+        let id = UUID()
+        if let reason = LRSetExposure(d, c.autoExposure, time, iso, frame, bias, setBias, completion(id)) {
+            pending.remove(id)
+            LogStore.shared.error("Exposure rejected | \(reason)")
+            throw CameraFailure("The camera rejected this exposure. Try Auto.")
+        }
+    }
 
     func apply(_ requested: Controls, point: CGPoint? = nil) throws {
         guard let device = camera, let current, receiver == nil else { return }
@@ -186,27 +260,19 @@ actor CameraEngine: StillCapturing {
         if let point, device.isExposurePointOfInterestSupported {
             device.exposurePointOfInterest = point
         }
-        if old == nil || old?.iso != c.iso || old?.shutter != c.shutter || point != nil {
-            let format = device.activeFormat
-            let frame = CMTime(value: 1, timescale: 30)
-            let exposure = c.shutter.map {
-                CMTime(seconds: $0.bounded(format.minExposureDuration.seconds...format.maxExposureDuration.seconds),
-                       preferredTimescale: 1_000_000_000)
+        let biasChanged = old?.ev != c.ev || old?.autoExposure != c.autoExposure
+        if biasChanged || old?.iso != c.iso || old?.shutter != c.shutter || point != nil {
+            priority = .none
+            do {
+                try expose(device, c, setBias: biasChanged)
+                if (c.iso == nil) != (c.shutter == nil) { priority = .waiting }
+            } catch {
+                applied = nil
+                throw error
             }
-            device.activeVideoMaxFrameDuration = max(frame, exposure ?? frame)
-            if c.autoExposure {
-                device.exposureMode = .continuousAutoExposure
-            } else {
-                let iso = c.iso.map { min(format.maxISO, max(format.minISO, Float($0))) }
-                device.setExposureModeCustom(duration: exposure ?? AVCaptureDevice.autoExposureDuration,
-                                             iso: iso ?? AVCaptureDevice.autoISO, completionHandler: completion())
-            }
-        }
-        if old?.ev != c.ev || old?.autoExposure != c.autoExposure {
-            let ev = min(device.maxExposureTargetBias, max(device.minExposureTargetBias, Float(c.autoExposure ? c.ev : 0)))
-            device.setExposureTargetBias(ev, completionHandler: completion())
         }
         if old == nil || c.kelvin != old?.kelvin || c.tint != old?.tint {
+            LogStore.shared.notice("WB \(c.kelvin.map { String($0) } ?? "auto") tint=\(c.tint)")
             if let k = c.kelvin {
                 let wb = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: Float(k), tint: Float(c.tint))
                 let gains = safe(device.deviceWhiteBalanceGains(for: wb), device)
@@ -216,6 +282,7 @@ actor CameraEngine: StillCapturing {
             }
         }
         if current == .wide, old == nil || c.focus != old?.focus || point != nil {
+            LogStore.shared.notice("Focus \(c.focus.map { String($0) } ?? "auto")")
             if let focus = c.focus {
                 device.setFocusModeLocked(lensPosition: Float(focus), completionHandler: completion())
             } else {
@@ -233,14 +300,28 @@ actor CameraEngine: StillCapturing {
     }
 
     func read() -> Reading? {
-        guard session.isRunning, !session.isInterrupted, let d = camera else { return nil }
+        guard session.isRunning, !session.isInterrupted, let d = camera, let current else { return nil }
+        if priority == .metered, pending.isEmpty, receiver == nil, !preparingShot, let applied,
+           let correction = ExposurePlan.correction(offset: d.exposureTargetOffset) {
+            do {
+                try d.lockForConfiguration()
+                defer { d.unlockForConfiguration() }
+                try expose(d, applied, correction: correction)
+            } catch {
+                priority = .none
+                LogStore.shared.error("Companion metering stopped | \(error.localizedDescription)")
+            }
+        }
         let wb = d.temperatureAndTintValues(for: safe(d.deviceWhiteBalanceGains, d))
-        return Reading(iso: Double(d.iso), seconds: d.exposureDuration.seconds,
+        return Reading(iso: Double(d.iso).bounded(current.iso), seconds: d.exposureDuration.seconds.bounded(Controls.seconds),
                        kelvin: Double(wb.temperature).bounded(2500...10000),
-                       tint: Double(wb.tint).bounded(-150...150), focus: Double(d.lensPosition))
+                       tint: Double(wb.tint).bounded(-150...150), focus: Double(d.lensPosition).bounded(0...1))
     }
 
     func take(_ plan: CapturePlan, controls: Controls, orientation: Int, location: Position?) async throws -> CapturedStill {
+        guard !preparingShot else { throw CameraFailure("Another photo is in progress.") }
+        preparingShot = true
+        defer { preparingShot = false }
         try apply(controls)
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while !pending.isEmpty && ContinuousClock.now < deadline {

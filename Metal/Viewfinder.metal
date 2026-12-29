@@ -29,17 +29,23 @@ fragment half4 viewPixel(Vertex v [[stage_in]], texture2d<half> y [[texture(0)]]
     if (p.x == 3) t = float2(1 - t.y, t.x);
     float l = y.sample(linearPlane, t).r;
     float3 rgb = videoRGB(l, float2(uv.sample(linearPlane, t).rg), p.w);
-    if (p.z) {
-        float2 step = 1.0f / float2(y.get_width(), y.get_height());
-        float2 dx = float2(step.x, 0), dy = float2(0, step.y);
-        float lap = 4*l - y.sample(linearPlane, t - dx).r - y.sample(linearPlane, t + dx).r
-                        - y.sample(linearPlane, t - dy).r - y.sample(linearPlane, t + dy).r;
-        float detail = smoothstep(0.10f, 0.32f, abs(lap));
-        rgb = mix(rgb, float3(1, 0.12f, 0.08f), 0.94f * detail);
-    }
     if (p.y && l > 0.98f) {
         float stripe = fract((v.position.x + v.position.y) / 24.0f);
         rgb = mix(rgb, float3(stripe < 0.5f ? 0.02f : 1.0f), 0.85f);
+    }
+    if (p.z != 0) {
+        // One drawable pixel per tap, even when the 12 MP feed is downsampled
+        // or rotated. A unit vertical/horizontal step has magnitude one.
+        float2 pitch = max(fwidth(t), 1.0f / float2(y.get_width(), y.get_height()));
+        float2 dx = float2(pitch.x, 0), dy = float2(0, pitch.y);
+        float tl = y.sample(linearPlane, t-dx-dy).r, tr = y.sample(linearPlane, t+dx-dy).r;
+        float bl = y.sample(linearPlane, t-dx+dy).r, br = y.sample(linearPlane, t+dx+dy).r;
+        float left = y.sample(linearPlane, t-dx).r, right = y.sample(linearPlane, t+dx).r;
+        float top = y.sample(linearPlane, t-dy).r, bottom = y.sample(linearPlane, t+dy).r;
+        float2 sobel = 0.25f * float2(tr + 2*right + br - tl - 2*left - bl,
+                                    bl + 2*bottom + br - tl - 2*top - tr);
+        float edge = smoothstep(0.045f, 0.105f, length(sobel));
+        rgb = mix(rgb, float3(0, 1, 1), edge);
     }
     return half4(half3(rgb), 1);
 }

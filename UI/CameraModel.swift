@@ -4,7 +4,7 @@ import Photos
 import SwiftUI
 
 enum Panel: String, Identifiable {
-    case review, diagnostics
+    case review, diagnostics, logs
     var id: String { rawValue }
 }
 
@@ -38,8 +38,12 @@ final class CameraModel {
     var dial: Dial?
     var active = false
     var busy = false
-    var notice: String?
-    var problem: String?
+    var notice: String? {
+        didSet { if let notice { LogStore.shared.warning(notice) } }
+    }
+    var problem: String? {
+        didSet { if let problem { LogStore.shared.error(problem) } }
+    }
     var retry = 0
     var reticle: CGPoint?
     var thumbnail: UIImage?
@@ -51,6 +55,8 @@ final class CameraModel {
         cancelTimer()
         sensors.track(false)
         if !enabled {
+            tuneTask?.cancel()
+            reticleTask?.cancel()
             await engine.stop()
             return
         }
@@ -102,6 +108,8 @@ final class CameraModel {
 
     func switchLens(_ lens: RearLens) {
         guard !locked, lens != plan.lens else { return }
+        tuneTask?.cancel()
+        reticleTask?.cancel()
         active = false
         dial = nil
         reticle = nil
@@ -122,7 +130,10 @@ final class CameraModel {
         tuneTask?.cancel()
         tuneTask = Task {
             guard !Task.isCancelled else { return }
-            do { try await engine.apply(next) } catch { notice = error.localizedDescription }
+            do { try await engine.apply(next) } catch {
+                guard !Task.isCancelled else { return }
+                notice = error.localizedDescription
+            }
         }
     }
 
@@ -190,7 +201,10 @@ final class CameraModel {
                 try await exporter.save(still, into: album)
                 if geotag && fix == nil { notice = "Saved without GPS. No recent location fix." }
                 await refresh()
-            } catch { notice = "Photo not saved. \(error.localizedDescription)" }
+            } catch {
+                LogStore.shared.error("Capture/export \(plan.format.label) | \(error.localizedDescription)")
+                notice = "Photo not saved. \(error.localizedDescription)"
+            }
         }
     }
 }

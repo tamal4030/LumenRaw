@@ -22,6 +22,8 @@
     <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>LSSupportsGameMode</key>
+    <false/>
     <key>NSCameraUsageDescription</key>
     <string>Use the rear cameras for the live viewfinder, manual photography and hardware diagnostics.</string>
     <key>NSMotionUsageDescription</key>

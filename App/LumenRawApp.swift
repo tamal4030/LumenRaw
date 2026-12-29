@@ -1,10 +1,11 @@
 import SwiftUI
-import os
 
 @main
 struct LumenRawApp: App {
     init() {
-        ProbeLog.logger.notice("LUMENRAW | PHASE 1 | CAMERA STARTUP")
+        CrashHandler.install()
+        let system = SystemSnapshot.read()
+        LogStore.shared.notice("LumenRaw 1.1 startup | \(system.modelIdentifier) iOS \(system.iOSVersion)")
     }
 
     var body: some Scene {

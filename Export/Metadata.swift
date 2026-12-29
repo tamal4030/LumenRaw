@@ -113,16 +113,16 @@ struct NativeDNG {
         return Directory(entries: entries, next: try number(bytes, end, 4, little))
     }
 
-    private static func values(_ bytes: Data, _ entry: Data, _ little: Bool) throws -> [Double] {
+    private static func values(_ bytes: Data, _ entry: Data, _ little: Bool, prefix: Int? = nil) throws -> [Double] {
         let type = try number(entry, 2, 2, little)
         let count = try number(entry, 4, 4, little)
-        guard count <= 256, let width = [1: 1, 3: 2, 4: 4, 5: 8, 10: 8, 13: 4][type] else {
+        guard count <= 256 || prefix != nil, let width = [1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 10: 8, 13: 4][type] else {
             throw invalid
         }
         let inline = count * width <= 4
         let storage = inline ? entry : bytes
         let start = inline ? 8 : try number(entry, 8, 4, little)
-        return try (0..<count).map { index in
+        return try (0..<min(count, prefix ?? count)).map { index in
             let at = start + index * width
             let n = try number(storage, at, min(width, 4), little)
             guard width == 8 else { return Double(n) }
@@ -140,6 +140,28 @@ struct NativeDNG {
         let main = try Self.directory(data, root, little)
         guard let entry = sensor.entries[key] ?? main.entries[key] else { return [] }
         return try Self.values(data, entry, little)
+    }
+
+    /// Sample the first strip/tile at the same origin as the CVPixelBuffer.
+    /// Only a short prefix is needed, even for multi-megabyte compressed DNGs.
+    func referenceCodes() throws -> [UInt16] {
+        let sensor = try Self.directory(data, raw, little)
+        let tiled = sensor.entries[324] != nil
+        guard let offsets = sensor.entries[tiled ? 324 : 273],
+              let counts = sensor.entries[tiled ? 325 : 279],
+              let offset = try Self.values(data, offsets, little, prefix: 1).first,
+              let length = try Self.values(data, counts, little, prefix: 1).first,
+              offset >= 8, length >= 32, offset + length <= Double(data.count) else { return [] }
+        let start = Int(offset)
+        switch try tag(259).first ?? 1 {
+        case 1:
+            guard try tag(258).first == 16 else { return [] }
+            return try (0..<16).map { UInt16(try Self.number(data, start + 2 * $0, 2, little)) }
+        case 7:
+            let bytes = Array(data[start..<(start + min(8192, Int(length)))])
+            return (try? LosslessPrefix.read(bytes)) ?? []
+        default: return []
+        }
     }
 
     func gpsTag(_ key: Int) throws -> [Double] {

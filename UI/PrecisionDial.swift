@@ -51,7 +51,7 @@ enum Dial: String, CaseIterable {
         switch self {
         case .ev: Controls.bias(value)
         case .shutter: Controls.duration(value)
-        case .iso: "\(Int(value.rounded()))"
+        case .iso: String(format: "%.0f", value)
         case .kelvin: "\(Int(value.rounded())) K"
         case .tint: String(format: "%+.0f", value)
         case .focus: String(format: "%.2f", value)
@@ -117,7 +117,10 @@ struct PrecisionDial: View {
             .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
                 let start = anchor ?? index
                 anchor = start
-                let delta = Int((drag.translation.width / spacing).rounded())
+                let distance = Double(drag.translation.width / spacing)
+                guard distance.isFinite else { return }
+                let bound = Double(values.count)
+                let delta = Int(distance.bounded(-bound...bound).rounded())
                 dial.set(values[min(values.count - 1, max(0, start - delta))], model)
             }.onEnded { _ in anchor = nil })
             .accessibilityElement()

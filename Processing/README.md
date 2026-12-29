@@ -1,5 +1,7 @@
 # Still processing
 
-The camera hands off an immutable CapturedStill. StillDeveloping returns a cropped, sensor-oriented CIImage tagged with its working space. RawDeveloper uses per-shot DNG calibration and the two Metal kernels in Metal/Demosaic.metal. PhotoExporting owns file formats and album delivery. The untouched sensor resource stays separate from the rendered branch. ReviewDecoder only operates on the selected Photos original.
+The camera hands off an immutable CapturedStill. StillDeveloping returns a cropped, sensor-oriented 16-bit CGImage tagged Display P3. RawDeveloper reads per-shot DNG calibration and uses the two Metal kernels in Metal/Demosaic.metal. PhotoExporting owns file formats and album delivery. TIFF takes the master directly. Native DNG bypasses rendering. ReviewDecoder only operates on the selected Photos original.
+
+SensorSamples measures the whole UInt16 plane without stride padding. When available, the first uncompressed or lossless JPEG codes establish the buffer-to-DNG scale. Other layouts use the occupied bits and word padding. An inconsistent reference stops rendering. Linear P3 statistics sample every fifteenth pixel on each axis before the shoulder, alternating the CFA phase. The native DNG path samples complete CFA cells separately for diagnostics. A diagnostic failure never blocks the native save.
 
 Keep future capture strategies behind StillCapturing. Bound every surface by actual process headroom and the texture edge limit. Preserve absolute sensor parity when introducing tiles.

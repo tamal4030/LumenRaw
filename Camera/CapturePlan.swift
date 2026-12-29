@@ -96,8 +96,8 @@ struct Controls: Equatable, Sendable {
 
     mutating func constrain(_ lens: RearLens) {
         ev = ev.bounded(-3...3)
-        shutter = shutter?.bounded(Self.seconds)
-        iso = iso?.bounded(lens.iso)
+        shutter = shutter.flatMap { $0.isFinite ? $0.bounded(Self.seconds) : nil }
+        iso = iso.flatMap { $0.isFinite ? $0.bounded(lens.iso) : nil }
         kelvin = kelvin?.bounded(2500...10000)
         tint = kelvin == nil ? 0 : tint.bounded(-150...150)
         focus = lens == .wide ? focus?.bounded(0...1) : nil

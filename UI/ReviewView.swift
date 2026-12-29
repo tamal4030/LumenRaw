@@ -91,6 +91,7 @@ struct ReviewView: View {
             if let original { ActivitySheet(url: original) }
         }
         .onDisappear { clear() }
+        .onChange(of: error) { if let error { LogStore.shared.error("Review | \(error)") } }
     }
 
     private func page(_ delta: Int) {

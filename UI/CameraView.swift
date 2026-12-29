@@ -83,6 +83,7 @@ struct CameraView: View {
                         }
                 }
             case .review: ReviewView(album: model.album)
+            case .logs: LogConsoleView()
             }
         }
     }
@@ -225,6 +226,7 @@ struct CameraView: View {
                     Link("Settings", destination: url)
                 }
                 Button("Diagnostics") { model.panel = .diagnostics }
+                Button("Logs") { model.panel = .logs }
             }.font(.callout.weight(.medium)).buttonStyle(.glass)
         }
         .padding(20).glassEffect(.regular, in: .rect(cornerRadius: 26))
@@ -270,15 +272,9 @@ private struct CameraDrawer: View {
                     }
                 }
                 Divider()
-                Button {
-                    model.drawer = false
-                    model.panel = .diagnostics
-                } label: {
-                    HStack {
-                        Label("Hardware Diagnostics", systemImage: "waveform.path.ecg")
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.caption)
-                    }
+                HStack(spacing: 10) {
+                    destination("Hardware Diagnostics", "waveform.path.ecg", .diagnostics)
+                    destination("Error & Crash Logs", "doc.text", .logs)
                 }
             }
             .font(.subheadline.weight(.medium)).padding(18)
@@ -286,6 +282,21 @@ private struct CameraDrawer: View {
         .scrollIndicators(.hidden)
         .background(.black.opacity(0.54), in: .rect(cornerRadius: 28))
         .glassEffect(.regular, in: .rect(cornerRadius: 28))
+    }
+
+    private func destination(_ title: String, _ icon: String, _ panel: Panel) -> some View {
+        let alert = panel == .logs && LogStore.shared.hasUnreadCrash
+        return Button {
+            model.drawer = false
+            model.panel = panel
+        } label: {
+            HStack(spacing: 6) {
+                Label(title, systemImage: icon).multilineTextAlignment(.leading)
+                if alert { Circle().fill(.orange).frame(width: 7, height: 7) }
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .accessibilityValue(alert ? "New crash report" : "")
     }
 
     private func tool(_ label: String, _ icon: String, _ on: Binding<Bool>) -> some View {

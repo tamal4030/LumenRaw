@@ -1,76 +1,70 @@
 import AVFoundation
-import CoreImage
+import CoreGraphics
 import Metal
 import simd
 
 protocol StillDeveloping {
-    func develop(_ still: CapturedStill) throws -> CIImage
+    func develop(_ still: CapturedStill) throws -> CGImage
 }
 
+/// Matches Metal's float4 / float4 / float4 / float3x3 / uint4 ABI.
 private struct Calibration {
-    var black: SIMD4<Float>
-    var gains: SIMD4<Float>
-    var transform: simd_float3x3
-    var geometry: SIMD4<UInt32>
+    let black: SIMD4<Float>
+    let reciprocalRange: SIMD4<Float>
+    let gains: SIMD4<Float>
+    let transform: simd_float3x3
+    let geometry: SIMD4<UInt32>
+}
 
-    init(_ dng: NativeDNG, shot: Shot, bayer: Bayer, crop: Crop) throws {
-        let levels = try dng.tag(50714).map { Float($0) }
-        let neutral = try dng.tag(50728).map { Float($0) }
-        guard let white = try dng.tag(50717).first, white > 0,
-              levels.count == 1 || levels.count == 4, levels.allSatisfy({ $0 >= 0 && $0 < Float(white) }),
-              neutral.count == 3, neutral.allSatisfy({ $0 > 0 }) else {
-            throw CameraFailure("This RAW has no usable black, white or neutral calibration.")
-        }
-        black = SIMD4(levels[0], levels[1 % levels.count], levels[2 % levels.count], levels[3 % levels.count])
-        let n = SIMD3(neutral[0], neutral[1], neutral[2]) / neutral[1]
-        gains = SIMD4(1 / n.x, 1, 1 / n.z, Float(white))
-
-        // DNG matrices are row-major XYZ → camera. Interpolate dual illuminants
-        // in reciprocal kelvin using the actual CalibrationIlluminant tags.
-        func matrix(_ tag: Int) throws -> simd_float3x3? {
-            let m = try dng.tag(tag).map { Float($0) }
-            guard m.count == 9 else { return nil }
-            return simd_float3x3(rows: [SIMD3(m[0], m[1], m[2]), SIMD3(m[3], m[4], m[5]), SIMD3(m[6], m[7], m[8])])
-        }
-        func kelvin(_ code: Double?) -> Double? {
-            switch code {
-            case 17: 2856
-            case 18: 4874
-            case 19: 6774
-            case 20: 5503
-            case 21: 6504
-            case 22: 7504
-            case 23: 5003
-            default: nil
+private func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: MTLTexture?) throws -> Calibration {
+    let size = PixelSize.gate
+    let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+    guard let bayer = Bayer(rawValue: CVPixelBufferGetPixelFormatType(buffer)),
+          bayer == shot.plan.lens.bayer, !CVPixelBufferIsPlanar(buffer),
+          CVPixelBufferGetWidth(buffer) == size.width, CVPixelBufferGetHeight(buffer) == size.height,
+          rowBytes >= size.width * 2, rowBytes.isMultiple(of: 2),
+          CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+        throw CameraFailure("Unexpected RAW size, stride or Bayer layout.")
+    }
+    defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw CameraFailure("Missing RAW pixels.") }
+    let words = UnsafeRawPointer(base).assumingMemoryBound(to: UInt16.self)
+    let samples = SensorSamples(words: words, width: size.width, height: size.height, stride: rowBytes / 2)
+    let log = LogStore.shared
+    log.notice("RAW \(FourCC(bayer.rawValue).fourCC) UInt16 min/median/max=" +
+        "\(samples.minimum)/\(samples.median)/\(samples.maximum) mask=\(String(samples.usedBits, radix: 16)) stride=\(rowBytes)")
+    let profile = try BayerCalibration(dng: dng, bayer: bayer, kelvin: shot.reading.kelvin)
+    log.notice("DNG \(profile.metadata)")
+    let sameOrigin = try dng.tag(256).first == Double(size.width) && dng.tag(257).first == Double(size.height)
+    let reference = sameOrigin ? try dng.referenceCodes() : []
+    let scale = try samples.scale(reference: reference, bits: profile.bits, white: profile.white)
+    log.notice("RAW scale=\(scale.factor) from \(scale.source) buffer=\(samples.prefix) DNG=\(reference)")
+    let crop = shot.plan.ratio.crop(size)
+    if let raw {
+        raw.replace(region: MTLRegionMake2D(0, 0, size.width, size.height), mipmapLevel: 0,
+                    withBytes: base, bytesPerRow: rowBytes)
+    } else {
+        // Native DNG bypasses rendering. Report a 2x2 CFA-cell estimate
+        // without allocating any full-size Metal intermediates.
+        var values: [SIMD4<Float>] = []
+        for y in stride(from: crop.y, to: crop.y + crop.size.height - 1, by: 32) {
+            for x in stride(from: crop.x, to: crop.x + crop.size.width - 1, by: 32) {
+                let index = y * (rowBytes / 2) + x
+                func site(_ i: Int) -> Float {
+                    let word = words[index + (i >> 1) * (rowBytes / 2) + (i & 1)]
+                    return profile.normalized(UInt16(littleEndian: word), site: i, scale: scale.factor)
+                }
+                let rgb = SIMD3(site(profile.redSite), (site(1) + site(2)) * 0.5, site(3 ^ profile.redSite))
+                let linear = profile.transform * (rgb * profile.gains)
+                values.append(SIMD4(simd_max(linear, .zero), 1))
             }
         }
-        let first = try matrix(50721)
-        let second = try matrix(50722)
-        guard var xyzToCamera = first ?? second else { throw CameraFailure("Missing DNG camera color matrix.") }
-        if let a = first, let b = second, let ta = kelvin(try dng.tag(50778).first),
-           let tb = kelvin(try dng.tag(50779).first), ta != tb {
-            let mix = Float(((1 / shot.reading.kelvin - 1 / ta) / (1 / tb - 1 / ta)).bounded(0...1))
-            xyzToCamera = a * (1 - mix) + b * mix
-        }
-        let bad = CameraFailure("Invalid camera color calibration.")
-        guard abs(xyzToCamera.determinant) > 1e-7 else { throw bad }
-        let toXYZ = xyzToCamera.inverse * simd_float3x3(diagonal: n)
-        let whiteXYZ = toXYZ * SIMD3<Float>(repeating: 1)
-        let bradford = simd_float3x3(rows: [
-            SIMD3(0.8951, 0.2664, -0.1614), SIMD3(-0.7502, 1.7135, 0.0367), SIMD3(0.0389, -0.0685, 1.0296)
-        ])
-        let cone = bradford * whiteXYZ
-        guard cone.min() > 0 else { throw bad }
-        let ratio = (bradford * SIMD3<Float>(0.950456, 1, 1.089058)) / cone
-        let adapt = bradford.inverse * simd_float3x3(diagonal: ratio) * bradford
-        let p3 = simd_float3x3(rows: [
-            SIMD3(2.493497, -0.931384, -0.402711), SIMD3(-0.829489, 1.762664, 0.023625),
-            SIMD3(0.035846, -0.076172, 0.956885)
-        ])
-        let baseline = try dng.tag(50730).first ?? 0
-        transform = p3 * adapt * toXYZ * Float(exp2(baseline.bounded(-4...4)))
-        geometry = SIMD4(UInt32(crop.x), UInt32(crop.y), UInt32(bayer.redSite), 0)
+        log.notice("DNG cell estimate linear P3 min/median/max \(try SensorSamples.linearStats(values))")
     }
+    return Calibration(black: profile.black,
+        reciprocalRange: SIMD4<Float>(repeating: 1) / (SIMD4<Float>(repeating: profile.white) - profile.black),
+        gains: SIMD4(profile.gains, scale.factor), transform: profile.transform,
+        geometry: SIMD4(UInt32(crop.x), UInt32(crop.y), UInt32(profile.redSite), 0))
 }
 
 struct RawDeveloper: StillDeveloping {
@@ -91,49 +85,47 @@ struct RawDeveloper: StillDeveloping {
         color = try device.makeComputePipelineState(function: second)
     }
 
-    func develop(_ still: CapturedStill) throws -> CIImage {
+    static func logNative(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot) {
+        do { _ = try inspect(buffer, dng: dng, shot: shot, raw: nil) }
+        catch { LogStore.shared.warning("DNG inspection skipped | \(error.localizedDescription)") }
+    }
+
+    func develop(_ still: CapturedStill) throws -> CGImage {
         let size = PixelSize.gate
         let crop = still.shot.plan.ratio.crop(size)
-        guard let buffer = still.photo.pixelBuffer,
-              let bayer = Bayer(rawValue: CVPixelBufferGetPixelFormatType(buffer)),
-              bayer == still.shot.plan.lens.bayer,
-              CVPixelBufferGetWidth(buffer) == size.width, CVPixelBufferGetHeight(buffer) == size.height,
-              CVPixelBufferGetBytesPerRow(buffer) >= size.width * 2 else {
-            throw CameraFailure("Unexpected RAW size, stride or Bayer layout.")
-        }
-        var constants = try autoreleasepool {
-            guard let bytes = still.photo.fileDataRepresentation() else { throw CameraFailure("No DNG calibration.") }
-            return try Calibration(NativeDNG(bytes), shot: still.shot, bayer: bayer, crop: crop)
-        }
         func texture(_ format: MTLPixelFormat, _ dimensions: PixelSize) throws -> MTLTexture {
             guard max(dimensions.width, dimensions.height) <= 16384 else { throw CameraFailure("Texture too large.") }
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: dimensions.width,
                                                                height: dimensions.height, mipmapped: false)
-            desc.storageMode = format == .r16Uint ? .shared : .private
+            desc.storageMode = format == .r32Float ? .private : .shared
             desc.usage = format == .r16Uint ? .shaderRead : [.shaderRead, .shaderWrite]
             guard let result = device.makeTexture(descriptor: desc) else { throw CameraFailure("RAW allocation failed.") }
             return result
         }
         let raw = try texture(.r16Uint, size)
-        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
-            throw CameraFailure("RAW buffer unavailable.")
+        var constants = try autoreleasepool {
+            guard let buffer = still.photo.pixelBuffer, let bytes = still.photo.fileDataRepresentation() else {
+                throw CameraFailure("No DNG calibration.")
+            }
+            return try inspect(buffer, dng: NativeDNG(bytes), shot: still.shot, raw: raw)
         }
-        do {
-            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-            guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw CameraFailure("Missing RAW pixels.") }
-            raw.replace(region: MTLRegionMake2D(0, 0, size.width, size.height), mipmapLevel: 0,
-                        withBytes: base, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer))
-        }
-
         let greens = try texture(.r32Float, size)
-        let result = try texture(.rgba16Float, crop.size)
+        let result = try texture(.rgba16Unorm, crop.size)
+        let count = ((crop.size.width + 14) / 15) * ((crop.size.height + 14) / 15)
+        guard let samples = device.makeBuffer(length: count * MemoryLayout<SIMD4<Float>>.stride,
+                                              options: .storageModeShared) else {
+            throw CameraFailure("Cannot allocate linear RGB samples.")
+        }
         guard let command = queue.makeCommandBuffer() else { throw CameraFailure("Metal is busy.") }
         for (pipeline, target) in [(green, greens), (color, result)] {
             guard let encoder = command.makeComputeCommandEncoder() else { throw CameraFailure("Metal encoder unavailable.") }
             encoder.setComputePipelineState(pipeline)
             encoder.setTexture(raw, index: 0)
             encoder.setTexture(greens, index: 1)
-            if target === result { encoder.setTexture(result, index: 2) }
+            if target === result {
+                encoder.setTexture(result, index: 2)
+                encoder.setBuffer(samples, offset: 0, index: 1)
+            }
             encoder.setBytes(&constants, length: MemoryLayout<Calibration>.stride, index: 0)
             encoder.dispatchThreads(MTLSize(width: target.width, height: target.height, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
@@ -141,9 +133,28 @@ struct RawDeveloper: StillDeveloping {
         }
         command.commit()
         command.waitUntilCompleted()
-        guard command.status == .completed, let space = CGColorSpace(name: CGColorSpace.linearDisplayP3),
-              let image = CIImage(mtlTexture: result, options: [.colorSpace: space]) else {
+        guard command.status == .completed, let space = CGColorSpace(name: CGColorSpace.displayP3) else {
             throw CameraFailure(command.error?.localizedDescription ?? "Metal RAW rendering failed.")
+        }
+        let first = samples.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let stats = try SensorSamples.linearStats(Array(UnsafeBufferPointer(start: first, count: count)))
+        LogStore.shared.notice("Metal linear P3 before shoulder n=\(count) min/median/max \(stats)")
+        // Preserve the encoded 16-bit master, including in TIFF. The first
+        // sensor row is the top CGImage row. EXIF supplies camera orientation.
+        let rowBytes = result.width * 8
+        var pixels = Data(count: rowBytes * result.height)
+        try pixels.withUnsafeMutableBytes { bytes in
+            guard let base = bytes.baseAddress else { throw CameraFailure("No rendered pixels.") }
+            result.getBytes(base, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, 0, result.width, result.height),
+                            mipmapLevel: 0)
+        }
+        let alpha = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+        guard let provider = CGDataProvider(data: pixels as CFData),
+              let image = CGImage(width: result.width, height: result.height, bitsPerComponent: 16,
+                                  bitsPerPixel: 64, bytesPerRow: rowBytes, space: space,
+                                  bitmapInfo: [.byteOrder16Little, alpha], provider: provider, decode: nil,
+                                  shouldInterpolate: false, intent: .defaultIntent) else {
+            throw CameraFailure("Cannot create the 16-bit Display P3 master.")
         }
         return image
     }

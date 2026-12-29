@@ -15,6 +15,8 @@ actor PhotoExporter: PhotoExporting {
 
     func save(_ still: CapturedStill, into album: PhotoAlbum) async throws {
         let shot = still.shot
+        let start = ContinuousClock.now
+        LogStore.shared.notice("Export \(shot.plan.lens.title) \(shot.plan.format.label) \(shot.plan.dimensions.label)")
         let name = "LumenRaw-\(UUID().uuidString).\(shot.plan.format.rawValue.lowercased())"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -26,13 +28,17 @@ actor PhotoExporter: PhotoExporting {
                     throw CameraFailure("Native Bayer DNG unavailable.")
                 }
                 var native = try NativeDNG(bytes)
+                RawDeveloper.logNative(buffer, dng: native, shot: shot)
                 try native.annotate(shot)
                 try native.data.write(to: url)
             } else {
                 try render(still, to: url)
             }
         }
+        let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        LogStore.shared.notice("Encoded \(shot.plan.format.label) \(bytes) bytes in \(start.duration(to: .now))")
         try await album.importFile(url, shot: shot)
+        LogStore.shared.notice("Photo saved in \(start.duration(to: .now))")
     }
 
     private func render(_ still: CapturedStill, to url: URL) throws {
@@ -44,21 +50,26 @@ actor PhotoExporter: PhotoExporting {
             throw CameraFailure("Display P3 unavailable.")
         }
         if context == nil {
-            context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false, .workingFormat: CIFormat.RGBAh])
+            // For already-encoded P3 masters this is a depth conversion only.
+            context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false,
+                .workingColorSpace: space, .workingFormat: CIFormat.RGBAh])
         }
         guard let context else { throw CameraFailure("Rendering unavailable.") }
-        let image: CIImage
+        let master: CGImage
         if plan.high {
             guard let native = still.photo.cgImageRepresentation(),
                   native.width == plan.dimensions.width, native.height == plan.dimensions.height else {
                 throw CameraFailure("The camera did not deliver the requested 8064 × 6048 pixels.")
             }
-            image = CIImage(cgImage: native).cropped(to: CGRect(x: crop.x, y: crop.y,
-                                                             width: crop.size.width, height: crop.size.height))
+            guard let cropped = native.cropping(to: CGRect(x: crop.x, y: crop.y,
+                                                           width: crop.size.width, height: crop.size.height)) else {
+                throw CameraFailure("Could not crop the processed photo.")
+            }
+            master = cropped
         } else {
             if developer == nil { developer = try RawDeveloper(device) }
             guard let developer else { throw CameraFailure("RAW developer unavailable.") }
-            image = try developer.develop(still)
+            master = try developer.develop(still)
         }
         let type: UTType
         let format: CIFormat
@@ -79,6 +90,7 @@ actor PhotoExporter: PhotoExporting {
         case .heic:
             type = .heic
             format = .RGB10
+            options[kCGImageDestinationLossyCompressionQuality as String] = 0.95
         case .jpeg:
             type = .jpeg
             format = .RGBA8
@@ -91,8 +103,17 @@ actor PhotoExporter: PhotoExporting {
         exif[kCGImagePropertyExifColorSpace as String] = 65535
         options[kCGImagePropertyExifDictionary as String] = exif
         options[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
-        guard let bitmap = context.createCGImage(image, from: image.extent, format: format, colorSpace: space),
-              let writer = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
+        let bitmap: CGImage
+        if !plan.high && plan.format == .tiff {
+            bitmap = master
+        } else {
+            let image = CIImage(cgImage: master)
+            guard let converted = context.createCGImage(image, from: image.extent, format: format, colorSpace: space) else {
+                throw CameraFailure("Cannot convert to \(plan.format.label).")
+            }
+            bitmap = converted
+        }
+        guard let writer = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
             throw CameraFailure("Could not prepare the \(plan.format.label) encoder.")
         }
         CGImageDestinationAddImage(writer, bitmap, options as CFDictionary)
