@@ -1,0 +1,76 @@
+workflows:
+  lumenraw-unsigned-ipa:
+    name: Build unsigned LumenRaw IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    # Manual builds only. Leave automatic trigger events unset.
+    environment:
+      xcode: latest
+      vars:
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    scripts:
+      - name: Verify the Apple toolchain
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          xcodebuild -showsdks
+          xcrun swiftc --version
+          [[ "$(uname -m)" == arm64 ]]
+          [[ "$(xcodebuild -version)" == "Xcode 27."* ]]
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 27.* ]]
+
+      - name: Generate project
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          plutil -lint App/Info.plist
+          xcodegen generate --spec project.yml
+
+      - name: Run host checks
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          mkdir -p /tmp/lumenraw-ci
+          xcrun --sdk macosx swiftc -swift-version 6 -warnings-as-errors \
+            Diagnostics/Measurements.swift Export/HEIFInspector.swift Tests/ProbeChecks.swift \
+            -o /tmp/lumenraw-ci/ProbeChecks
+          /tmp/lumenraw-ci/ProbeChecks
+
+      - name: Build unsigned arm64 device application
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          xcodebuild -project LumenRaw.xcodeproj -scheme LumenRaw \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath /tmp/lumenraw-ci/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Validate bundle and package Payload
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          app="/tmp/lumenraw-ci/DerivedData/Build/Products/Release-iphoneos/LumenRaw.app"
+          plutil -lint "$app/Info.plist"
+          [[ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" == com.lumenraw.app ]]
+          [[ "$(plutil -extract MinimumOSVersion raw "$app/Info.plist")" == 27.0 ]]
+          [[ -x "$app/LumenRaw" && -f "$app/Assets.car" ]]
+          [[ ! -e "$app/embedded.mobileprovision" && ! -e "$app/_CodeSignature" ]]
+          xcrun lipo "$app/LumenRaw" -verify_arch arm64
+          mkdir -p build/Payload
+          ditto "$app" build/Payload/LumenRaw.app
+          cd build
+          zip -q -r -y LumenRaw.ipa Payload
+          unzip -tq LumenRaw.ipa
+          unzip -Z1 LumenRaw.ipa > entries.txt
+          grep -Fx 'Payload/LumenRaw.app/LumenRaw' entries.txt
+          shasum -a 256 LumenRaw.ipa
+
+    artifacts:
+      - build/LumenRaw.ipa

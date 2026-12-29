@@ -2,7 +2,13 @@
 
 An iPhone hardware and sensor probe for the iPhone 15 Plus. The project targets iOS 27.0 on arm64, with iOS 27.3 or later as the intended test environment. All reported capabilities come from the running device or a documented Metal family limit. The app contains no camera viewfinder, shutter, processing pipeline, shaders, account system or network client.
 
-## First build from Windows
+## Manual Release build on Codemagic
+
+After pushing to `main`, open LumenRaw in Codemagic, select **Start new build**, choose `main` and **Build unsigned LumenRaw IPA**, then start the build. Download `LumenRaw.ipa` from the build artifacts and sign it with Sideloadly or SideStore.
+
+Codemagic uses an M2 Mac mini with a 30-minute limit. Builds are manual only. The workflow checks that `latest` supplies Xcode 27.x and the iPhoneOS 27.x SDK before installing tools or compiling.
+
+## GitHub Actions fallback from Windows
 
 The source ZIP expands directly into a repository root. Keep the hidden `.github` folder. If you use the prepared workspace, it already has a new local `main` branch. If you extracted into an empty folder, run `git init -b main` there first.
 
