@@ -7,11 +7,12 @@ struct SensorSamples {
     let maximum: Int
     let usedBits: UInt16
     let prefix: [UInt16]
+    let prefixX: Int
+    let prefixY: Int
 
     /// Input pointers stay inside the pixel buffer lock. Never include the
     /// stride padding in the distribution or use a normalized texture read.
-    init(words: UnsafePointer<UInt16>, width: Int, height: Int, stride: Int,
-         referenceOrigin: UnsafePointer<UInt16>? = nil) {
+    init(words: UnsafePointer<UInt16>, width: Int, height: Int, stride: Int) {
         var histogram = [Int](repeating: 0, count: 65536)
         var mask: UInt16 = 0
         for y in 0..<height {
@@ -23,7 +24,17 @@ struct SensorSamples {
             }
         }
         usedBits = mask
-        prefix = (0..<min(width, 16)).map { UInt16(littleEndian: (referenceOrigin ?? words)[$0]) }
+        // Start at the first real gate code, even if a masked run crosses a row.
+        var x = 0, y = 0
+        while y < height && words[y * stride + x] == 0 {
+            x += 1
+            if x == width { x = 0; y += 1 }
+        }
+        prefixX = x
+        prefixY = y
+        prefix = y == height ? [] : (0..<min(width - x, 16)).map {
+            UInt16(littleEndian: words[y * stride + x + $0])
+        }
         minimum = histogram.firstIndex { $0 != 0 } ?? 0
         maximum = histogram.lastIndex { $0 != 0 } ?? 0
         var count = 0
@@ -33,20 +44,27 @@ struct SensorSamples {
         } ?? 0
     }
 
-    func scale(reference: [UInt16], bits: Int, white: Float) throws -> (factor: Float, source: String) {
+    func scale(reference: [UInt16], bits: Int, white: Float, bayer: Bayer? = nil) throws -> (factor: Float, source: String) {
         let bad = CameraFailure("The Bayer codes do not match the DNG sample alignment.")
         let ceiling = (1 << bits) - 1
-        if reference.count == prefix.count, reference.contains(where: { $0 > 0 }) {
-            // Use exact DNG sample correspondence, including in dark scenes
-            // where the maximum alone cannot distinguish left and right alignment.
+        let paired = zip(prefix, reference).filter { $0.0 != 0 && $0.1 != 0 }
+        let measured14 = bayer != nil && white <= 4095 && (4096...16383).contains(maximum)
+        if !paired.isEmpty {
+            // Match truncated DNG codes. The low two bits can contain real
+            // sensor precision, even when the file stores only 12 bits.
             for shift in -8...8 {
                 let factor = Float(exp2(Double(shift)))
-                if zip(prefix, reference).allSatisfy({ (Float($0.0) * factor).rounded(.down) == Float($0.1) }) {
+                if paired.allSatisfy({ (Float($0.0) * factor).rounded(.down) == Float($0.1) }) {
+                    if measured14 && factor != 0.25 { break }
                     guard Float(maximum) * factor < Float(ceiling + 1) else { throw bad }
-                    return (factor, "DNG prefix")
+                    return (factor, "active DNG samples")
                 }
             }
-            throw bad
+            if !measured14 { throw bad }
+        }
+        if measured14 {
+            guard maximum >> 2 <= min(ceiling, Int(white)) else { throw bad }
+            return (0.25, "14-bit Bayer / 12-bit DNG range")
         }
         // Other compression or masked prefix. Only discard padding when
         // both the occupied high bits and the zero low bits support a shift.
@@ -77,6 +95,7 @@ struct SensorLayout {
     let stride: Int
     let phase: Int
     let bufferPhase: Int
+    let dngGate: Crop
     let sameOrigin: Bool
     var offset: Int { origin.y * stride + origin.x }
 
@@ -109,6 +128,7 @@ struct SensorLayout {
         origin = Crop(x: x, y: y, size: gate)
         phase = (dx & 1) | ((dy & 1) << 1)
         bufferPhase = (x & 1) | ((y & 1) << 1)
-        sameOrigin = x == edges[1] + dx && y == edges[0] + dy
+        dngGate = Crop(x: edges[1] + dx, y: edges[0] + dy, size: gate)
+        sameOrigin = origin == dngGate
     }
 }

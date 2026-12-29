@@ -6,7 +6,8 @@ struct Calibration {
     float4 reciprocalRange; // 1 / (DNG white - site black)
     float4 gains; // RGB neutral multipliers, UInt16 to DNG scale
     float3x3 transform;
-    uint4 geometry; // crop origin, red parity, reserved
+    uint4 geometry; // crop origin, red parity, Natural look
+    float4 limits; // measured pre-WB saturation knee and clip
 };
 
 using Mosaic = texture2d<ushort, access::read>;
@@ -45,16 +46,23 @@ inline float saturationMask(Mosaic raw, int2 p, constant Calibration& c) {
     float adjacent = max(supported(raw,p,X,c), supported(raw,p,Y,c));
     float diagonal = max(supported(raw,p,X+Y,c), supported(raw,p,X-Y,c));
     float evidence = max(own, max(adjacent, diagonal));
-    return smoothstep(0.92f, 0.96f, evidence) * smoothstep(0.06f, 0.24f, own);
+    return smoothstep(c.limits.x, c.limits.y, evidence) * smoothstep(0.06f, 0.24f, own);
 }
 
 // Compress luminance, then fit the entire chroma vector into the available
 // P3 gamut with a single scale. This keeps the neutral axis and hue intact.
-inline float3 shoulder(float3 linear, float clipped) {
+inline float3 shoulder(float3 linear, float clipped, bool natural) {
     float y = dot(linear, float3(0.2289746f, 0.6917385f, 0.0792869f));
     float light = max(0.0f, y);
-    float mapped = light > 0.75f ? 1.0f - 0.25f * exp(-4.0f * (light-0.75f)) : light;
-    float3 chroma = (linear - y) * (mapped / max(light, 1e-7f));
+    // Global, black-anchored toe. The shoulder has unit slope at the join.
+    float lifted = natural ? light * (1.0f + 0.24f * exp(-light / 0.075f)) : light;
+    float knee = natural ? 0.58f : 0.75f;
+    float head = 1.0f - knee;
+    float mapped = lifted > knee ? 1.0f - head * exp(-(lifted - knee) / head) : lifted;
+    float peak = max(linear.r, max(linear.g, linear.b));
+    float saturation = (peak - min(linear.r, min(linear.g, linear.b))) / max(peak, 1e-7f);
+    float vibrance = natural ? 1.0f + 0.07f * saturate(1.0f - saturation) : 1.0f;
+    float3 chroma = (linear - y) * (vibrance * mapped / max(light, 1e-7f));
     float top = max(chroma.r, max(chroma.g, chroma.b));
     float bottom = min(chroma.r, min(chroma.g, chroma.b));
     float scale = min(1.0f, min((1.0f-mapped)/max(top, 1e-7f), mapped/max(-bottom, 1e-7f)));
@@ -81,12 +89,16 @@ kernel void directionalGreen(Mosaic raw [[texture(0)]], texture2d<float, access:
     green.write(float4(center), at);
 }
 
-inline float delta(Mosaic raw, Green g, int2 p, constant Calibration& c) {
-    return sampleRaw(raw,p,c) - g.read(uint2(reflectPixel(raw,p))).r;
+inline float delta(Mosaic raw, Green g, int2 p, float center, constant Calibration& c) {
+    float neighbor = g.read(uint2(reflectPixel(raw,p))).r;
+    // Reject bright-side color differences at dark window frames. This also
+    // protects dark pixels whose own saturation mask is correctly zero.
+    float spill = smoothstep(0.25f, 0.65f, neighbor - center) * (1.0f - smoothstep(0.08f, 0.3f, center));
+    return (sampleRaw(raw,p,c) - neighbor) * (1.0f - spill);
 }
 
-inline float interpolate(Mosaic raw, Green g, int2 p, int2 axis, constant Calibration& c) {
-    return 0.5f * (delta(raw,g,p-axis,c) + delta(raw,g,p+axis,c));
+inline float interpolate(Mosaic raw, Green g, int2 p, int2 axis, float center, constant Calibration& c) {
+    return 0.5f * (delta(raw,g,p-axis,center,c) + delta(raw,g,p+axis,center,c));
 }
 
 kernel void developBayer(Mosaic raw [[texture(0)]], Green g [[texture(1)]],
@@ -99,23 +111,26 @@ kernel void developBayer(Mosaic raw [[texture(0)]], Green g [[texture(1)]],
     float center = g.read(uint2(p)).r;
     float3 rgb = float3(center);
     if (channel == 1 || channel == 2) {
-        rgb.r += interpolate(raw,g,p,channel == 1 ? X : Y,c);
-        rgb.b += interpolate(raw,g,p,channel == 1 ? Y : X,c);
+        rgb.r += interpolate(raw,g,p,channel == 1 ? X : Y,center,c);
+        rgb.b += interpolate(raw,g,p,channel == 1 ? Y : X,center,c);
     } else {
-        float4 d = float4(delta(raw,g,p-X-Y,c), delta(raw,g,p+X+Y,c),
-                          delta(raw,g,p+X-Y,c), delta(raw,g,p-X+Y,c));
+        float4 d = float4(delta(raw,g,p-X-Y,center,c), delta(raw,g,p+X+Y,center,c),
+                          delta(raw,g,p+X-Y,center,c), delta(raw,g,p-X+Y,center,c));
         float2 w = 1.0f / (abs(d.xz - d.yw) + 0.0001f);
         float other = center + 0.5f * dot(d.xz + d.yw, w) / (w.x + w.y);
         float own = sampleRaw(raw,p,c);
         rgb.rb = channel == 0 ? float2(own, other) : float2(other, own);
     }
     float clipped = saturationMask(raw,p,c);
-    float3 linear = c.transform * rgb;
+    // Remove WB-induced chroma before the camera matrix can amplify it.
+    // The mask is local, based on sensor evidence, never a bright WB gain.
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    float3 linear = c.transform * mix(rgb, float3(peak), clipped);
     if (at.x % 15 == 0 && at.y % 15 == 0) {
         uint stride = (target.get_width() + 14) / 15;
         samples[(at.y / 15) * stride + at.x / 15] = float4(linear, 1);
     }
-    linear = shoulder(linear, clipped);
+    linear = shoulder(linear, clipped, c.geometry.w != 0u);
     // Display P3 uses the sRGB transfer curve. Encode once into RGBA16Unorm.
     float3 encoded = select(1.055f * pow(max(linear, 0.0f), float3(1.0f/2.4f)) - 0.055f,
                             12.92f * linear, linear <= 0.0031308f);

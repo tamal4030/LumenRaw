@@ -1,12 +1,11 @@
 import Foundation
 
-/// DNG compression 7 (lossless JPEG, SOF3). Read just the first 16 CFA codes
-/// to establish the relationship between the two representations. On row zero
-/// every predictive mode uses the previous sample of the same component.
+/// SOF3 predictive coding requires decoding preceding samples, including the
+/// optical border. Only return the requested window in the active mosaic.
 enum LosslessPrefix {
     private enum Failure: Error { case unsupported }
 
-    static func read(_ bytes: [UInt8]) throws -> [UInt16] {
+    static func read(_ bytes: [UInt8], x: Int = 0, y: Int = 0, count: Int = 16) throws -> [UInt16] {
         var cursor = 0
         func byte() throws -> Int {
             guard cursor < bytes.count else { throw Failure.unsupported }
@@ -15,7 +14,7 @@ enum LosslessPrefix {
         }
         func word() throws -> Int { try byte() * 256 + byte() }
         guard try word() == 0xffd8 else { throw Failure.unsupported }
-        var precision = 0, components = 0
+        var precision = 0, components = 0, rowWords = 0
         var order: [Int] = []
         var tables: [Int: [Int: Int]] = [:]
         while cursor < bytes.count {
@@ -26,11 +25,13 @@ enum LosslessPrefix {
             switch marker {
             case 0xffc3:
                 precision = try byte()
-                _ = try word()
+                let height = try word()
                 let width = try word()
                 components = try byte()
+                rowWords = width * components
                 guard (2...16).contains(precision), [1, 2, 4].contains(components),
-                      width * components >= 16 else { throw Failure.unsupported }
+                      x >= 0, y >= 0, y < height, (1...16).contains(count),
+                      x <= rowWords - count, y * rowWords + x <= 1_048_576 else { throw Failure.unsupported }
                 for _ in 0..<components {
                     order.append(try byte())
                     guard try byte() == 0x11 else { throw Failure.unsupported }
@@ -62,7 +63,8 @@ enum LosslessPrefix {
                     guard let table = tables[try byte() >> 4] else { throw Failure.unsupported }
                     lookup.append(table)
                 }
-                _ = try word()
+                let predictor = try byte()
+                guard (1...7).contains(predictor), try byte() == 0 else { throw Failure.unsupported }
                 let shift = try byte() & 15
                 guard shift < precision, cursor == end else { throw Failure.unsupported }
                 var buffer = 0, left = 0
@@ -75,9 +77,12 @@ enum LosslessPrefix {
                     left -= 1
                     return (buffer >> left) & 1
                 }
-                var last = Array(repeating: 1 << (precision - shift - 1), count: components)
+                let first = y * rowWords + x
+                let initial = 1 << (precision - shift - 1)
+                var row = Array(repeating: initial, count: rowWords)
+                var upperLeft = Array(repeating: initial, count: components)
                 var codes: [UInt16] = []
-                for i in 0..<16 {
+                for i in 0..<(first + count) {
                     let plane = i % components
                     var code = 1
                     repeat {
@@ -91,9 +96,25 @@ enum LosslessPrefix {
                         for _ in 0..<size { delta = try delta * 2 + bit() }
                         if delta < 1 << (size - 1) { delta -= (1 << size) - 1 }
                     }
-                    last[plane] += delta
-                    guard let value = UInt16(exactly: last[plane] << shift) else { throw Failure.unsupported }
-                    codes.append(value)
+                    let col = i % rowWords
+                    let above = row[col]
+                    var prediction = above
+                    if col >= components {
+                        let leftCode = row[col - components], corner = upperLeft[plane]
+                        switch i < rowWords ? 1 : predictor {
+                        case 1: prediction = leftCode
+                        case 2: prediction = above
+                        case 3: prediction = corner
+                        case 4: prediction = leftCode + above - corner
+                        case 5: prediction = leftCode + ((above - corner) >> 1)
+                        case 6: prediction = above + ((leftCode - corner) >> 1)
+                        default: prediction = (leftCode + above) >> 1
+                        }
+                    }
+                    upperLeft[plane] = above
+                    row[col] = prediction + delta
+                    guard let value = UInt16(exactly: row[col] << shift) else { throw Failure.unsupported }
+                    if i >= first { codes.append(value) }
                 }
                 return codes
             default: break

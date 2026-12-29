@@ -115,8 +115,9 @@ struct CameraView: View {
         Menu {
             ForEach(model.plan.formats, id: \.self) { kind in
                 Button { model.plan.format = kind } label: {
-                    if model.plan.format == kind { Label(kind.label, systemImage: "checkmark") }
-                    else { Text(kind.label) }
+                    let title = model.plan.label(for: kind)
+                    if model.plan.format == kind { Label(title, systemImage: "checkmark") }
+                    else { Text(title) }
                 }
             }
         } label: {
@@ -124,7 +125,7 @@ struct CameraView: View {
                 .foregroundStyle(Color.cameraYellow)
                 .frame(minWidth: 74, minHeight: 38).glassEffect()
         }
-        .accessibilityLabel(model.plan.format.label)
+        .accessibilityLabel(model.plan.formatLabel)
     }
 
     private var thumbnail: some View {
@@ -323,6 +324,19 @@ private struct CameraDrawer: View {
                 Picker("Aspect ratio", selection: $model.plan.ratio) {
                     ForEach(FrameRatio.allCases, id: \.self) { ratio in Text(ratio.rawValue).tag(ratio) }
                 }.pickerStyle(.segmented)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Zero Process Look")
+                        Spacer(minLength: 6)
+                        Picker("Zero Process Look", selection: $model.plan.look) {
+                            ForEach(ZeroProcessLook.allCases, id: \.self) { look in
+                                Text(look.rawValue).tag(look)
+                            }
+                        }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 162)
+                            .disabled(!model.plan.rendersBayer)
+                    }
+                    Text(model.lookCaption).font(.caption).foregroundStyle(.secondary)
+                }
                 Grid(horizontalSpacing: 10, verticalSpacing: 10) {
                     GridRow {
                         tool("Grid", "grid", $model.grid)

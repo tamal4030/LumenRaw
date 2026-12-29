@@ -22,6 +22,11 @@ final class CameraModel {
     private let tick = UISelectionFeedbackGenerator()
 
     var plan = CapturePlan()
+    var lookCaption: String {
+        if plan.high { return "48 MP uses the camera’s processed image." }
+        if plan.format == .raw { return "Applies to 12 MP TIFF, HEIC and JPEG. RAW stays native." }
+        return plan.look == .natural ? "Lifted shadows and a soft highlight roll-off." : "Neutral color and linear midtones for grading."
+    }
     var controls = Controls()
     var reading = Reading()
     var histogram: [UInt32] = []
@@ -99,6 +104,7 @@ final class CameraModel {
                         active = false
                         cancelTimer()
                         try await engine.start(plan.lens, controls: controls, surface: surface)
+                        guard !Task.isCancelled else { return }
                         active = true
                         misses = 0
                     }
@@ -272,7 +278,7 @@ final class CameraModel {
                 if geotag && fix == nil { notice = "Saved without GPS. No recent location fix." }
                 await refresh()
             } catch {
-                LogStore.shared.error("Capture/export \(plan.format.label) | \(error.localizedDescription)")
+                LogStore.shared.error("Capture/export \(plan.formatLabel) | \(error.localizedDescription)")
                 notice = "Photo not saved. \(error.localizedDescription)"
             }
         }

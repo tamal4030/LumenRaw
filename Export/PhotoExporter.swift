@@ -5,6 +5,24 @@ import ImageIO
 import Metal
 import UniformTypeIdentifiers
 
+/// Change only the shot tags when AVFoundation packages the camera HEIC.
+/// Keep the camera's maker notes (including Apple HDR headroom) and attachments.
+private final class CameraTags: NSObject, AVCapturePhotoFileDataRepresentationCustomizer {
+    let shot: Shot
+    init(_ shot: Shot) { self.shot = shot }
+
+    func replacementMetadata(for photo: AVCapturePhoto) -> [String: Any]? {
+        var tags = photo.metadata
+        tags[kCGImagePropertyOrientation as String] = shot.orientation
+        tags[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
+        var tiff = tags[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
+        tiff[kCGImagePropertyTIFFOrientation as String] = shot.orientation
+        tiff[kCGImagePropertyTIFFImageDescription as String] = shot.description.replacingOccurrences(of: "×", with: "x")
+        tags[kCGImagePropertyTIFFDictionary as String] = tiff
+        return tags
+    }
+}
+
 protocol PhotoExporting: Sendable {
     func save(_ still: CapturedStill, into album: PhotoAlbum) async throws -> PixelSize
 }
@@ -16,7 +34,7 @@ actor PhotoExporter: PhotoExporting {
     func save(_ still: CapturedStill, into album: PhotoAlbum) async throws -> PixelSize {
         let shot = still.shot
         let start = ContinuousClock.now
-        LogStore.shared.notice("Export \(shot.plan.lens.title) \(shot.plan.format.label) \(shot.plan.dimensions.label)")
+        LogStore.shared.notice("Export \(shot.plan.lens.title) \(shot.plan.formatLabel) \(shot.plan.dimensions.label)")
         let name = "LumenRaw-\(UUID().uuidString).\(shot.plan.format.rawValue.lowercased())"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -39,7 +57,7 @@ actor PhotoExporter: PhotoExporting {
             }
         }
         let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        LogStore.shared.notice("Encoded \(shot.plan.format.label) \(bytes) bytes in \(start.duration(to: .now))")
+        LogStore.shared.notice("Encoded \(shot.plan.formatLabel) \(bytes) bytes in \(start.duration(to: .now))")
         try await album.importFile(url, shot: shot)
         LogStore.shared.notice("Photo saved in \(start.duration(to: .now))")
         return delivered
@@ -59,6 +77,8 @@ actor PhotoExporter: PhotoExporting {
                 .workingColorSpace: space, .workingFormat: CIFormat.RGBAh])
         }
         guard let context else { throw CameraFailure("Rendering unavailable.") }
+        var gainMap: GainMap?
+        var makerNotes: Any?
         let master: CGImage
         if plan.high {
             guard let native = still.photo.cgImageRepresentation() else {
@@ -73,6 +93,31 @@ actor PhotoExporter: PhotoExporting {
             // Keep the processed route even for 12 MP. Admission for the larger
             // request has already succeeded before capture.
             if delivered.pixels >= plan.dimensions.pixels { try WorkBudget.check(delivered) }
+            if plan.usesISPGainMap {
+                let data = still.photo.fileDataRepresentation(with: CameraTags(shot)) ?? still.photo.fileDataRepresentation()
+                let source = data.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }
+                let captured = source.flatMap(GainMap.read)
+                LogStore.shared.notice("ISP HDR captured=\(captured?.label ?? (source == nil ? "unreadable" : "none"))")
+                if let captured, let source, let data {
+                    guard let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+                          info[kCGImagePropertyPixelWidth as String] as? Int == delivered.width,
+                          info[kCGImagePropertyPixelHeight as String] as? Int == delivered.height else {
+                        throw CameraFailure("HDR source dimensions differ from the camera image.")
+                    }
+                    if plan.format == .heic, crop.size == delivered,
+                       CGImageSourceGetType(source) as String? == UTType.heic.identifier,
+                       (info[kCGImagePropertyOrientation as String] as? Int ?? 1) == shot.orientation,
+                       (info[kCGImagePropertyGPSDictionary as String] != nil) == (shot.location != nil) {
+                        try data.write(to: url)
+                        try verifyHDR(url, expected: captured)
+                        LogStore.shared.notice("ISP native HEIC depth=\(info[kCGImagePropertyDepth as String] as? Int ?? 0)")
+                        return delivered
+                    }
+                    let maker = kCGImagePropertyMakerAppleDictionary as String
+                    makerNotes = info[maker] ?? still.photo.metadata[maker]
+                    gainMap = try captured.cropped(crop, from: delivered, orientation: shot.orientation)
+                }
+            }
             guard let cropped = native.cropping(to: CGRect(x: crop.x, y: crop.y,
                                                            width: crop.size.width, height: crop.size.height)) else {
                 throw CameraFailure("Could not crop the processed photo.")
@@ -124,16 +169,21 @@ actor PhotoExporter: PhotoExporting {
         } else {
             let image = CIImage(cgImage: master)
             guard let converted = context.createCGImage(image, from: image.extent, format: format, colorSpace: space) else {
-                throw CameraFailure("Cannot convert to \(plan.format.label).")
+                throw CameraFailure("Cannot convert to \(plan.formatLabel).")
             }
             bitmap = converted
         }
         guard let writer = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
-            throw CameraFailure("Could not prepare the \(plan.format.label) encoder.")
+            throw CameraFailure("Could not prepare the \(plan.formatLabel) encoder.")
         }
+        if let makerNotes { options[kCGImagePropertyMakerAppleDictionary as String] = makerNotes }
         CGImageDestinationAddImage(writer, bitmap, options as CFDictionary)
+        if let gainMap {
+            CGImageDestinationAddAuxiliaryDataInfo(writer, gainMap.type, gainMap.info as CFDictionary)
+        }
         guard CGImageDestinationFinalize(writer) else { throw CameraFailure("Image encoding failed. Check available storage.") }
-        let malformed = CameraFailure("The encoder did not preserve the requested \(plan.format.label) properties.")
+        if plan.usesISPGainMap { try verifyHDR(url, expected: gainMap) }
+        let malformed = CameraFailure("The encoder did not preserve the requested \(plan.formatLabel) properties.")
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
               info[kCGImagePropertyPixelWidth as String] as? Int == crop.size.width,
@@ -147,5 +197,15 @@ actor PhotoExporter: PhotoExporting {
         }
         if shot.location != nil && info[kCGImagePropertyGPSDictionary as String] == nil { throw malformed }
         return delivered
+    }
+
+    private func verifyHDR(_ url: URL, expected: GainMap?) throws {
+        let source = CGImageSourceCreateWithURL(url as CFURL, nil)
+        let actual = source.flatMap(GainMap.read)
+        let preserved = expected != nil && actual != nil && expected?.size == actual?.size
+        LogStore.shared.notice("ISP HDR exported=\(actual?.label ?? "none") preserved=\(preserved)")
+        if expected != nil && !preserved {
+            throw CameraFailure("The encoder did not retain the camera HDR gain map.")
+        }
     }
 }

@@ -13,5 +13,5 @@ clang -Wall -Wextra -Werror Diagnostics/CrashSignals.c Tests/SignalChecks.c -o "
 "${compiler[@]}" -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
     Diagnostics/Measurements.swift Diagnostics/LogStore.swift Camera/CapturePlan.swift Camera/ExposurePlan.swift \
     Processing/BayerCalibration.swift Processing/SensorSamples.swift Processing/LosslessPrefix.swift Export/Metadata.swift \
-    Export/HEIFInspector.swift Tests/*.swift -o "$out/Checks"
+    Export/GainMap.swift Export/HEIFInspector.swift Tests/*.swift -o "$out/Checks"
 "$out/Checks"

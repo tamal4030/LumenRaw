@@ -41,14 +41,15 @@ private func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: M
     guard let base = address else { throw CameraFailure("Missing RAW pixels.") }
     let storage = UnsafeRawPointer(base).assumingMemoryBound(to: UInt16.self)
     let words = storage.advanced(by: layout.offset)
-    let samples = SensorSamples(words: words, width: size.width, height: size.height, stride: layout.stride,
-                                referenceOrigin: layout.sameOrigin ? storage : nil)
+    let samples = SensorSamples(words: words, width: size.width, height: size.height, stride: layout.stride)
     log.notice("RAW UInt16 min/median/max=\(samples.minimum)/\(samples.median)/\(samples.maximum) " +
                "mask=\(String(samples.usedBits, radix: 16))")
-    let reference = layout.sameOrigin ? try dng.referenceCodes() : []
-    log.notice("RAW sameOrigin=\(layout.sameOrigin) buffer=\(samples.prefix) DNG=\(reference)")
-    let scale = try samples.scale(reference: reference, bits: profile.bits, white: profile.white)
-    log.notice("RAW scale=\(scale.factor) from \(scale.source)")
+    let reference = (try? dng.referenceCodes(layout: layout, samples: samples)) ?? []
+    let x = layout.dngGate.x + samples.prefixX, y = layout.dngGate.y + samples.prefixY
+    log.notice("RAW activeDNG=\(x),\(y) sameOrigin=\(layout.sameOrigin) buffer=\(samples.prefix) DNG=\(reference)")
+    let scale = try samples.scale(reference: reference, bits: profile.bits, white: profile.white, bayer: bayer)
+    log.notice("RAW scale=\(scale.factor) from \(scale.source) clip=\(profile.clip) " +
+               "look=\(raw == nil ? "native" : shot.plan.look.rawValue)")
     let crop = shot.plan.ratio.crop(size)
     if let raw {
         raw.replace(region: MTLRegionMake2D(0, 0, size.width, size.height), mipmapLevel: 0,
@@ -72,10 +73,7 @@ private func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: M
         }
         log.notice("DNG cell estimate linear P3 min/median/max \(try SensorSamples.linearStats(values))")
     }
-    return Calibration(black: profile.black,
-        reciprocalRange: SIMD4<Float>(repeating: 1) / (SIMD4<Float>(repeating: profile.white) - profile.black),
-        gains: SIMD4(profile.gains, scale.factor), transform: profile.transform,
-        geometry: SIMD4(UInt32(crop.x), UInt32(crop.y), UInt32(profile.redSite), 0))
+    return profile.constants(crop: crop, scale: scale.factor, look: shot.plan.look)
 }
 
 struct RawDeveloper: StillDeveloping {

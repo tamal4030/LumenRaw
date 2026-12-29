@@ -3,17 +3,18 @@ workflows:
     name: Build unsigned LumenRaw IPA
     instance_type: mac_mini_m2
     max_build_duration: 30
-    # Manual builds only. Leave automatic trigger events unset.
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
     environment:
       xcode: latest
       vars:
         HOMEBREW_NO_INSTALL_CLEANUP: "1"
     scripts:
-      - name: Run host checks
-        script: |
-          #!/bin/bash
-          bash Tests/run.sh
-
       - name: Verify the Apple toolchain
         script: |
           #!/bin/bash
@@ -25,6 +26,14 @@ workflows:
           [[ "$(uname -m)" == arm64 ]]
           [[ "$(xcodebuild -version)" == "Xcode 27."* ]]
           [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 27.* ]]
+          if ! xcrun -sdk iphoneos metal --version > /dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Run host checks
+        script: |
+          #!/bin/bash
+          bash Tests/run.sh
 
       - name: Generate project
         script: |
@@ -41,9 +50,6 @@ workflows:
         script: |
           #!/bin/bash
           set -euo pipefail
-          if ! xcrun -sdk iphoneos metal --version > /dev/null 2>&1; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
           xcodebuild -project LumenRaw.xcodeproj -scheme LumenRaw \
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' -derivedDataPath /tmp/lumenraw-ci/DerivedData \
@@ -60,6 +66,8 @@ workflows:
           plutil -lint "$app/Info.plist"
           [[ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" == com.lumenraw.app ]]
           [[ "$(plutil -extract MinimumOSVersion raw "$app/Info.plist")" == 27.0 ]]
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" == 1.3.0 ]]
+          [[ "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" == 5 ]]
           [[ -x "$app/LumenRaw" && -f "$app/Assets.car" && -s "$app/default.metallib" ]]
           [[ ! -e "$app/embedded.mobileprovision" && ! -e "$app/_CodeSignature" ]]
           xcrun lipo "$app/LumenRaw" -verify_arch arm64

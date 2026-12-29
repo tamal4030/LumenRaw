@@ -5,7 +5,9 @@ struct LumenRawApp: App {
     init() {
         CrashHandler.install()
         let system = SystemSnapshot.read()
-        LogStore.shared.notice("LumenRaw 1.1 startup | \(system.modelIdentifier) iOS \(system.iOSVersion)")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        LogStore.shared.notice("LumenRaw \(version) (\(build)) startup | \(system.modelIdentifier) iOS \(system.iOSVersion)")
     }
 
     var body: some Scene {

@@ -60,11 +60,20 @@ enum OutputKind: String, CaseIterable, Sendable {
     }
 }
 
+enum ZeroProcessLook: String, CaseIterable, Sendable {
+    case natural = "Natural", flat = "Flat"
+}
+
 struct CapturePlan: Equatable, Sendable {
     var lens = RearLens.wide
     var ratio = FrameRatio.gate
     var high = false
     var format = OutputKind.raw
+    var look = ZeroProcessLook.natural
+    func label(for kind: OutputKind) -> String { high && kind == .heic ? "HEIC · Camera" : kind.label }
+    var formatLabel: String { label(for: format) }
+    var rendersBayer: Bool { !high && format != .raw }
+    var usesISPGainMap: Bool { high && (format == .heic || format == .jpeg) }
     var dimensions: PixelSize { high ? .high : .gate }
     var formats: [OutputKind] { OutputKind.allCases.filter { !high || $0 != .raw } }
     func deliveryNotice(_ delivered: PixelSize) -> String? {

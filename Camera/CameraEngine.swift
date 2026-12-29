@@ -80,32 +80,54 @@ actor CameraEngine: StillCapturing {
     private var exposureID: UUID?
     private var preparingShot = false
 
-    func start(_ lens: RearLens, controls: Controls, surface: PreviewSurface) throws {
+    private var startup = UUID()
+    private var focusLog: Task<Void, Never>?
+
+    func start(_ lens: RearLens, controls: Controls, surface: PreviewSurface) async throws {
+        try Task.checkCancellation()
         stopAfterShot = false
         guard receiver == nil else { return }
+        if current != lens || !session.isRunning { stop() }
+        let request = UUID()
+        startup = request
         do {
-            if current != lens || !session.isRunning {
-                stop()
+            if current == nil {
                 if preview == nil { preview = try PreviewRenderer(surface: surface) }
-                try configure(lens)
+                try configure(lens) // commits and releases the device lock before starting
                 session.startRunning()
-                LogStore.shared.notice("Started \(lens.title) format 54")
             }
-            guard session.isRunning, !session.isInterrupted,
-                  let output, output.connection(with: .video)?.isActive == true,
-                  output.availableRawPhotoPixelFormatTypes.contains(lens.bayer.rawValue),
-                  AVCapturePhotoOutput.isBayerRAWPixelFormat(lens.bayer.rawValue) else {
-                throw CameraFailure("The measured Bayer capture format is unavailable. Retry or run diagnostics.")
+            // AVFoundation may publish the connection and RAW types on separate
+            // turns after commit. Never tear down a newer session after sleeping.
+            for delay in [0, 25, 50, 100, 150, 200] {
+                if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                try Task.checkCancellation()
+                guard startup == request, current == lens, let output else { throw CancellationError() }
+                if session.isRunning, !session.isInterrupted, output.connection(with: .video)?.isActive == true,
+                   output.availableRawPhotoPixelFormatTypes.contains(lens.bayer.rawValue),
+                   AVCapturePhotoOutput.isBayerRAWPixelFormat(lens.bayer.rawValue) {
+                    try apply(controls)
+                    LogStore.shared.notice("Started \(lens.title) format 54 Bayer=\(FourCC(lens.bayer.rawValue).fourCC)")
+                    return
+                }
             }
-            try apply(controls)
+            let types = output?.availableRawPhotoPixelFormatTypes.map { "\(FourCC($0).fourCC)(\($0))" } ?? []
+            let active = output?.connection(with: .video)?.isActive == true
+            LogStore.shared.error("Bayer readiness \(lens.title) running=\(session.isRunning) interrupted=\(session.isInterrupted) " +
+                                  "active=\(active) availableRawPhotoPixelFormatTypes=\(types)")
+            throw CameraFailure("The measured Bayer capture format is unavailable. Retry or run diagnostics.")
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             LogStore.shared.error("Camera start \(lens.title) | \(error.localizedDescription)")
-            stop()
+            if startup == request { stop() }
             throw error
         }
     }
 
     func stop() {
+        startup = UUID()
+        focusLog?.cancel()
+        focusLog = nil
         if receiver != nil { stopAfterShot = true; return }
         if session.isRunning {
             session.stopRunning()
@@ -294,10 +316,17 @@ actor CameraEngine: StillCapturing {
             }
         }
         if current == .wide, old == nil || c.focus != old?.focus || point != nil || holdChanged {
-            LogStore.shared.notice("Focus \(c.focus.map { String($0) } ?? "auto")")
+            focusLog?.cancel()
             if let focus = c.focus {
+                if old?.focus == nil { LogStore.shared.notice("Focus manual") }
+                focusLog = Task {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    guard !Task.isCancelled else { return }
+                    LogStore.shared.notice(String(format: "Focus settled %.3f", focus))
+                }
                 device.setFocusModeLocked(lensPosition: Float(focus), completionHandler: completion())
             } else {
+                if old?.focus != nil { LogStore.shared.notice("Focus auto") }
                 if let point, device.isFocusPointOfInterestSupported { device.focusPointOfInterest = point }
                 let single = (point != nil || c.hold) && device.isFocusModeSupported(.autoFocus)
                 device.focusMode = single ? .autoFocus : .continuousAutoFocus
@@ -382,14 +411,19 @@ actor CameraEngine: StillCapturing {
                 AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 1.0]])
             settings.photoQualityPrioritization = controls.autoExposure && !controls.hold ? .quality : .speed
         } else {
+            guard output.availableRawPhotoPixelFormatTypes.contains(plan.lens.bayer.rawValue) else {
+                let types = output.availableRawPhotoPixelFormatTypes.map { FourCC($0).fourCC }
+                LogStore.shared.error("Capture availableRawPhotoPixelFormatTypes=\(types)")
+                throw CameraFailure("Bayer capture was interrupted. Try again.")
+            }
             settings = AVCapturePhotoSettings(rawPixelFormatType: plan.lens.bayer.rawValue)
             settings.photoQualityPrioritization = .speed
         }
         settings.maxPhotoDimensions = CMVideoDimensions(width: Int32(plan.dimensions.width),
                                                        height: Int32(plan.dimensions.height))
         if let device = camera {
-            LogStore.shared.notice("Capture \(plan.lens.title) \(plan.format.label) requested=\(plan.dimensions.label) " +
-                "path=\(plan.high ? "ISP" : "Bayer") priority=\(settings.photoQualityPrioritization.rawValue) " +
+            LogStore.shared.notice("Capture \(plan.lens.title) \(plan.formatLabel) requested=\(plan.dimensions.label) " +
+                "path=\(plan.high ? "ISP" : "Bayer") inspectHDR=\(plan.usesISPGainMap) priority=\(settings.photoQualityPrioritization.rawValue) " +
                 "exposureMode=\(device.exposureMode.rawValue) iso=\(device.iso) duration=\(device.exposureDuration.seconds)s " +
                 "exposureTargetOffset=\(device.exposureTargetOffset) EV=\(controls.ev) EXIF=\(orientation)")
         }

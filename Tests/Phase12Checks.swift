@@ -7,6 +7,7 @@ enum Phase12Checks {
     static func run() throws {
         try exposure()
         try mosaic()
+        try Phase13Checks.run()
         finder()
         print("PASS  Phase 1.2 stride, ActiveArea, clipped skies, frame recovery, priority EV, ISP fallback and finder")
     }
@@ -151,8 +152,9 @@ enum Phase12Checks {
         if device != nil { print("PASS  Both production Metal kernels, padded Bayer sky patches") }
     }
 
-    private static func shaders(_ device: MTLDevice, _ profile: BayerCalibration,
-                                _ layout: SensorLayout, _ storage: [UInt16], edge: Bool = false) throws {
+    static func shaders(_ device: MTLDevice, _ profile: BayerCalibration,
+                        _ layout: SensorLayout, _ storage: [UInt16], edge: Bool = false,
+                        scale: Float = 1, look: ZeroProcessLook = .flat, ramp: Bool = false) throws {
         let source = try String(contentsOfFile: "Metal/Demosaic.metal", encoding: .utf8)
         let library = try device.makeLibrary(source: source, options: nil)
         let queue = device.makeCommandQueue()!
@@ -171,11 +173,10 @@ enum Phase12Checks {
             raw.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress! + layout.offset,
                         bytesPerRow: layout.stride * 2)
         }
-        let one = SIMD4<Float>(repeating: 1)
-        var data = Calibration(black: profile.black, reciprocalRange: one / (one * profile.white - profile.black),
-                               gains: SIMD4(profile.gains, 1), transform: profile.transform,
-                               geometry: SIMD4(0, 0, UInt32(profile.redSite), 0))
-        let samples = device.makeBuffer(length: 16, options: .storageModeShared)!
+        let crop = Crop(x: 0, y: 0, size: size)
+        var data = profile.constants(crop: crop, scale: scale, look: look)
+        let count = ((size.width + 14) / 15) * ((size.height + 14) / 15)
+        let samples = device.makeBuffer(length: count * 16, options: .storageModeShared)!
         for name in ["directionalGreen", "developBayer"] {
             let encoder = command.makeComputeCommandEncoder()!
             let pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
@@ -198,8 +199,19 @@ enum Phase12Checks {
         for index in 0..<size.pixels {
             let start = 4 * index
             let rgb = pixels[start..<(start + 3)]
-            if edge && index % size.width < size.width / 2 {
-                precondition(rgb.min()! < 10000)
+            if ramp {
+                // Compare the middle of each 8-pixel patch to the CPU curve.
+                let x = index % size.width
+                guard x % 8 == 4 else { continue }
+                let value = profile.normalized(storage[x], site: 0, scale: scale)
+                let expected = profile.renderPatch(SIMD3(repeating: value), look: look)
+                for i in 0..<3 {
+                    let encoded = Float(pixels[start + i]) / 65535
+                    let linear = encoded <= 0.04045 ? encoded / 12.92 : pow((encoded + 0.055) / 1.055, 2.4)
+                    precondition(abs(linear - expected[i]) < 0.002)
+                }
+            } else if edge && index % size.width < size.width / 2 {
+                precondition(rgb.max()! < 10000)
             } else {
                 precondition(rgb.allSatisfy { $0 > 65000 })
             }

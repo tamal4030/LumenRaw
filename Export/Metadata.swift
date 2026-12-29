@@ -44,6 +44,22 @@ struct Position: Equatable, Sendable {
     }
 }
 
+extension Crop {
+    /// Primary and auxiliary planes are in unrotated sensor coordinates.
+    /// Round both endpoints to the nearest map pixel, including odd insets.
+    func projected(from full: PixelSize, onto map: PixelSize) throws -> Crop {
+        let bad = CameraFailure("Invalid auxiliary crop.")
+        guard full.width > 0, full.height > 0, x >= 0, y >= 0, size.width > 0, size.height > 0,
+              x + size.width <= full.width, y + size.height <= full.height else { throw bad }
+        func horizontal(_ i: Int) -> Int { (i * map.width + full.width / 2) / full.width }
+        func vertical(_ i: Int) -> Int { (i * map.height + full.height / 2) / full.height }
+        let left = horizontal(x), top = vertical(y)
+        let width = horizontal(x + size.width) - left, height = vertical(y + size.height) - top
+        guard width > 0, height > 0 else { throw bad }
+        return Crop(x: left, y: top, size: PixelSize(width: width, height: height))
+    }
+}
+
 extension Shot {
     var description: String {
         "LumenRaw | \(plan.lens.title) | \(plan.ratio.rawValue) | \(Int(reading.kelvin.rounded())) K"
@@ -151,25 +167,59 @@ struct NativeDNG {
         return "compression=\(try tag(259)) \(shape)"
     }
 
-    /// Sample the first strip/tile at the same origin as the CVPixelBuffer.
-    /// Only a short prefix is needed, even for multi-megabyte compressed DNGs.
-    func referenceCodes() throws -> [UInt16] {
+    /// Read only the strip or tile containing the active buffer comparison.
+    func referenceCodes(layout: SensorLayout, samples: SensorSamples) throws -> [UInt16] {
+        let gate = layout.dngGate
+        let x = gate.x + samples.prefixX, y = gate.y + samples.prefixY
+        guard !samples.prefix.isEmpty, samples.prefixY < gate.size.height,
+              let width = try tag(256).first.flatMap(Int.init(exactly:)),
+              (1...16384).contains(width) else { return [] }
         let sensor = try Self.directory(data, raw, little)
         let tiled = sensor.entries[324] != nil
-        guard let offsets = sensor.entries[tiled ? 324 : 273],
-              let counts = sensor.entries[tiled ? 325 : 279],
-              let offset = try Self.values(data, offsets, little, prefix: 1).first,
-              let length = try Self.values(data, counts, little, prefix: 1).first,
-              offset >= 8, length >= 32, offset + length <= Double(data.count) else { return [] }
-        if tiled, let width = try tag(322).first, width < 16 { return [] }
-        let start = Int(offset)
+        let columns = tiled ? try tag(322).first.flatMap(Int.init(exactly:)) ?? 0 : width
+        let rows = try tag(tiled ? 323 : 278).first.flatMap(Int.init(exactly:)) ?? (tiled ? 0 : 16384)
+        guard (1...16384).contains(columns), rows > 0 else { return [] }
+        let index = (y / rows) * ((width + columns - 1) / columns) + x / columns
+        func field(_ key: Int) throws -> Int? {
+            guard let entry = sensor.entries[key] else { return nil }
+            let type = try Self.number(entry, 2, 2, little)
+            let n = try Self.number(entry, 4, 4, little)
+            guard (type == 3 || type == 4), index < n else { return nil }
+            let size = type == 3 ? 2 : 4
+            if n * size <= 4 { return try Self.number(entry, 8 + index * size, size, little) }
+            let base = try Self.number(entry, 8, 4, little)
+            return try Self.number(data, base + index * size, size, little)
+        }
+        guard let start = try field(tiled ? 324 : 273), let length = try field(tiled ? 325 : 279),
+              start >= 8, length > 0, start + length <= data.count else { return [] }
+        let col = x % columns, row = y % rows
+        let count = min(samples.prefix.count, columns - col)
         switch try tag(259).first ?? 1 {
         case 1:
-            guard try tag(258).first == 16 else { return [] }
-            return try (0..<16).map { UInt16(try Self.number(data, start + 2 * $0, 2, little)) }
+            guard let depth = try tag(258).first.flatMap(Int.init(exactly:)) else { return [] }
+            if depth == 16 {
+                let skip = 2 * (row * columns + col)
+                guard skip + 2 * count <= length else { return [] }
+                return try (0..<count).map { UInt16(try Self.number(data, start + skip + 2 * $0, 2, little)) }
+            }
+            // TIFF packed samples restart at a byte boundary on each row.
+            guard depth == 12 || depth == 14, (try tag(266).first ?? 1) == 1 else { return [] }
+            let rowBytes = (columns * depth + 7) / 8
+            let offset = row * rowBytes * 8 + col * depth
+            guard offset + count * depth <= length * 8 else { return [] }
+            return (0..<count).map { n in
+                var value: UInt16 = 0
+                for i in 0..<depth {
+                    let bit = offset + n * depth + i
+                    let byte = data[start + bit / 8]
+                    value = (value << 1) | UInt16((byte >> (7 - bit % 8)) & 1)
+                }
+                return value
+            }
         case 7:
-            let bytes = Array(data[start..<(start + min(8192, Int(length)))])
-            return (try? LosslessPrefix.read(bytes)) ?? []
+            let limit = min(length, 8192 + min(1_048_576, row * columns + col) * 4)
+            let bytes = Array(data[start..<(start + limit)])
+            return (try? LosslessPrefix.read(bytes, x: col, y: row, count: count)) ?? []
         default: return []
         }
     }

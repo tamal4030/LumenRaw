@@ -6,6 +6,7 @@ import simd
 struct BayerCalibration {
     let black: SIMD4<Float>
     let white: Float
+    let clip: Float
     let neutral: SIMD3<Float>
     let gains: SIMD3<Float>
     let transform: simd_float3x3
@@ -62,6 +63,13 @@ struct BayerCalibration {
               levels.allSatisfy({ $0 >= 0 && $0 < Float(saturation) }) else { throw invalid }
         let site = (0..<4).map { levels[($0 ^ phase) % levels.count] }
         black = SIMD4(site[0], site[1], site[2], site[3])
+        // Keep DNG white for exposure. Use the conservative end of the
+        // measured clip interval for these physical cameras only. A dark
+        // frame's brightest sample is never promoted to hardware white.
+        let physical: Float = bayer == .bggr ? 3576 : 3712
+        let pedestal = black.max()
+        clip = saturation == 4095 && pedestal < physical
+            ? (physical - pedestal) / (4095 - pedestal) : 0.96
         let shot = tag(50728).map { Float($0) }
         guard shot.count == 3, shot.allSatisfy({ $0.isFinite && $0 > 0 }) else { throw invalid }
         let n = SIMD3(shot[0], shot[1], shot[2]) / shot[1]
@@ -157,25 +165,41 @@ struct BayerCalibration {
 /// CPU reference for a flat Bayer patch. Keep the transfer-independent shoulder
 /// in sync with Demosaic.metal. Input is black-subtracted sensor RGB, before WB.
 extension BayerCalibration {
-    func renderPatch(_ raw: SIMD3<Float>) -> SIMD3<Float> {
-        let t = min(1, max(0, (raw.max() - 0.92) / 0.04))
+    func constants(crop: Crop, scale: Float, look: ZeroProcessLook) -> Calibration {
+        Calibration(black: black, reciprocalRange: SIMD4<Float>(repeating: 1) / (SIMD4(repeating: white) - black),
+                    gains: SIMD4(gains, scale), transform: transform,
+                    geometry: SIMD4(UInt32(crop.x), UInt32(crop.y), UInt32(redSite), look == .natural ? 1 : 0),
+                    limits: SIMD4(clip - 0.065, clip, 0, 0))
+    }
+
+    func renderPatch(_ raw: SIMD3<Float>, look: ZeroProcessLook = .flat) -> SIMD3<Float> {
+        let t = min(1, max(0, (raw.max() - (clip - 0.065)) / 0.065))
         let clipped = t * t * (3 - 2 * t)
-        let linear = transform * (raw * gains)
+        let rgb = raw * gains
+        let guarded = rgb * (1 - clipped) + SIMD3(repeating: rgb.max() * clipped)
+        let linear = transform * guarded
         let y = simd_dot(linear, SIMD3(0.2289746, 0.6917385, 0.0792869))
         let light = max(0, y)
-        let mapped = light > 0.75 ? 1 - 0.25 * exp(-4 * (light - 0.75)) : light
-        let chroma = (linear - SIMD3(repeating: y)) * (mapped / max(light, 1e-7))
+        let natural = look == .natural
+        let knee: Float = natural ? 0.58 : 0.75
+        let head = 1 - knee
+        let lifted = natural ? light * (1 + 0.24 * exp(-light / 0.075)) : light
+        let mapped = lifted > knee ? 1 - head * exp(-(lifted - knee) / head) : lifted
+        let saturation = (linear.max() - linear.min()) / max(linear.max(), 1e-7)
+        let vibrance: Float = natural ? 1 + 0.07 * max(0, 1 - saturation) : 1
+        let chroma = (linear - SIMD3(repeating: y)) * (vibrance * mapped / max(light, 1e-7))
         let scale = min(1, (1 - mapped) / max(chroma.max(), 1e-7), mapped / max(-chroma.min(), 1e-7))
         let result = SIMD3(repeating: mapped) + chroma * scale
         return result * (1 - clipped) + SIMD3(repeating: clipped)
     }
 }
 
-/// Matches Metal's float4 / float4 / float4 / float3x3 / uint4 ABI.
+/// Keep field order and 16-byte alignment in sync with Demosaic.metal.
 struct Calibration {
     let black: SIMD4<Float>
     let reciprocalRange: SIMD4<Float>
     let gains: SIMD4<Float>
     let transform: simd_float3x3
     let geometry: SIMD4<UInt32>
+    let limits: SIMD4<Float>
 }
