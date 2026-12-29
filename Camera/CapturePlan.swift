@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 enum Bayer: UInt32, Sendable {
