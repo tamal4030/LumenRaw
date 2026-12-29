@@ -85,6 +85,31 @@ enum LongMath {
 }
 
 enum LongCodec {
+    // The GPU binary search trusts entry zero and all following indices.
+    // Validate once before uploading, including files from older installations.
+    static func validateDark(_ data: Data) throws {
+        let invalid = CameraFailure("Invalid dark master. Recalibrate with the lens covered.")
+        let surface = 64*48*4
+        guard data.count >= surface+8, data.count <= surface+8*200_001 else { throw invalid }
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            let count = Int(bytes.loadUnaligned(fromByteOffset: surface,as: UInt32.self))
+            guard data.count == surface+8*(count+1) else { throw invalid }
+            for i in 0..<(64*48) {
+                let level = bytes.loadUnaligned(fromByteOffset: i*4,as: Float.self)
+                guard level.isFinite, abs(level) <= 1 else { throw invalid }
+            }
+            var previous = -1
+            for i in 0..<count {
+                let at = surface+8*(i+1)
+                let index = Int(bytes.loadUnaligned(fromByteOffset: at,as: UInt32.self))
+                let rate = bytes.loadUnaligned(fromByteOffset: at+4,as: Float.self)
+                guard index > previous, index < PixelSize.gate.pixels,
+                      rate.isFinite, abs(rate) < 100 else { throw invalid }
+                previous = index
+            }
+        }
+    }
+
     static func header(_ source: LrawCheckpointHeader, crc: UInt32) -> Data {
         var h = source
         h.magicLo = LR_CKPT_MAGIC_LO
@@ -104,8 +129,11 @@ enum LongCodec {
               Self.header(h, crc: h.payloadCRC32C) == bytes, h.totalFrames > 0, h.modeID <= 2,
               h.width > 0, h.width <= 4032, h.height > 0, h.height <= 3024,
               h.payloadByteCount == UInt64(h.width) * UInt64(h.height) * 16,
-              h.pixelFormat == 0, h.payloadPlanes == 1, h.iso.isFinite, h.iso > 0,
-              h.elapsedSec.isFinite, h.frameShutterSec.isFinite, h.frameShutterSec > 0 else { throw invalid }
+              h.pixelFormat == 0, h.payloadPlanes == 1, h.cfaPattern <= 1,
+              h.iso.isFinite, (1...7840).contains(h.iso), h.totalFrames <= UInt64(UInt32.max),
+              h.startHostSec.isFinite, h.elapsedSec.isFinite, h.elapsedSec >= 0,
+              h.kappaDark.isFinite, h.frameShutterSec.isFinite, h.frameShutterSec > 0,
+              h.frameShutterSec <= 1 else { throw invalid }
         return h
     }
 }

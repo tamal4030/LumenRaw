@@ -51,3 +51,18 @@ uint64_t LRProcessFootprint(void) {
     kern_return_t result = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n);
     return result == KERN_SUCCESS ? vm.phys_footprint : 0;
 }
+
+// A format advertised before the device lock can disappear on interruption.
+// Objective-C exceptions from videoSettings must never cross a Swift frame.
+NSString *LRSetVideoOutput(AVCaptureVideoDataOutput *output, OSType code, BOOL discardLate) {
+    @try {
+        output.alwaysDiscardsLateVideoFrames = discardLate;
+        output.videoSettings = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(code),
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES
+        };
+        return nil;
+    } @catch (NSException *exception) {
+        return [NSString stringWithFormat:@"Video format rejected | %@", exception.reason];
+    }
+}

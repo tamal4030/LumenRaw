@@ -2,7 +2,9 @@ import SwiftUI
 
 struct ProbeView: View {
     @Environment(\.scenePhase) private var phase
+    let onDone: () -> Void
     @State private var model = ProbeModel()
+    @State private var calibrating = false
 
     var body: some View {
         ScrollView {
@@ -10,7 +12,7 @@ struct ProbeView: View {
                 header
                 if !model.running {
                     NavigationLink {
-                        DeviceProbeRunner()
+                        DeviceProbeRunner(running: $calibrating)
                     } label: {
                         Label("Run Phase 2–4 Calibration Probes",systemImage: "camera.metering.center.weighted")
                             .frame(maxWidth: .infinity)
@@ -41,6 +43,13 @@ struct ProbeView: View {
             .ignoresSafeArea()
         }
         .tint(.mint)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done",action: onDone).disabled(model.running || calibrating)
+            }
+        }
+        .interactiveDismissDisabled(model.running || calibrating)
+        .onDisappear { model.cancel() }
         .onChange(of: phase) {
             if phase == .background { model.cancel() }
         }

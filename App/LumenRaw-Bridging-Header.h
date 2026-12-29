@@ -5,6 +5,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 uint64_t LRProcessFootprint(void);
+NSString * _Nullable LRSetVideoOutput(AVCaptureVideoDataOutput *output, OSType code, BOOL discardLate);
 // A nil result means success. No exception is allowed to unwind a Swift frame.
 NSString * _Nullable LRSetExposure(AVCaptureDevice *device, BOOL automatic,
     CMTime duration, float iso, CMTime frame, float bias, BOOL setBias,

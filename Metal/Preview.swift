@@ -104,9 +104,12 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
         return status == kCVReturnSuccess ? result : nil
     }
 
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+    func flush() { CVMetalTextureCacheFlush(cache,0) }
+
+    nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         autoreleasepool {
             guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+                  CVPixelBufferGetPixelFormatType(buffer) == StreamCode.full,
                   CVPixelBufferGetPlaneCount(buffer) == 2, slots.wait(timeout: .now()) == .success else { return }
             surface.receivedFrame()
             let state = surface.snapshot()
@@ -168,7 +171,7 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
                 cmd.present(lens)
             }
             let resources = FrameResources(buffer, y, uv, bins)
-            cmd.addCompletedHandler { [surface, slots, resources] completed in
+            cmd.addCompletedHandler { @Sendable [surface, slots, resources] completed in
                 defer { slots.signal() }
                 if completed.status == .completed, let bins = resources.bins {
                     let start = bins.contents().assumingMemoryBound(to: UInt32.self)

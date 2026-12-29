@@ -17,15 +17,18 @@ struct ReadoutTrace {
     mutating func add(_ sample: StreamFrame, gyro: [LrawGyroSample]) {
         rates.append(contentsOf: gyro)
         let b = sample.pixels
-        guard CVPixelBufferLockBaseAddress(b,.readOnly) == kCVReturnSuccess else { return }
+        guard CVPixelBufferGetPlaneCount(b) == 2, CVPixelBufferLockBaseAddress(b,.readOnly) == kCVReturnSuccess else { return }
         defer { CVPixelBufferUnlockBaseAddress(b,.readOnly) }
         guard let base = CVPixelBufferGetBaseAddressOfPlane(b,0) else { return }
         let w = CVPixelBufferGetWidthOfPlane(b,0), h = CVPixelBufferGetHeightOfPlane(b,0)
-        let ten = CVPixelBufferGetPixelFormatType(b) != StreamCode.full
+        let format = CVPixelBufferGetPixelFormatType(b)
+        guard StreamCode.priority.contains(format) else { return }
+        let ten = format != StreamCode.full
+        guard w > 8, h >= 8, CVPixelBufferGetBytesPerRowOfPlane(b,0) >= w * (ten ? 2 : 1) else { return }
         func edge(_ row: Int) -> Double? {
             let p = base.advanced(by: row*CVPixelBufferGetBytesPerRowOfPlane(b,0))
             func code(_ x: Int) -> Int {
-                ten ? Int(p.load(fromByteOffset: x*2,as: UInt16.self)>>8) : Int(p.load(fromByteOffset: x,as: UInt8.self))
+                ten ? Int((p.loadUnaligned(fromByteOffset: x*2,as: UInt16.self) >> 6) >> 2) : Int(p.load(fromByteOffset: x,as: UInt8.self))
             }
             var weighted = 0.0, weight = 0.0
             for x in 4..<(w-4) {

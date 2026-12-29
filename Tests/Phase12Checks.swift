@@ -178,8 +178,8 @@ enum Phase12Checks {
         let count = ((size.width + 14) / 15) * ((size.height + 14) / 15)
         let samples = device.makeBuffer(length: count * 16, options: .storageModeShared)!
         for name in ["directionalGreen", "developBayer"] {
-            let encoder = command.makeComputeCommandEncoder()!
             let pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
+            let encoder = command.makeComputeCommandEncoder()!
             encoder.setComputePipelineState(pipeline)
             encoder.setTexture(raw, index: 0)
             encoder.setTexture(green, index: 1)

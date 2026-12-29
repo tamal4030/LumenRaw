@@ -30,32 +30,45 @@ private struct ProbeFrame {
         guard let b = still.photo.pixelBuffer, let data = still.photo.fileDataRepresentation(),
               CVPixelBufferLockBaseAddress(b,.readOnly) == kCVReturnSuccess else { throw CameraFailure("Missing probe data.") }
         defer { CVPixelBufferUnlockBaseAddress(b,.readOnly) }
+        guard CVPixelBufferGetPlaneCount(b) <= 1,
+              CVPixelBufferGetPixelFormatType(b) == still.shot.plan.lens.bayer.rawValue else {
+            throw CameraFailure("Unexpected sensor format.")
+        }
         let one = CVPixelBufferGetPlaneCount(b) == 1
         let base = one ? CVPixelBufferGetBaseAddressOfPlane(b,0) : CVPixelBufferGetBaseAddress(b)
         guard let p = base?.assumingMemoryBound(to: UInt16.self) else { throw CameraFailure("Cannot lock Bayer probe.") }
         let row = one ? CVPixelBufferGetBytesPerRowOfPlane(b,0) : CVPixelBufferGetBytesPerRow(b)
-        let w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b)
+        let w = one ? CVPixelBufferGetWidthOfPlane(b,0) : CVPixelBufferGetWidth(b)
+        let h = one ? CVPixelBufferGetHeightOfPlane(b,0) : CVPixelBufferGetHeight(b)
         let tags = try NativeDNG(data)
         dng = tags
         format = FourCC(CVPixelBufferGetPixelFormatType(b)).fourCC
-        let width = Int(try tags.tag(256).first ?? 0), height = Int(try tags.tag(257).first ?? 0)
+        guard let width = try tags.tag(256).first.flatMap(Int.init(exactly:)),
+              let height = try tags.tag(257).first.flatMap(Int.init(exactly:)),
+              let bits = try tags.tag(258).first.flatMap(Int.init(exactly:)), (1...16).contains(bits) else {
+            throw CameraFailure("Invalid dimensions or depth in probe frame.")
+        }
         let layout = try SensorLayout(buffer: PixelSize(width: w,height: h),bytesPerRow: row,
                                       image: PixelSize(width: width,height: height),area: tags.tag(50829))
         let start = p.advanced(by: layout.offset)
         let codes = SensorSamples(words: start,width: 4032,height: 3024,stride: row/2)
         samples = codes
         let reference = (try? tags.referenceCodes(layout: layout,samples: codes)) ?? []
-        let multiplier = try codes.scale(reference: reference,bits: Int(try tags.tag(258).first ?? 12),
-                                          white: Float(try tags.tag(50717).first ?? 4095),bayer: still.shot.plan.lens.bayer)
+        let white = try tags.tag(50717).first ?? 4095
+        guard white.isFinite, (1...65535).contains(white) else { throw CameraFailure("Invalid WhiteLevel.") }
+        let multiplier = try codes.scale(reference: reference,bits: bits,
+                                          white: Float(white),bayer: still.shot.plan.lens.bayer)
         scale = Double(multiplier.factor)
         let levels = try tags.tag(50714)
-        guard levels.count == 1 || levels.count == 4 else { throw CameraFailure("Invalid BlackLevel.") }
+        guard (levels.count == 1 || levels.count == 4), levels.allSatisfy({ $0 >= 0 && $0 < white }) else { throw CameraFailure("Invalid BlackLevel.") }
         black = levels
         var patch = [Double]()
         for y in 1448..<1576 {
             for x in 1952..<2080 {
-                let b = levels[((y%2)*2+x%2)%levels.count]
-                patch.append((Double(start[y*layout.stride+x])*Double(multiplier.factor)-b)/(4095-b))
+                let site = ((y & 1)*2 + (x & 1)) ^ layout.phase
+                let b = levels[site % levels.count]
+                let sample = Double(start[y*layout.stride+x]) * Double(multiplier.factor)
+                patch.append((sample-b)/(white-b))
             }
         }
         raw = patch
@@ -206,6 +219,10 @@ private actor CalibrationLab {
 }
 
 struct DeviceProbeRunner: View {
+    @Binding private var running: Bool
+
+    init(running: Binding<Bool>) { _running = running }
+
     @Environment(\.scenePhase) private var phase
     @State private var lab = CalibrationLab()
     @State private var task: Task<Void,Never>?
@@ -253,7 +270,11 @@ struct DeviceProbeRunner: View {
                 Text(message).font(.callout).foregroundStyle(.secondary)
                 if !rows.isEmpty {
                     Button("Copy full calibration JSON") {
-                        UIPasteboard.general.string = String(decoding: (try? JSONEncoder().encode(rows)) ?? Data(),as: UTF8.self)
+                        do {
+                            let data = try JSONEncoder().encode(rows)
+                            UIPasteboard.general.string = String(decoding: data,as: UTF8.self)
+                            message = "Copied \(rows.count) calibration records."
+                        } catch { message = error.localizedDescription }
                     }.buttonStyle(.glass)
                     ForEach(rows.indices.reversed(),id: \.self) { i in
                         let row = rows[i].filter { $0.key != "base64" }
@@ -262,8 +283,13 @@ struct DeviceProbeRunner: View {
                 }
             }.padding(20)
         }
+        .navigationBarBackButtonHidden(running)
+        .interactiveDismissDisabled(running)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            if power.isActive { task?.cancel(); restore() }
+        }
         .onChange(of: phase) {
-            if phase != .active { task?.cancel(); restore() }
+            if phase == .background || (phase != .active && power.isActive) { task?.cancel(); restore() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in restore() }
         .onDisappear { task?.cancel(); restore() }
@@ -277,22 +303,30 @@ struct DeviceProbeRunner: View {
         }
     }
     private func restore() {
-        if power.restore() && step == 5 { add(["probe":"7","brightnessRestored":"true"]) }
+        guard power.isActive else { return }
+        let restored = power.restore()
+        if step == 5 { add(["probe":"7","brightnessRestored":String(restored)]) }
     }
     private func start() {
+        guard task == nil, !running else { return }
+        running = true
         message = "Running pass \(step+1)…"
         task = Task {
-            defer { restore(); task = nil }
+            defer { restore(); task = nil; running = false }
             do {
                 if step != 5 {
                     guard await AVCaptureDevice.requestAccess(for: .video) else { throw CameraFailure("Allow camera access.") }
                 }
                 try Task.checkCancellation()
+                while UIApplication.shared.applicationState == .inactive {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                guard UIApplication.shared.applicationState == .active else { throw CancellationError() }
                 power.start()
                 if step == 5 {
                     power.dim()
                     try await Task.sleep(for: .seconds(3))
-                    add(["probe":"7","brightnessRestored":String(power.restore())])
+                    restore()
                 } else {
                     for row in try await lab.run(step) { add(row) }
                 }

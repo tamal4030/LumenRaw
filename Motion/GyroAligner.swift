@@ -54,7 +54,7 @@ actor MotionEngine {
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .userInteractive
         manager.deviceMotionUpdateInterval = 0.01
-        manager.startDeviceMotionUpdates(to: queue) { [ring] data,_ in
+        manager.startDeviceMotionUpdates(to: queue) { @Sendable [ring] data,_ in
             if let data { ring.receive(data) }
         }
     }
@@ -114,7 +114,13 @@ struct GyroAligner {
         let readout = measured > 0 ? measured : 0.012
         let mid = pts+offset+shutter*0.5
         if first || reference == nil { reference = (attitude(mid),k) }
-        guard !still, !first, let ref = reference else { return false }
+        guard !first, let ref = reference else { return false }
+        // Low angular velocity does not imply the camera returned to its
+        // original pose. Only bypass the warp within a quarter pixel of it.
+        if still {
+            let similarity = abs(simd_dot(attitude(mid).vector,ref.0.vector))
+            if similarity >= cos(0.125 / f) { return false }
+        }
         // The AV connection is fixed at 0 degrees in every UI orientation.
         // D maps device -> sensor. Only the presentation pass rotates to the UI.
         let d = simd_double3x3(diagonal: SIMD3(1,-1,-1))

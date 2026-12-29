@@ -85,9 +85,12 @@ kernel void linearize_video_yuv_to_p3(URead yPlane [[texture(0)]], URead cbcr [[
 // All warps are inverse gathers in unrotated sensor coordinates. The solver
 // composes its correction in [-1,1] before applying the per-row gyro seed.
 struct WarpState { float3x3 correction; float error; uint drop; };
+static_assert(sizeof(WarpState)==64, "WarpState stride");
+static_assert(__builtin_offsetof(WarpState, drop)==52, "WarpState drop");
 inline float2 project(float3 v) { return v.xy/v.z; }
 inline float2 warpPoint(float2 uv, device const float* rows, device const WarpState& warp, float2 dim) {
     float2 q = (project(warp.correction*float3(uv*2-1,1))+1)*0.5f*dim-0.5f;
+    if (!all(isfinite(q))) return float2(-1.0f);
     device const float* a = rows + 9*int(clamp(q.y,0.0f,dim.y-1));
     float3 v(q,1);
     return project(float3(dot(float3(a[0],a[1],a[2]),v),dot(float3(a[3],a[4],a[5]),v),
@@ -96,7 +99,7 @@ inline float2 warpPoint(float2 uv, device const float* rows, device const WarpSt
 kernel void linearize_registered(URead luma [[texture(0)]], URead uv [[texture(1)]], FWrite out [[texture(2)]],
     constant LRLinearizeParams& p [[buffer(0)]], device const float* rows [[buffer(1)]],
     device const WarpState& warp [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
-    float2 dim(luma.get_width(),luma.get_height());
+    float2 dim = float2(float(luma.get_width()),float(luma.get_height()));
     float2 q = warpPoint((float2(g)+0.5f)/dim,rows,warp,dim);
     if (warp.drop || !all(isfinite(q)) || any(q<0) || any(q>dim-1)) {
         out.write(float4(0),g);
@@ -132,9 +135,11 @@ kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [
     (void)rowH; // Fused YUV + rolling shutter gather already wrote validMask to alpha.
     float4 input = frameIn.read(gid);
     float3 bg = p.frameIndex ? bgMean.read(gid).rgb : float3(0);
-    float2 stats = p.frameIndex ? bgStats.read(gid).rg : float2(0);
+    uint2 evenSite=uint2(2u*gid.x,gid.y);
+    uint2 oddSite=evenSite+uint2(1,0);
+    float2 stats = p.frameIndex ? float2(bgStats.read(evenSite).r,bgStats.read(oddSite).r) : float2(0);
     float4 t = p.frameIndex ? trailSum.read(gid) : float4(0);
-    float2 meta = p.frameIndex ? trailMeta.read(gid).rg : float2(0);
+    float2 meta = p.frameIndex ? float2(trailMeta.read(evenSite).r,trailMeta.read(oddSite).r) : float2(0);
     float sigma = sqrt(max(stats.y/max(stats.x-1,1.0f),p.sigmaFloor*p.sigmaFloor));
     float tau = max(p.tauTrailAbs,p.kTrail*sigma);
     if (p.decayGamma<1 && t.a>0) {
@@ -162,9 +167,11 @@ kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [
         }
     }
     bgMean.write(float4(bg,tau),gid);
-    bgStats.write(float4(stats,0,0),gid);
+    bgStats.write(float4(stats.x),evenSite);
+    bgStats.write(float4(stats.y),oddSite);
     trailSum.write(t,gid);
-    trailMeta.write(float4(meta,0,0),gid);
+    trailMeta.write(float4(meta.x),evenSite);
+    trailMeta.write(float4(meta.y),oddSite);
 }
 
 kernel void longexp_motion_smooth_step(FRead frameIn [[texture(0)]], FRW meanTex [[texture(1)]],
@@ -217,7 +224,7 @@ kernel void longexp_bulb_accumulate_ds(FRead rawLin [[texture(0)]], FRead darkSm
     FRW wValid [[texture(4)]], constant LRBulbParams& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
     float2 acc = p.frameIndex ? float2(sumHi.read(gid).x,sumLo.read(gid).x) : float2(0);
     float n = p.frameIndex ? wValid.read(gid).x : 0;
-    float2 uv = (float2(gid)+0.5f)/float2(p.width,p.height);
+    float2 uv = (float2(gid)+0.5f)/float2(float(p.width),float(p.height));
     float dark = readBilinearR32F(darkSm,uv*float2(64,48)-0.5f);
     uint index = gid.y*p.width+gid.x;
     uint begin=0, end=dSparse[0].linearIdx;
@@ -233,7 +240,7 @@ kernel void longexp_bulb_accumulate_ds(FRead rawLin [[texture(0)]], FRead darkSm
     if (hot) sampleValue -= dSparse[begin+1].darkRate*p.frameShutterSec*p.kappaDark;
     if ((hot && abs(sampleValue-med)>3*sigma) ||
         (p.kTempReject>0 && sampleValue>med+p.kTempReject*sigma &&
-         (n<2 || sampleValue>(acc.x+acc.y)/n+dark+p.kTempReject*sigma))) sampleValue=med;
+         (n>=2 && sampleValue>(acc.x+acc.y)/max(n,1.0f)+dark+p.kTempReject*sigma))) sampleValue=med;
     float x = max((sampleValue-dark*p.kappaDark)*p.exposureScale,-p.kNegGuard*p.sigmaReadLin);
     acc=neumaierAdd(acc,x);
     sumHi.write(float4(acc.x),gid);
@@ -249,7 +256,7 @@ kernel void bulb_video(FRead frame [[texture(0)]], FRW hi [[texture(1)]], FRW lo
     float4 a=p.frameIndex ? hi.read(g) : float4(0);
     float4 b=p.frameIndex ? lo.read(g) : float4(0);
     if (sampleValue.a>0) {
-        float offset=readBilinearR32F(dark,(float2(g)+0.5f)/float2(p.width,p.height)*float2(64,48)-0.5f);
+        float offset=readBilinearR32F(dark,(float2(g)+0.5f)/float2(float(p.width),float(p.height))*float2(64,48)-0.5f);
         uint index=g.y*p.width+g.x;
         uint begin=0,end=entries[0].linearIdx;
         while(begin<end) {
@@ -286,6 +293,8 @@ struct ResolveParams {
     float4 gains;
     float3x3 matrix;
 };
+static_assert(sizeof(ResolveParams)==80, "ResolveParams stride");
+static_assert(__builtin_offsetof(ResolveParams, matrix)==32, "ResolveParams matrix");
 
 inline float mosaic(FRead hi, FRead lo, int2 q, uint2 dim) {
     int2 last=int2(dim)-1;
@@ -296,7 +305,7 @@ inline float3 resolve(FRead a, FRead b, FRead c, FRead d, uint2 g, constant Reso
     float4 base=a.read(g);
     if (p.flags.x==0) {
         float4 t=c.read(g);
-        float dy=d.read(g).y;
+        float dy=d.read(uint2(2u*g.x+1u,g.y)).r;
         if (t.w<=0 || dy<=base.a) return base.rgb;
         float3 hue=t.rgb/max(t.w,1e-6f);
         float3 streak=hue*((dot(base.rgb,p3Y)+dy)/max(dot(hue,p3Y),1e-4f));
@@ -335,7 +344,7 @@ fragment half4 developing(LongVertex v [[stage_in]], FRead a [[texture(0)]], FRe
     if (p.flags.z==2) t=1-t;
     if (p.flags.z==3) t=float2(1-t.y,t.x);
     uint2 dim(a.get_width(),a.get_height());
-    uint2 g=min(uint2(t*float2(dim)),dim-1);
+    uint2 g=min(uint2(saturate(t)*float2(dim)),dim-1);
     float3 rgb=displayRGB(resolve(a,b,c,d,g,p));
     float3 s=float3x3(float3(1.22494f,-0.042057f,-0.019638f),
                       float3(-0.22494f,1.042057f,-0.078636f),float3(0,0,1.098274f))*rgb;
@@ -343,6 +352,7 @@ fragment half4 developing(LongVertex v [[stage_in]], FRead a [[texture(0)]], FRe
 }
 kernel void long_master(device const float4* src [[buffer(0)]], device ushort4* pixels [[buffer(1)]],
     constant uint4& crop [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    if (g.x>=crop.z || g.x+crop.x>=crop.w || g.y+crop.y>=LR_WIDE_HEIGHT) return;
     float3 rgb=displayRGB(src[(g.y+crop.y)*crop.w+g.x+crop.x].rgb);
     float3 encoded=select(1.055f*pow(rgb,float3(1.0f/2.4f))-0.055f,12.92f*rgb,rgb<=0.0031308f);
     pixels[g.y*crop.z+g.x]=ushort4(ushort3(round(saturate(encoded)*65535.0f)),65535);
@@ -367,14 +377,14 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
     uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
     threadgroup float scratch[544];
     float accum[46]={0};
-    float2 level(ref.get_width(),ref.get_height());
+    float2 level = float2(float(ref.get_width()),float(ref.get_height()));
     float2 dim = float2(float(params.x), float(params.y));
     for (uint k=tid;k<4096;k+=256) {
-        float2 xy=round((float2(k%64,k/64)+0.5f)*(level-4)/64.0f)+1;
+        float2 xy=round((float2(float(k%64),float(k/64))+0.5f)*(level-4)/64.0f)+1;
         float2 uv=(xy+0.5f)/level;
         float2 q=(warpPoint(uv,rows,state,dim)+0.5f)*level/dim-0.5f;
         if (!all(isfinite(q)) || any(q<1) || any(q>level-2)) continue;
-        uint2 at=uint2(xy);
+        uint2 at=clamp(uint2(xy),uint2(1),uint2(level)-2u);
         float err=readBilinearR32F(cur,q)-ref.read(at).r;
         float dx=(ref.read(at+uint2(1,0)).r-ref.read(at-uint2(1,0)).r)*level.x*0.25f;
         float dy=(ref.read(at+uint2(0,1)).r-ref.read(at-uint2(0,1)).r)*level.y*0.25f;
@@ -445,6 +455,7 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
 
 kernel void dark_copy(FRead src [[texture(0)]], device float* stack [[buffer(0)]],
                       constant uint& frame [[buffer(1)]], constant uint& raw [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    if (frame>=5u) return;
     float3 value=src.read(g).rgb;
     stack[(frame*src.get_height()+g.y)*src.get_width()+g.x]=raw ? value.r : dot(value,p3Y);
 }

@@ -8,6 +8,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
     compiler=(xcrun --sdk macosx swiftc -target "$(uname -m)-apple-macosx15.0")
 fi
 ulimit -c 0
+python3 Tests/phase2_host.py
 clang -std=c11 -Wall -Wextra -Werror -c Processing/CheckpointCRC.c -o "$out/crc.o"
 clang -std=c11 -Wall -Wextra -Werror Tests/ABI.c "$out/crc.o" -o "$out/ABI"
 "$out/ABI"
@@ -16,7 +17,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
 fi
 clang -Wall -Wextra -Werror Diagnostics/CrashSignals.c Tests/SignalChecks.c -o "$out/Signals"
 "$out/Signals" "$out/signal.log"
-"${compiler[@]}" -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+"${compiler[@]}" -O -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
     -import-objc-header Tests/Host.h "$out/crc.o" Camera/LongExpTypes.swift \
     Diagnostics/Measurements.swift Diagnostics/LogStore.swift Camera/CapturePlan.swift Camera/ExposurePlan.swift \
     Processing/BayerCalibration.swift Processing/SensorSamples.swift Processing/LosslessPrefix.swift Export/Metadata.swift \

@@ -116,11 +116,15 @@ def tests():
     struct.pack_into('<Q', header, 96, len(payload))
     struct.pack_into('<I', header, 12, crc32c(header[16:]))
     def valid(data):
+        if len(data) < 128:
+            return False
         magic, version, crc, body = struct.unpack_from('<8sIII', data)
         return (magic == b'LRAWCHK1' and version == 1 and crc32c(data[16:128]) == crc
                 and crc32c(data[128:]) == body and len(data)-128 == struct.unpack_from('<Q', data, 96)[0])
     blob = header + payload
     assert valid(blob)
+    assert not any(valid(blob[:size]) for size in range(len(blob)))
+    assert not valid(blob + b'\x00')
     for i in range(len(blob)):
         blob[i] ^= 1
         assert not valid(blob)

@@ -55,7 +55,11 @@ struct SensorSamples {
             for shift in -8...8 {
                 let factor = Float(exp2(Double(shift)))
                 if paired.allSatisfy({ (Float($0.0) * factor).rounded(.down) == Float($0.1) }) {
-                    if measured14 && factor != 0.25 { break }
+                    // A covered 14-bit frame shifted left by two can occupy
+                    // fewer than 15 bits. Honor a matching DNG prefix plus
+                    // actual word padding before applying the range fallback.
+                    let shifted14 = factor == 0.0625 && (usedBits & 3) == 0
+                    if measured14 && factor != 0.25 && !shifted14 { break }
                     guard Float(maximum) * factor < Float(ceiling + 1) else { throw bad }
                     return (factor, "active DNG samples")
                 }

@@ -10,6 +10,9 @@ struct Calibration {
     float4 limits; // measured pre-WB saturation knee and clip
 };
 
+static_assert(sizeof(Calibration)==128, "Calibration stride");
+static_assert(__builtin_offsetof(Calibration, geometry)==96, "Calibration geometry");
+
 using Mosaic = texture2d<ushort, access::read>;
 using Green = texture2d<float, access::read>;
 

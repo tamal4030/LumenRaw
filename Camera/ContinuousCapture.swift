@@ -21,12 +21,14 @@ final class ExposureControl: Sendable {
         var count = 0
         var rms = 0.0
         var start = 0.0
+        var lastProgress = 0.0
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     var exit: CaptureExit { state.withLock { $0.exit } }
     func end(_ reason: CaptureExit) {
         let finish = state.withLock { s -> (@Sendable () -> Void)? in
             if s.exit == .running { s.exit = reason }
+            defer { s.finish = nil }
             return s.finish
         }
         finish?()
@@ -34,13 +36,22 @@ final class ExposureControl: Sendable {
     func begin(finish: @escaping @Sendable () -> Void) {
         let stopped = state.withLock { s in
             s.start = ProcessInfo.processInfo.systemUptime
+            s.lastProgress = s.start
+            guard s.exit == .running else { return true }
             s.finish = finish
-            return s.exit != .running
+            return false
         }
         if stopped { finish() }
     }
     func frame(_ count: Int, _ rms: Double) {
-        state.withLock { $0.count = count; $0.rms = rms }
+        state.withLock {
+            $0.count = count
+            $0.rms = rms
+            $0.lastProgress = ProcessInfo.processInfo.systemUptime
+        }
+    }
+    var stalled: Bool {
+        state.withLock { $0.lastProgress > 0 && ProcessInfo.processInfo.systemUptime-$0.lastProgress > 10 }
     }
     var progress: (elapsed: Double, count: Int, rms: Double) {
         state.withLock { ($0.start == 0 ? 0 : ProcessInfo.processInfo.systemUptime-$0.start, $0.count, $0.rms) }
@@ -81,7 +92,7 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         period = 1/Double(fps)
     }
 
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+    nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let stamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let pts = clock.map { CMSyncConvertTime(stamp,from: $0,to: CMClockGetHostTimeClock()).seconds } ?? stamp.seconds
@@ -97,7 +108,7 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         _ = budget.count.wrappingAdd(1,ordering: .relaxed)
         continuation.yield(StreamFrame(image,pts: pts,k: k,budget: budget))
     }
-    func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+    nonisolated func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let reason = CMGetAttachment(sampleBuffer,key: kCMSampleBufferAttachmentKey_DroppedFrameReason,
                                      attachmentModeOut: nil)
         logDrop(String(describing: reason))

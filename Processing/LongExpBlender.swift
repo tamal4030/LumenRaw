@@ -18,7 +18,11 @@ private final class OwnedMTLTexture: @unchecked Sendable {
         frame = input
         let buffer = input.pixels
         guard CVPixelBufferGetWidth(buffer) == 4032, CVPixelBufferGetHeight(buffer) == 3024,
-              CVPixelBufferGetPlaneCount(buffer) == 2 else {
+              CVPixelBufferGetPlaneCount(buffer) == 2,
+              CVPixelBufferGetWidthOfPlane(buffer,0) == 4032, CVPixelBufferGetHeightOfPlane(buffer,0) == 3024,
+              CVPixelBufferGetWidthOfPlane(buffer,1) == 2016, CVPixelBufferGetHeightOfPlane(buffer,1) == 1512,
+              CVPixelBufferGetBytesPerRowOfPlane(buffer,0) >= (ten ? 8064 : 4032),
+              CVPixelBufferGetBytesPerRowOfPlane(buffer,1) >= (ten ? 8064 : 4032) else {
             throw CameraFailure("Long exposure requires the full Format 54 gate.")
         }
         var retained = [CVMetalTexture]()
@@ -59,7 +63,7 @@ private struct Submission: @unchecked Sendable {
     let warp: MTLBuffer?
     func complete() async throws -> Bool {
         try await withCheckedThrowingContinuation { result in
-            cmd.addCompletedHandler { [self] command in
+            cmd.addCompletedHandler { @Sendable [self] command in
                 withExtendedLifetime(input) {
                     if command.status == .completed {
                         let dropped = warp?.contents().load(fromByteOffset: 52,as: UInt32.self) ?? 0
@@ -113,10 +117,16 @@ actor MetalComputeEngine {
         let failure = CameraFailure("Insufficient resources for LONG EXP.")
         var textureCache: CVMetalTextureCache?
         guard let device = MTLCreateSystemDefaultDevice(), device.supportsFamily(.apple8),
+              device.readWriteTextureSupport == .tier2,
               let queue = device.makeCommandQueue(maxCommandBufferCount: 2),
               let library = device.makeDefaultLibrary(),
               CVMetalTextureCacheCreate(nil,nil,device,nil,&textureCache) == kCVReturnSuccess,
               let textureCache else { throw failure }
+        guard MemoryLayout<ResolveParams>.stride == 80,
+              MemoryLayout<ResolveParams>.offset(of: \.matrix) == 32,
+              MemoryLayout<simd_float3x3>.stride == 48,
+              MemoryLayout<Calibration>.stride == 128,
+              MemoryLayout<Calibration>.offset(of: \.geometry) == 96 else { throw failure }
         self.queue = queue
         self.run = run
         cache = textureCache
@@ -126,7 +136,12 @@ actor MetalComputeEngine {
                      "gyro_down","iclk","longexp_light_trails_step","longexp_motion_smooth_step",
                      "longexp_bulb_accumulate_ds","bulb_video","resolve_snapshot","dark_copy","dark_median","dark_cells"] {
             guard let function = library.makeFunction(name: name) else { throw CameraFailure("Missing \(name)") }
-            pipelines[name] = try device.makeComputePipelineState(function: function)
+            let pipeline = try device.makeComputePipelineState(function: function)
+            guard pipeline.maxTotalThreadsPerThreadgroup >= 256,
+                  name != "iclk" || pipeline.threadExecutionWidth == 32 else {
+                throw CameraFailure("Unsupported threadgroup for \(name).")
+            }
+            pipelines[name] = pipeline
         }
         psos = pipelines
         let descriptor = MTLRenderPipelineDescriptor()
@@ -146,20 +161,24 @@ actor MetalComputeEngine {
             return b
         }
         let bulb = opt.style == .lowLightBulb
-        let file = try run.darkURL
-        let match = bulb && !opt.calibration && opt.useDark && FileManager.default.fileExists(atPath: file.path)
+        let file = try bulb ? run.darkURL : nil
+        let match = !opt.calibration && opt.useDark && (file.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
         if bulb && opt.useDark && !opt.calibration && !match {
             throw DarkNeeded(key: run.key,reading: run.shot.reading)
         }
         hasDark = match
-        if match, (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) > 1_613_000 {
-            throw CameraFailure("Oversized dark master. Recalibrate with the lens covered.")
-        }
-        let master = match ? try Data(contentsOf: file) : Data(count: 64*48*4+8)
         let size = 64*48*4
-        guard master.count >= size+8, master.count <= size+8*200_001,
-              master.count == size+8+Int(master.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: size,as: UInt32.self) })*8
-            else { throw CameraFailure("Invalid dark master. Recalibrate with the lens covered.") }
+        let master: Data
+        if match, let file {
+            let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard (size+8...size+8*200_001).contains(bytes) else {
+                throw CameraFailure("Invalid dark master. Recalibrate with the lens covered.")
+            }
+            master = try Data(contentsOf: file)
+            try LongCodec.validateDark(master)
+        } else {
+            master = Data(count: size+8)
+        }
         let smooth = try texture(.r32Float,64,48,shared: true)
         let entries = try buffer(master.count-size)
         master.withUnsafeBytes { data in
@@ -179,7 +198,12 @@ actor MetalComputeEngine {
             case .lowLightBulb: formats = opt.raw ? [.r32Float,.r32Float,.r32Float] : [.rgba32Float,.rgba32Float]
             }
         }
-        states = try formats.map { try texture($0) }
+        // Store each logical RG32 pair as adjacent R32 texels. This preserves
+        // both channels and the byte budget without requiring RG32 read_write.
+        states = try formats.map { format in
+            if format == .rg32Float { return try texture(.r32Float,8064,3024) }
+            return try texture(format)
+        }
         training = try opt.calibration ? buffer(pixels*20) : nil
         let reserved = try opt.calibration ? nil : buffer(pixels*16)
         snapshot = reserved
@@ -204,7 +228,7 @@ actor MetalComputeEngine {
     private func encode(_ command: MTLCommandBuffer, _ name: String, _ textures: [MTLTexture],
                         _ width: Int = 4032, _ height: Int = 3024,
                         _ bind: (MTLComputeCommandEncoder) -> Void) throws {
-        guard let encoder = command.makeComputeCommandEncoder(), let pso = psos[name] else {
+        guard let pso = psos[name], let encoder = command.makeComputeCommandEncoder() else {
             throw CameraFailure("Cannot encode \(name).")
         }
         encoder.setComputePipelineState(pso)
@@ -298,6 +322,7 @@ actor MetalComputeEngine {
         let opt = run.options
         let i = UInt32(clamping: count)
         if let training {
+            guard count < 5 else { throw CameraFailure("Unexpected sixth calibration frame.") }
             try encode(cmd,"dark_copy",[frame]) { e in
                 e.setBuffer(training,offset: 0,index: 0)
                 setUniform(i,e,1)
@@ -316,7 +341,7 @@ actor MetalComputeEngine {
             p.hdrCap = 8; p.frameIndex = i; p.warmupFrames = 15; p.nBgCap = 1800
             try encode(cmd,"longexp_light_trails_step",[frame]+states) { e in
                 setUniform(p,e,0)
-                setUniform(Float(0),e,1)
+                e.setBuffer(rows,offset: 0,index: 1)
             }
         case .motionSmooth:
             var p = LRMotionSmoothParams()
@@ -325,7 +350,8 @@ actor MetalComputeEngine {
             p.readNoiseB = 0.004*0.004; p.tukeyC = 4.685; p.estimator = opt.tukey ? 1 : 0
             p.frameIndex = i; p.warmupFrames = 12; p.rejectRunLimit = 60
             try encode(cmd,"longexp_motion_smooth_step",[frame]+states) { e in
-                e.setBuffer(rows,offset: 0,index: 0)
+                // Reserved P² slot. Huber and Tukey have no per-pixel P² state.
+                setUniform(LRP2State(),e,0)
                 setUniform(p,e,1)
             }
         case .lowLightBulb:
@@ -447,28 +473,54 @@ actor MetalComputeEngine {
         entries[0].linearIdx = UInt32(entries.count-1)
         var data = Data(bytes: cells.contents(),count: 64*48*4)
         entries.withUnsafeBytes { data.append(contentsOf: $0) }
+        try LongCodec.validateDark(data)
         try data.write(to: run.darkURL,options: [.atomic,.completeFileProtectionUntilFirstUserAuthentication])
         LogStore.shared.notice("Dark \(run.key) cells=3072 hot=\(entries.count-1) mean=\(offset)")
     }
 
-    func finish() async throws -> LongImage? {
-        defer { CVMetalTextureCacheFlush(cache,0) }
+    private func drainWriter() async {
         if let pending {
             do { try await pending.value } catch { LogStore.shared.error(error.localizedDescription) }
             self.pending = nil
         }
-        if run.control.exit == .discard { await CheckpointStore.shared.clear(); return nil }
-        if let training {
-            if run.control.exit == .interrupted { throw CameraFailure("Dark calibration interrupted.") }
+    }
+
+    func abort() async {
+        defer { CVMetalTextureCacheFlush(cache,0) }
+        await drainWriter()
+        if run.control.exit == .discard {
+            if training == nil { await CheckpointStore.shared.clear() }
+        } else if training == nil && count > 0 {
+            do {
+                let image = try await resolved()
+                try await CheckpointStore.shared.save(image)
+            } catch { LogStore.shared.error("Partial save | \(error.localizedDescription)") }
+        }
+    }
+
+    func finish() async throws -> LongImage? {
+        defer { CVMetalTextureCacheFlush(cache,0) }
+        await drainWriter()
+        let output: LongImage?
+        if run.control.exit == .discard {
+            if training == nil { await CheckpointStore.shared.clear() }
+            output = nil
+        } else if let training {
+            guard run.control.exit == .stop, count == 5 else {
+                throw CameraFailure("Dark calibration interrupted.")
+            }
             try await buildMaster(training)
-            return nil
+            output = nil
+        } else {
+            guard count > 0 else { throw CameraFailure("Stopped before the first complete frame.") }
+            let result = try await resolved()
+            if run.control.exit == .interrupted {
+                try await CheckpointStore.shared.save(result)
+                output = nil
+            } else {
+                output = result
+            }
         }
-        guard count > 0 else { throw CameraFailure("Stopped before the first complete frame.") }
-        let result = try await resolved()
-        if run.control.exit == .interrupted {
-            try await CheckpointStore.shared.save(result)
-            return nil
-        }
-        return result
+        return output
     }
 }

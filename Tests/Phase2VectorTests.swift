@@ -10,6 +10,13 @@ enum Phase2VectorTests {
     }
 
     static func run() throws {
+        precondition(MemoryLayout<Calibration>.stride == 128)
+        precondition(MemoryLayout<Calibration>.offset(of: \.geometry) == 96)
+        precondition(MemoryLayout<simd_float3x3>.stride == 48)
+        precondition(MemoryLayout<LrawGyroSample>.stride == 96)
+        precondition(MemoryLayout<LrawCheckpointHeader>.stride == 128)
+        precondition(MemoryLayout<LRP2State>.stride == 32)
+        precondition(MemoryLayout<LRSparseDarkEntry>.stride == 8)
         let path = "Docs/Codex/Verification/TestVectors.json"
         let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
         let root = try JSONSerialization.jsonObject(with: bytes) as! Object
@@ -38,6 +45,7 @@ enum Phase2VectorTests {
         check(LongMath.midRow(ptsHost: 1,offset: 0.001,exposure: 0.03,readout: 0.012,y: 0,height: 3024),1.010)
         try blend(data)
         try checkpoint()
+        try calibration()
         let base = Reading(iso: 35,seconds: 0.001)
         var options = LongSettings()
         options.seconds = 600
@@ -107,6 +115,27 @@ enum Phase2VectorTests {
         check(max(-0.006,(515.0-528)/3567-0.0002),c["signed_dark_sub_sample_lin"])
     }
 
+    private static func calibration() throws {
+        let words: [UInt16] = [8448,8452,8464,8480]
+        let stats = words.withUnsafeBufferPointer {
+            SensorSamples(words: $0.baseAddress!,width: 4,height: 1,stride: 4)
+        }
+        let factor = try stats.scale(reference: [528,528,529,530],bits: 12,white: 4095,bayer: .bggr)
+        precondition(factor.factor == 0.0625)
+        let surface = 64*48*4
+        var data = Data(count: surface+8)
+        try LongCodec.validateDark(data)
+        data[surface] = 2
+        precondition((try? LongCodec.validateDark(data)) == nil)
+        data.append(Data(count: 16))
+        precondition((try? LongCodec.validateDark(data)) == nil) // duplicate entries
+        data[surface+16] = 1
+        try LongCodec.validateDark(data)
+        data[2] = 0xc0
+        data[3] = 0x7f
+        precondition((try? LongCodec.validateDark(data)) == nil) // NaN
+    }
+
     private static func checkpoint() throws {
         var h = LrawCheckpointHeader()
         h.width = 1; h.height = 1; h.totalFrames = 18000; h.iso = 35
@@ -119,6 +148,13 @@ enum Phase2VectorTests {
         let parsed = try LongCodec.decode(bytes)
         precondition(parsed.totalFrames == h.totalFrames && parsed.payloadCRC32C == crc)
         precondition(LongCodec.header(parsed,crc: crc) == bytes)
+        for n in [0,1,127] {
+            precondition((try? LongCodec.decode(Data(bytes.prefix(n)))) == nil)
+        }
+        var invalid = h
+        invalid.iso = Float.greatestFiniteMagnitude
+        let huge = LongCodec.header(invalid,crc: crc)
+        precondition((try? LongCodec.decode(huge)) == nil)
         for i in 0..<128 {
             bytes[i] ^= 1
             precondition((try? LongCodec.decode(bytes)) == nil)

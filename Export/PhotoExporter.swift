@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreGraphics
 import CoreImage
 import Darwin
 import ImageIO
@@ -11,7 +12,7 @@ private final class CameraTags: NSObject, AVCapturePhotoFileDataRepresentationCu
     let shot: Shot
     init(_ shot: Shot) { self.shot = shot }
 
-    func replacementMetadata(for photo: AVCapturePhoto) -> [String: Any]? {
+    nonisolated func replacementMetadata(for photo: AVCapturePhoto) -> [String: Any]? {
         var tags = photo.metadata
         tags[kCGImagePropertyOrientation as String] = shot.orientation
         tags[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
@@ -28,6 +29,9 @@ protocol PhotoExporting: Sendable {
 }
 
 actor PhotoExporter: PhotoExporting {
+    // ImageIO and the single-frame RAW renderer do synchronous work.
+    private let executor = DispatchSerialQueue(label: "com.lumenraw.export", qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
     private var context: CIContext?
     private var developer: RawDeveloper?
 
@@ -178,6 +182,12 @@ actor PhotoExporter: PhotoExporting {
         }
         options[kCGImagePropertyExifDictionary as String] = exif
         options[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
+        if let long, plan.format == .heic, long.style != .motionSmooth {
+            let encoded = try autoreleasepool {
+                try hdrHEIC(long,master: master,tags: options,crop: crop,url: url)
+            }
+            if encoded { return delivered }
+        }
         let bitmap: CGImage
         if !plan.high && plan.format == .tiff {
             bitmap = master
@@ -188,8 +198,6 @@ actor PhotoExporter: PhotoExporting {
             }
             bitmap = converted
         }
-        if let long, plan.format == .heic, long.style != .motionSmooth,
-           try hdrHEIC(long,master: master,tags: options,crop: crop,url: url) { return delivered }
         guard let writer = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
             throw CameraFailure("Could not prepare the \(plan.formatLabel) encoder.")
         }
@@ -205,6 +213,13 @@ actor PhotoExporter: PhotoExporting {
               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
               info[kCGImagePropertyPixelWidth as String] as? Int == crop.size.width,
               info[kCGImagePropertyPixelHeight as String] as? Int == crop.size.height else { throw malformed }
+        if let long {
+            guard let exif = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
+                  let seconds = exif[kCGImagePropertyExifExposureTime as String] as? Double,
+                  long.validExposure(seconds) else {
+                throw CameraFailure("The encoder did not preserve the integrated exposure time.")
+            }
+        }
         let depth = info[kCGImagePropertyDepth as String] as? Int
         if plan.format == .heic && depth != 10 { throw malformed }
         if plan.format == .tiff {
@@ -233,7 +248,8 @@ extension PhotoExporter {
     private func hdrHEIC(_ image: LongImage, master: CGImage, tags: [String:Any], crop: Crop, url: URL) throws -> Bool {
         guard let linear = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
               let p3 = CGColorSpace(name: CGColorSpace.displayP3),
-              let device = MTLCreateSystemDefaultDevice(), os_proc_available_memory() > 1_200_000_000 else { return false }
+              let device = MTLCreateSystemDefaultDevice(), os_proc_available_memory() > 1_200_000_000,
+              LRProcessFootprint() < 650_000_000, CapturePressure.current == .nominal else { return false }
         let ctx = CIContext(mtlDevice: device,options: [.workingColorSpace: linear,.cacheIntermediates: false])
         let pixels = Data(bytesNoCopy: image.buffer.contents(),count: image.buffer.length,deallocator: .none)
         let scene = CIImage(bitmapData: pixels,bytesPerRow: 4032*16,size: CGSize(width: 4032,height: 3024),
@@ -248,7 +264,9 @@ extension PhotoExporter {
                let exif = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
                exif[kCGImagePropertyExifUserComment as String] as? String == image.description,
                let seconds = exif[kCGImagePropertyExifExposureTime as String] as? Double,
-               abs(seconds-image.effective) < 0.001,
+               image.validExposure(seconds),
+               info[kCGImagePropertyPixelWidth as String] as? Int == crop.size.width,
+               info[kCGImagePropertyPixelHeight as String] as? Int == crop.size.height,
                info[kCGImagePropertyDepth as String] as? Int == 10,
                (info[kCGImagePropertyOrientation as String] as? Int ?? 1) == image.shot.orientation,
                image.shot.location == nil || info[kCGImagePropertyGPSDictionary as String] != nil,
@@ -259,16 +277,29 @@ extension PhotoExporter {
         return false
     }
 
+    // Deliberately synchronous overload. Do not allocate a command buffer until
+    // compilation succeeds, or suspend until every encoder has been ended.
+    private func longPipeline(_ device: MTLDevice) throws -> MTLComputePipelineState {
+        guard let function = device.makeDefaultLibrary()?.makeFunction(name: "long_master") else {
+            throw CameraFailure("Missing long exposure export shader.")
+        }
+        return try device.makeComputePipelineState(function: function)
+    }
+
     func saveLong(_ image: LongImage, into album: PhotoAlbum) async throws {
         let shot = image.shot
         let crop = shot.plan.ratio.crop(.gate)
         let failure = CameraFailure("Cannot render the long exposure.")
-        guard let device = MTLCreateSystemDefaultDevice(), let space = CGColorSpace(name: CGColorSpace.displayP3),
-              let function = device.makeDefaultLibrary()?.makeFunction(name: "long_master"),
-              let queue = device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
+        guard image.buffer.length == PixelSize.gate.pixels * MemoryLayout<SIMD4<Float>>.stride,
+              image.effective.isFinite, image.effective > 0, !shot.plan.high, shot.plan.format != .raw,
+              let space = CGColorSpace(name: CGColorSpace.displayP3) else { throw failure }
+        try WorkBudget.check(.gate)
+        let device = image.buffer.device
+        let pipeline = try longPipeline(device)
+        guard let queue = device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
               let out = device.makeBuffer(length: crop.size.pixels*8,options: .storageModeShared),
               let e = cmd.makeComputeCommandEncoder() else { throw failure }
-        e.setComputePipelineState(try device.makeComputePipelineState(function: function))
+        e.setComputePipelineState(pipeline)
         e.setBuffer(image.buffer,offset: 0,index: 0)
         e.setBuffer(out,offset: 0,index: 1)
         var region = SIMD4(UInt32(crop.x),UInt32(crop.y),UInt32(crop.size.width),UInt32(4032))
@@ -277,7 +308,7 @@ extension PhotoExporter {
                           threadsPerThreadgroup: MTLSize(width: 16,height: 16,depth: 1))
         e.endEncoding()
         let complete: Bool = await withCheckedContinuation { result in
-            cmd.addCompletedHandler { result.resume(returning: $0.status == .completed) }
+            cmd.addCompletedHandler { @Sendable completed in result.resume(returning: completed.status == .completed) }
             cmd.commit()
         }
         guard complete else { throw failure }

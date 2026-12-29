@@ -1,6 +1,7 @@
 import CoreLocation
 import Foundation
 import Photos
+import os
 import UIKit
 import UniformTypeIdentifiers
 
@@ -38,7 +39,7 @@ actor PhotoAlbum {
     func importFile(_ url: URL, shot: Shot) async throws {
         guard Self.authorized else { throw CameraFailure("Allow Photos access to save to LumenRaw.") }
         let existing = Self.collection()?.localIdentifier
-        try await PHPhotoLibrary.shared().performChanges {
+        try await PHPhotoLibrary.shared().performChanges { @Sendable in
             autoreleasepool {
                 let album: PHAssetCollectionChangeRequest
                 if let existing, let found = PHAssetCollection.fetchAssetCollections(
@@ -76,9 +77,16 @@ actor PhotoAlbum {
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = true
         return await withCheckedContinuation { continuation in
+            let finished = OSAllocatedUnfairLock(initialState: false)
             PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 210, height: 210),
-                                                  contentMode: .aspectFill, options: options) { image, _ in
-                continuation.resume(returning: image)
+                                                  contentMode: .aspectFill, options: options) { @Sendable image, info in
+                let cancelled = info?[PHImageCancelledKey] as? Bool == true
+                if !cancelled && info?[PHImageErrorKey] == nil && info?[PHImageResultIsDegradedKey] as? Bool == true { return }
+                let first = finished.withLock { flag in
+                    defer { flag = true }
+                    return !flag
+                }
+                if first { continuation.resume(returning: image) }
             }
         }
     }
@@ -96,15 +104,15 @@ actor PhotoAlbum {
         options.isNetworkAccessAllowed = true
         do {
             try await PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options)
-            return url
         } catch {
             try? FileManager.default.removeItem(at: url)
             throw error
         }
+        return url
     }
 
     func delete(_ item: AlbumItem) async throws {
-        try await PHPhotoLibrary.shared().performChanges {
+        try await PHPhotoLibrary.shared().performChanges { @Sendable in
             let assets = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil)
             PHAssetChangeRequest.deleteAssets(assets)
         }

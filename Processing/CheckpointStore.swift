@@ -14,6 +14,10 @@ struct LongImage: @unchecked Sendable {
     let dark: Bool
 
     var effective: Double { Double(frames) * shutter }
+    func validExposure(_ encoded: Double) -> Bool {
+        // EXIF ExposureTime is an unsigned rational. Allow rounding but never zero.
+        encoded.isFinite && encoded > 0 && abs(encoded-effective) <= max(0.000001,min(0.001,effective*0.01))
+    }
     var description: String {
         "LONG EXP \(style.title) | \(frames) frames | \(effective)s integrated | \(elapsed)s elapsed | dark=\(dark)"
     }
@@ -50,8 +54,16 @@ actor CheckpointStore {
         root.appending(path: String(format: "seg_%04d.lrawchk", index))
     }
     private func manifest(_ root: URL) -> Manifest? {
-        guard let data = try? Data(contentsOf: root.appending(path: "manifest.json")) else { return nil }
-        return try? JSONDecoder().decode(Manifest.self, from: data)
+        let url = root.appending(path: "manifest.json")
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize, (1...4096).contains(size),
+              let data = try? Data(contentsOf: url),
+              let meta = try? JSONDecoder().decode(Manifest.self, from: data),
+              (0...1).contains(meta.index), [1,3,6,8].contains(meta.orientation),
+              let kind = OutputKind(rawValue: meta.format), kind != .raw,
+              FrameRatio(rawValue: meta.ratio) != nil,
+              abs(meta.date.timeIntervalSinceNow) < 3_155_760_000 else { return nil }
+        return meta
     }
     func available() -> Bool {
         guard let root = try? LongFiles.folder("InFlight") else { return false }
@@ -82,6 +94,7 @@ actor CheckpointStore {
         let root = try LongFiles.folder("InFlight")
         let index = manifest(root)?.index == 0 ? 1 : 0
         let pending = root.appending(path: "pending")
+        defer { try? FileManager.default.removeItem(at: pending) }
         let fd = open(pending.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
         guard fd >= 0 else { throw CameraFailure("Cannot open checkpoint file.") }
         defer { close(fd) }
@@ -144,7 +157,8 @@ actor CheckpointStore {
             do {
                 try bytes.withUnsafeMutableBytes { try transfer(fd,$0.baseAddress!,128,0,write:false) }
                 let h = try LongCodec.decode(bytes)
-                guard h.payloadByteCount == buffer.length, h.totalFrames <= Int.max,
+                guard h.payloadByteCount == buffer.length, h.chunkIndex == index,
+                      h.width == 4032, h.height == 3024,
                       lseek(fd,0,SEEK_END) == off_t(buffer.length+128),
                       let style = LongExpStyle(rawValue: Int(h.modeID)) else { continue }
                 try transfer(fd,buffer.contents(),buffer.length,128,write:false)

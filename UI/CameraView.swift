@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import Combine
 
 extension Color {
     static let cameraYellow = Color(red: 1, green: 214.0 / 255, blue: 10.0 / 255)
@@ -69,13 +70,14 @@ struct CameraView: View {
                 model.interrupt()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in model.interrupt() }
         .onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { _ in model.interrupt() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in model.interrupt() }
-        .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification)) { _ in model.interrupt() }
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification).receive(on: DispatchQueue.main)) { _ in model.interrupt() }
         .alert("No matching dark master", isPresented: $model.needsDark) {
             Button("Lens covered · Calibrate") { model.calibrate() }
-            Button("Shoot without dark") { model.long.useDark = false; model.shutter() }
-            Button("Cancel", role: .cancel) {}
+            Button("Shoot without dark") { model.needsDark = false; model.long.useDark = false; model.shutter() }
+            Button("Cancel", role: .cancel) { model.cancelDarkPrompt() }
         } message: {
             Text("Cover the lens completely to record five dark frames at this ISO, shutter and thermal state. You can enable or refresh dark correction in Camera tools.")
         }
@@ -89,12 +91,8 @@ struct CameraView: View {
             switch panel {
             case .diagnostics:
                 NavigationStack {
-                    ProbeView()
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done") { model.panel = nil }
-                            }
-                        }
+                    if model.cameraReleased { ProbeView { model.panel = nil } }
+                    else { ProgressView("Releasing camera…") }
                 }
             case .review: ReviewView(album: model.album)
             case .logs: LogConsoleView()
@@ -256,7 +254,7 @@ struct CameraView: View {
                 }
             }
         }
-        .accessibilityLabel(model.recording ? "Stop and save" : (model.remaining > 0 ? "Cancel timer" : "Take photo"))
+        .accessibilityLabel(model.calibrating ? "Cancel calibration" : (model.recording ? "Stop and save" : (model.remaining > 0 ? "Cancel timer" : "Take photo")))
         .disabled(!model.active || (model.busy && !model.recording))
         .opacity(model.active ? 1 : 0.45)
     }
