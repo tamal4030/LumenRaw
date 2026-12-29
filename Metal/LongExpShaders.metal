@@ -253,7 +253,9 @@ kernel void longexp_bulb_accumulate_ds(FRead rawLin [[texture(0)]], FRead darkSm
          (n>=2 && sampleValue>(acc.x+acc.y)/max(n,1.0f)+dark+p.kTempReject*sigma))) sampleValue=med;
     // Preserve the highest supported sensor code of ANY exposure. Dividing
     // the sum by N would hide a single clipped frame in a moving highlight.
-    int2 q(gid), last=int2(p.width,p.height)-1, dx(1,0), dy(0,1);
+    int2 q = int2(gid);
+    int2 last = int2(p.width, p.height) - 1;
+    constexpr int2 dx(1,0), dy(0,1);
     float4 axis(rawLin.read(bayer::reflectSite(q-dx,last)).x,rawLin.read(bayer::reflectSite(q+dx,last)).x,
                 rawLin.read(bayer::reflectSite(q-dy,last)).x,rawLin.read(bayer::reflectSite(q+dy,last)).x);
     float4 diag(rawLin.read(bayer::reflectSite(q-dx-dy,last)).x,rawLin.read(bayer::reflectSite(q+dx+dy,last)).x,
