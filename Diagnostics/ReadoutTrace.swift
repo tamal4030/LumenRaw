@@ -44,7 +44,7 @@ struct ReadoutTrace {
         }
     }
 
-    func fit(_ lens: RearLens, shutter: Double) -> [String:String] {
+    func fit(_ lens: RearLens, shutter: Double, save: Bool) -> [String:String] {
         var result = ["probe":"3","edges":String(edges.count),"gyroSamples":String(rates.count),
                       "status":"Insufficient clean motion. Pan repeatedly across a single vertical edge."]
         guard edges.count > 40, rates.count > 100 else { return result }
@@ -84,6 +84,7 @@ struct ReadoutTrace {
         result["rowCorrelation"] = String(score)
         result["gyroResidualPxPer30HzFrame"] = String(sqrt(best/Double(pairs.count))/30)
         if score > 0.8 && (0.001...0.032).contains(readout) && best/vv < 0.25 && abs(delta)<0.05 {
+            guard save else { result["status"] = "Measured empirical fit"; return result }
             let key = "rolling.\(lens.rawValue)."
             UserDefaults.standard.set(readout,forKey: key+"readout")
             UserDefaults.standard.set(delta,forKey: key+"offset")

@@ -35,6 +35,12 @@ def crc32c(data):
 
 def tests():
     video = vectors['video_10bit_unpack']
+    # Native CV texture views, including every possible P010 padding pattern.
+    for span in (255, 65535):
+        for word in range(span + 1):
+            restored = round(fp32(fp32(word/span)*span))
+            assert restored == word
+    print('PASS all normalized 8-bit and packed 10-bit texture words')
     for item in video['luma']:
         d = (item['u16_p010_msb'] >> 6) & 1023
         assert d == item['d10']
@@ -129,19 +135,8 @@ def tests():
         blob[i] ^= 1
         assert not valid(blob)
         blob[i] ^= 1
-    for clip, safe in [(0.83354, 0.78353), (0.87716, 0.82453)]:
-        check(safe, 0.94*clip)
-        previous = 0
-        for i in range(4096):
-            light = i/4095/clip
-            lift = light*(1+0.86*max(0, 1-light)**1.18*light/(light+0.001875))
-            natural = lift if lift <= 0.78 else 1-0.22*math.exp(-(lift-0.78)/0.22)
-            assert natural >= previous
-            if i == 737:
-                delta = math.log2(natural/light)
-                assert 0.5 < delta < 0.8
-                print(f'clip {clip}: Natural vs Flat at 18% gray +{delta:.3f} EV')
-            previous = natural
+    from highlights import verify_highlights
+    verify_highlights()
     print('PASS Phase 2 numerical vectors, binary corruption and tone separation')
 
 

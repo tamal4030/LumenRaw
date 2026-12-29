@@ -33,11 +33,14 @@ kernel void linearize_raw_bayer(URead rawIn [[texture(0)]], FWrite linOut [[text
     linOut.write(float4((code-b)*p.exposureScale/span),gid);
 }
 
-inline float3 unpack(URead t, int2 q, uint ten) {
-    uint3 value = t.read(clampU2(q,uint2(t.get_width(),t.get_height()))).rgb;
+inline float3 unpack(FRead t, int2 q, uint ten) {
+    float3 normalized = t.read(clampU2(q,uint2(t.get_width(),t.get_height()))).rgb;
+    // Recover the exact packed word before extracting high bits. P010's
+    // maximum code is 65472, so multiplying a normalized sample by 1023 is wrong.
+    uint3 value = uint3(round(normalized * (ten ? 65535.0f : 255.0f)));
     return float3(ten ? ((value >> 6u) & 1023u) : value);
 }
-inline float3 codeAt(URead t, float2 xy, uint ten) {
+inline float3 codeAt(FRead t, float2 xy, uint ten) {
     int2 p = int2(floor(xy));
     float2 f = fract(xy);
     return mix(mix(unpack(t,p,ten),unpack(t,p+int2(1,0),ten),f.x),
@@ -74,7 +77,7 @@ inline float3 videoP3(float y, float2 c, constant LRLinearizeParams& p) {
     }
     return rgb*p.exposureScale;
 }
-kernel void linearize_video_yuv_to_p3(URead yPlane [[texture(0)]], URead cbcr [[texture(1)]],
+kernel void linearize_video_yuv_to_p3(FRead yPlane [[texture(0)]], FRead cbcr [[texture(1)]],
     FWrite p3Out [[texture(2)]], constant LRLinearizeParams& p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]) {
     float y = unpack(yPlane,int2(gid),p.is10Bit).x;
@@ -96,7 +99,7 @@ inline float2 warpPoint(float2 uv, device const float* rows, device const WarpSt
     return project(float3(dot(float3(a[0],a[1],a[2]),v),dot(float3(a[3],a[4],a[5]),v),
                           dot(float3(a[6],a[7],a[8]),v)));
 }
-kernel void linearize_registered(URead luma [[texture(0)]], URead uv [[texture(1)]], FWrite out [[texture(2)]],
+kernel void linearize_registered(FRead luma [[texture(0)]], FRead uv [[texture(1)]], FWrite out [[texture(2)]],
     constant LRLinearizeParams& p [[buffer(0)]], device const float* rows [[buffer(1)]],
     device const WarpState& warp [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
     float2 dim = float2(float(luma.get_width()),float(luma.get_height()));
@@ -142,7 +145,9 @@ kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [
     float2 meta = p.frameIndex ? float2(trailMeta.read(evenSite).r,trailMeta.read(oddSite).r) : float2(0);
     float sigma = sqrt(max(stats.y/max(stats.x-1,1.0f),p.sigmaFloor*p.sigmaFloor));
     float tau = max(p.tauTrailAbs,p.kTrail*sigma);
+    bool trailChanged = p.frameIndex == 0;
     if (p.decayGamma<1 && t.a>0) {
+        trailChanged = true;
         t *= p.decayGamma;
         meta.y *= p.decayGamma;
         meta.x += log(p.decayGamma);
@@ -158,6 +163,7 @@ kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [
             stats.y += dy*dot(input.rgb-bg,p3Y);
         }
         if (!warm && dy>tau) {
+            trailChanged = true;
             float4 hit(skirt(frameIn,gid,input.rgb,p.cGuard),1);
             float z = p.beta*dy;
             if (t.a==0) { t=hit; meta.x=z; }
@@ -169,9 +175,11 @@ kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [
     bgMean.write(float4(bg,tau),gid);
     bgStats.write(float4(stats.x),evenSite);
     bgStats.write(float4(stats.y),oddSite);
-    trailSum.write(t,gid);
-    trailMeta.write(float4(meta.x),evenSite);
-    trailMeta.write(float4(meta.y),oddSite);
+    if (trailChanged) {
+        trailSum.write(t,gid);
+        trailMeta.write(float4(meta.x),evenSite);
+        trailMeta.write(float4(meta.y),oddSite);
+    }
 }
 
 kernel void longexp_motion_smooth_step(FRead frameIn [[texture(0)]], FRW meanTex [[texture(1)]],
@@ -358,7 +366,7 @@ kernel void long_master(device const float4* src [[buffer(0)]], device ushort4* 
     pixels[g.y*crop.z+g.x]=ushort4(ushort3(round(saturate(encoded)*65535.0f)),65535);
 }
 
-kernel void gyro_luma(URead y [[texture(0)]], FWrite dst [[texture(1)]],
+kernel void gyro_luma(FRead y [[texture(0)]], FWrite dst [[texture(1)]],
     constant uint& ten [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     int2 q=int2(g)*2;
     float f=unpack(y,q,ten).r+unpack(y,q+1,ten).r+

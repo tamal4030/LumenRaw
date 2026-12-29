@@ -51,9 +51,23 @@ enum Phase2VectorTests {
         options.seconds = 600
         precondition(options.pacing(base,controls: Controls(),lens: .wide,minimumFPS: 1).fps == 30)
         options.style = .lowLightBulb
-        precondition(options.targetFPS == 2)
+        precondition(options.raw && options.targetFPS == 1 && !options.useDark)
+        let low = Reading(iso: 35, seconds: 0.03, offset: -6.52)
         options.tripod = true
-        precondition(options.raw && options.targetFPS == 1)
+        precondition(options.suggestsDark(low, controls: Controls(), elevated: false))
+        precondition(!options.suggestsDark(base, controls: Controls(), elevated: false))
+        options.seconds = 3
+        precondition(!options.suggestsDark(low, controls: Controls(), elevated: true))
+        options.tripod = false
+        for duration in LongSettings.durations {
+            options.seconds = duration
+            let pace = options.pacing(low, controls: Controls(iso: 35), lens: .wide, minimumFPS: 1)
+            precondition(options.raw && pace.fps == 1 && pace.seconds == 1 && pace.iso == 35)
+        }
+        for style in [LongExpStyle.lightTrails, .motionSmooth] {
+            options.style = style
+            precondition(!options.raw && !options.suggestsDark(low, controls: Controls(), elevated: true))
+        }
         print("PASS  Phase 2 P010, gyro, comet, Huber, Neumaier, dark and LRAWCHK1")
     }
 

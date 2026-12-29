@@ -1,7 +1,6 @@
 import AVFoundation
 import Darwin
 import Metal
-import Synchronization
 import os
 import simd
 
@@ -17,31 +16,64 @@ enum CaptureExit: Sendable { case running, stop, discard, interrupted }
 final class ExposureControl: Sendable {
     private struct State {
         var exit = CaptureExit.running
-        var finish: (@Sendable () -> Void)?
         var count = 0
         var rms = 0.0
         var start = 0.0
         var lastProgress = 0.0
+        var stopped = 0.0
+        var metrics = CaptureMetrics()
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     var exit: CaptureExit { state.withLock { $0.exit } }
     func end(_ reason: CaptureExit) {
-        let finish = state.withLock { s -> (@Sendable () -> Void)? in
-            if s.exit == .running { s.exit = reason }
-            defer { s.finish = nil }
-            return s.finish
+        state.withLock { s in
+            if s.exit == .running {
+                s.exit = reason
+                s.stopped = ProcessInfo.processInfo.systemUptime
+            }
         }
-        finish?()
     }
-    func begin(finish: @escaping @Sendable () -> Void) {
-        let stopped = state.withLock { s in
+    func begin() {
+        state.withLock { s in
             s.start = ProcessInfo.processInfo.systemUptime
             s.lastProgress = s.start
-            guard s.exit == .running else { return true }
-            s.finish = finish
-            return false
         }
-        if stopped { finish() }
+    }
+    var metrics: CaptureMetrics { state.withLock { $0.metrics } }
+    func configure(code: UInt32, latency: Double, fps: Int) {
+        state.withLock {
+            $0.metrics.format = FourCC(code).fourCC
+            $0.metrics.settleMS = latency
+            $0.metrics.fps = fps
+        }
+    }
+    func observedRAW(code: OSType, iso: Double?, seconds: Double?, scale: Float) {
+        state.withLock { s in
+            s.metrics.observedFormat = FourCC(code).fourCC
+            s.metrics.wordToDNG = scale
+            if let iso, iso.isFinite { s.metrics.measuredISO = iso }
+            if let seconds, seconds.isFinite {
+                s.metrics.measuredFrames += 1
+                s.metrics.measuredSeconds += seconds
+            }
+        }
+    }
+    func drop(_ reason: String) {
+        let count = state.withLock { s in
+            s.metrics.dropped += 1
+            if reason.contains("OutOfBuffers") { s.metrics.outOfBuffers += 1 }
+            return s.metrics.dropped
+        }
+        if count <= 4 || count.isMultiple(of: 100) {
+            LogStore.shared.warning("LONG EXP dropped \(count) | \(reason)")
+        }
+    }
+    func accepted(_ rms: Double) {
+        state.withLock {
+            $0.count += 1
+            $0.rms = rms
+            $0.lastProgress = ProcessInfo.processInfo.systemUptime
+        }
     }
     func frame(_ count: Int, _ rms: Double) {
         state.withLock {
@@ -54,70 +86,77 @@ final class ExposureControl: Sendable {
         state.withLock { $0.lastProgress > 0 && ProcessInfo.processInfo.systemUptime-$0.lastProgress > 10 }
     }
     var progress: (elapsed: Double, count: Int, rms: Double) {
-        state.withLock { ($0.start == 0 ? 0 : ProcessInfo.processInfo.systemUptime-$0.start, $0.count, $0.rms) }
+        state.withLock { ($0.start == 0 ? 0 : max(0, ($0.stopped > 0 ? $0.stopped : ProcessInfo.processInfo.systemUptime) - $0.start), $0.count, $0.rms) }
     }
 }
 
-final class FrameBudget: Sendable {
-    let count = Atomic<Int>(0)
+struct CaptureMetrics: Sendable, Codable {
+    var format = ""
+    var fps = 0
+    var settleMS = 0.0
+    var observedFormat: String?
+    var wordToDNG: Float?
+    var measuredISO: Double?
+    var measuredSeconds = 0.0
+    var measuredFrames = 0
+    var dropped = 0
+    var outOfBuffers = 0
 }
 
-/// A delivery owns a pool reservation through command completion, including
-/// on early exit. The delegate and consumer never mutate the CVPixelBuffer.
-final class StreamFrame: @unchecked Sendable {
+// Borrowed exclusively during didOutput. No async stream or task owns a sample.
+struct StreamFrame {
     let pixels: CVPixelBuffer
     let pts: Double
     let k: simd_float3x3?
-    private let budget: FrameBudget
-    init(_ pixels: CVPixelBuffer, pts: Double, k: simd_float3x3?, budget: FrameBudget) {
-        self.pixels = pixels
-        self.pts = pts
-        self.k = k
-        self.budget = budget
-    }
-    deinit { _ = budget.count.wrappingSubtract(1,ordering: .releasing) }
 }
 
+/// All mutable submission and trace state lives on the serial video queue.
+/// The camera actor detaches the delegate and fences that queue before reading it.
 final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    let stream: AsyncStream<StreamFrame>
-    let continuation: AsyncStream<StreamFrame>.Continuation
-    private let budget = FrameBudget()
-    private let period: Double
     private let clock: CMClock?
+    private let control: ExposureControl
+    private let gpu: MetalComputeEngine?
+    private let ring: MotionRing?
+    private(set) var trace = ReadoutTrace()
+    private(set) var received = 0
+    private(set) var failure: Error?
     private var last = 0.0
-    private var dropped = 0
-    init(fps: Int, clock: CMClock?) {
+
+    init(clock: CMClock?, control: ExposureControl, gpu: MetalComputeEngine? = nil, ring: MotionRing? = nil) {
         self.clock = clock
-        (stream,continuation) = AsyncStream.makeStream(of: StreamFrame.self, bufferingPolicy: .bufferingOldest(3))
-        period = 1/Double(fps)
+        self.control = control
+        self.gpu = gpu
+        self.ring = ring
     }
 
-    nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                                   from connection: AVCaptureConnection) {
+        guard control.exit == .running, let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let stamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let pts = clock.map { CMSyncConvertTime(stamp,from: $0,to: CMClockGetHostTimeClock()).seconds } ?? stamp.seconds
-        guard pts.isFinite else { logDrop("Invalid PTS"); return }
-        if last>0 && pts-last > 1.5*period { logDrop("PTS gap \(pts-last)s") }
+        guard pts.isFinite, pts > last else { control.drop("Invalid timestamp"); return }
         last = pts
-        guard budget.count.load(ordering: .acquiring) < 3 else { logDrop("OutOfBuffers"); return }
         var k: simd_float3x3?
         if let data = CMGetAttachment(sampleBuffer,key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
                                       attachmentModeOut: nil) as? Data, data.count >= MemoryLayout<simd_float3x3>.size {
             k = data.withUnsafeBytes { $0.loadUnaligned(as: simd_float3x3.self) }
         }
-        _ = budget.count.wrappingAdd(1,ordering: .relaxed)
-        continuation.yield(StreamFrame(image,pts: pts,k: k,budget: budget))
+        let frame = StreamFrame(pixels: image, pts: pts, k: k)
+        do {
+            if let gpu { try gpu.submit(frame) }
+            if let ring { trace.add(frame,gyro: ring.drain()) }
+            received += 1
+        } catch {
+            failure = error
+            control.end(.interrupted)
+        }
     }
-    nonisolated func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+    nonisolated func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer,
+                                   from connection: AVCaptureConnection) {
+        guard control.exit == .running else { return }
         let reason = CMGetAttachment(sampleBuffer,key: kCMSampleBufferAttachmentKey_DroppedFrameReason,
                                      attachmentModeOut: nil)
-        logDrop(String(describing: reason))
-    }
-    private func logDrop(_ reason: String) {
-        dropped += 1
-        if dropped < 5 || dropped.isMultiple(of: 100) {
-            LogStore.shared.warning("LONG EXP dropped \(dropped) | \(reason)")
-        }
+        control.drop(String(describing: reason))
     }
 }
 
@@ -147,15 +186,30 @@ struct LongRun: Sendable {
     let control: ExposureControl
     let ring: MotionRing
     var key: String {
-        let reading = shot.reading
-        return "\(shot.plan.lens.rawValue)-\(Int(reading.iso.rounded()))-\(Int((reading.seconds*1e6).rounded()))-\(bucket)-\(code)"
+        DarkMaster.key(shot.plan.lens, iso: shot.reading.iso, bucket: bucket)
     }
     var darkURL: URL {
-        get throws { try LongFiles.folder("Dark").appending(path: key + ".dark") }
+        get throws { try DarkMaster.url(key) }
     }
 }
 
-struct DarkNeeded: Error, Sendable {
-    let key: String
-    let reading: Reading
+enum DarkMaster {
+    // RAW Bulb always uses a one-second frame. Quantize ISO to 1/6 stop
+    // so tiny metering changes don't invalidate a matching calibration.
+    static func key(_ lens: RearLens, iso: Double, bucket: Int) -> String {
+        "\(lens.rawValue)-raw1s-\(Int((log2(iso.bounded(lens.iso))*6).rounded()))-\(bucket)"
+    }
+    static func url(_ key: String) throws -> URL {
+        try LongFiles.folder("Dark").appending(path: key + ".dark")
+    }
+    static func load(_ key: String) -> Data? {
+        do {
+            let file = try url(key)
+            guard let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  (12296...1612296).contains(bytes) else { return nil }
+            let data = try Data(contentsOf: file)
+            try LongCodec.validateDark(data)
+            return data
+        } catch { return nil }
+    }
 }

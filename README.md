@@ -1,19 +1,46 @@
-# LumenRaw · Phase 1.3
+# LumenRaw · Phase 2.1
 
-A single-shot manual camera for iPhone 15 Plus. The app targets arm64 iOS 27.0 and the measured configuration is iPhone15,5 on iOS 27.3. The device report stays local. No increased memory entitlement, third-party runtime, network service or multi-frame mode is required.
+A manual and long-exposure camera for iPhone 15 Plus. The app targets arm64 iOS 27.0 and the measured configuration is iPhone15,5 on iOS 27.3. The device report stays local. No increased memory entitlement, third-party runtime, or network service is required.
 
 ## Shooting
 
 - Start on **1× · 12 MP · RAW**. Use the top-left menu for 48 MP processed capture on Wide and the top-right menu for a single output format. Changing to Ultra Wide restores 12 MP. If RAW was selected, switching to 48 MP selects HEIC.
 - Open Camera tools for guides, exposure and focus aids, histogram type, geotagging, crop and Hardware Diagnostics. The grid follows the chosen crop. Dimmed regions remain visible in the 4:3 viewfinder.
-- Choose **Zero Process Look** in Camera tools for 12 MP TIFF, HEIC or JPEG. **Natural** opens deep shadows, rolls off highlights earlier and adds up to 7% vibrance to muted colors. **Flat** keeps shadows and midtones linear for grading. Both protect clipped highlights. The selector is disabled for native DNG and 48 MP processed shots.
+- Choose **Look** in Camera tools for 12 MP TIFF, HEIC or JPEG. **Natural** lifts 18% gray by about half a stop and tapers the lift away before highlights. **Flat** keeps shadows and midtones linear for grading. Both protect clipped highlights. The selector is disabled for native DNG and 48 MP processed shots.
 - Tap a parameter and drag its scale. S and ISO have separate Auto settings. With one pinned, the meter adjusts the other using fresh frames and your EV target. Both manual disables EV. Automatic shutter can go past 1/30 s in ISO priority, up to the format limit. The preview slows to match long exposures. Temperature and tint share one Auto setting.
 - On Wide, tap to focus and meter. Hold for a one-shot AE/AF lock. This returns S, ISO and focus to automatic measurement at the selected point. The yellow lock indicator and haptic confirm both locks. Tap again or adjust a parameter to release. Manual focus starts from the measured position. Its 0.00–1.00 scale gives finer control near the far end. Drag for a live 2.5× loupe at the last tap or the centre.
-- Red peaking on Wide has three modes. Off also disables the loupe overlay. Auto shows edges while dragging focus. On keeps them visible. The loupe fades shortly after release. These aids never change the saved photo.
+- Red peaking on Wide has three modes. Off also disables the loupe overlay. Auto shows edges while dragging focus. On keeps them visible. The loupe closes shortly after release. These aids never change the saved photo.
 - In either landscape orientation, the full-height 4:3 finder sits between the format, lens and tool controls on the left and exposure, focus, timer and shutter controls on the right.
 - The timer supports Off, 3, 5 and 10 seconds. Press either hardware shutter or the screen shutter to start or cancel it. Tapping the countdown also cancels it. The shutter indicates when one image is being captured and saved.
 - Photos read/write permission enables automatic album creation and review. Limited access supports the app's own albums. Location is opt-in. Fixes older than 15 seconds, invalid or less accurate than 100 m are omitted, and the camera indicates a missing fix. A shot with a usable fix includes file GPS and a Photos location. Sharing sends the original, including any GPS.
 - Open the thumbnail for the latest 100 album images. Swipe when fitted, double-tap for pixel inspection, pinch and pan, or use the paging arrows. Info shows the full decoded image histogram and capture details. Delete uses the system Photos confirmation.
+
+## Long exposures
+
+Choose **LONG EXP**, a style and a duration. Tap the shutter to start, tap again to finish early or use Cancel to discard. Switching to PRO during recording also cancels the exposure. The information buttons in Camera tools explain each setting.
+
+- **Light Trails** learns the scene over the first 15 frames. Permanent holds the trails and Comet 4s fades them by half every four seconds.
+- **Motion Smooth** blends video frames in linear light. In daylight the shutter may be shorter than the frame interval. Integrated exposure can therefore be shorter than elapsed time.
+- **Low-Light Bulb** stacks one-second native Bayer frames on either lens. Hold the phone steady or use a tripod. A timed stack counts frames, so capture and readout can take longer than the integrated exposure. Handheld shows stability. Registration applies only to the two video styles.
+- **Dark-Frame Noise Cleanup** starts off. Dark, long exposures can show a suggestion. Cover the lens only after opening Calibrate to preserve the original meter reading. Five covered frames produce a master matched by lens, one-sixth-stop ISO band and thermal state. An absent or invalid match never prevents a shot.
+
+## USB diagnostics on Windows
+
+Install the signed build on the paired iPhone, unlock it and allow camera access. Use a stable mount and include a lamp and textured wall for the most useful image comparisons. With Developer Mode enabled and `pymobiledevice3` on PATH, run one of these commands in PowerShell from the repository root.
+
+```powershell
+.\Tools\usb_test.ps1 -Mode smoke
+.\Tools\usb_test.ps1 -Mode probes
+.\Tools\usb_test.ps1 -Mode suite
+```
+
+Suite is the default. The script mounts the developer image if needed and relaunches LumenRaw, so finish any current capture first. Use `-BundleId` for multiple installations. The console timeout defaults to 1,500 seconds. The probes alone include four two-minute video measurements.
+
+Smoke uses the production camera and encoders without importing to Photos. The Wide DNG, both Natural files and Flat use the same sensor frame. A synthetic ramp exercises the compiled Metal highlight functions. A two-frame test checks that Motion Smooth averages linear intensities of 0.1 and 0.9 to 0.5. The runner switches lenses, checks both video styles and captures automatic and ISO 35 RAW Bulb stacks before requesting a PRO HEIC without restarting the session. It reports actual RAW EXIF where available, sample-based linear P3 statistics and peak footprint sampled at 50 ms intervals. Clip counts use the inspection thumbnail. Inspect the full-resolution lamp falloff too, since a histogram cannot establish the shape of a halo.
+
+The seven probe categories cover RAW packing, format and cadence, rolling shutter, masked columns, ISO noise, opcodes and display restoration. Automated measurements cannot guarantee lens cover, a uniform target or deliberate panning. Treat unverified cover, insufficient motion and insufficient flats as inconclusive. For controlled measurements follow the guided Day 1 passes. USB power precludes an unplugged battery test and iOS does not supply external power-meter readings. USB measurements do not overwrite saved rolling-shutter fits.
+
+Each run writes `Documents/USBDiagnostics/<run-id>/` and a size manifest in `latest.json`. The app keeps two runs. File sharing exposes these images and logs in Files. The script checks the run ID, retrieves small files first, verifies sizes, and falls back to House Arrest if CoreDevice cannot read the app container. Local copies in `TestResults/<timestamp>/` include the console, session log, reports, images, JPEG previews, metrics and matching crash reports. They are ignored by Git. A timeout or failed check returns an error even if partial artifacts were recovered.
 
 ## Capture and export
 
@@ -25,14 +52,14 @@ A single-shot manual camera for iPhone 15 Plus. The app targets arm64 iOS 27.0 a
 Both cameras support 15 µs to 1 s and gains up to 4. The viewfinder requests 30 FPS. Exposures longer than 1/30 s extend the frame interval. The session actor validates the profile and connected RAW type. A separate video queue renders the full-range 420f planes to a BGRA8 MTKView with at most three frames in flight. Preview aids reflect the live video feed. The sampled live histogram runs every third delivered frame.
 
 - **RAW** starts with AVFoundation's native Bayer DNG. The metadata editor appends TIFF directories and redirects their offsets, preserving strips, tiles and maker data. DefaultCropOrigin and DefaultCropSize are relative to ActiveArea. Readers can ignore the suggested crop.
-- **12 MP rendered files** use the same Bayer capture. The developer checks the CFA phase and, for supported strips or tiles, compares sensor words against nonzero DNG codes at the same active coordinates. Metal subtracts each site's black level before applying inverse AsShotNeutral gains normalized to a minimum of one. It reconstructs directional green and interpolates color differences. Forward matrices or inverse color matrices map the camera data to XYZ. Bradford adaptation to D65, linear Display P3, a luminance shoulder with joint chroma compression and one display transfer curve produce the 16-bit master. The pre-gain highlight mask reaches full strength at the calibrated physical ceiling, about 85.45% on Wide and 89.26% on Ultra Wide for black 528 and white 4095. A local guard neutralizes clipped color after white balance. No sharpening is applied. Missing essential calibration fails explicitly.
+- **12 MP rendered files** use the same Bayer capture. The developer checks the CFA phase and, for supported strips or tiles, compares sensor words against nonzero DNG codes at the same active coordinates. Metal subtracts each site's black level before applying inverse AsShotNeutral gains normalized to a minimum of one. It reconstructs directional green and interpolates color differences. Forward matrices or inverse color matrices map the camera data to XYZ. Bradford adaptation to D65, linear Display P3, a luminance shoulder with joint chroma compression and one display transfer curve produce the 16-bit master. The pre-gain highlight mask reaches full strength at the calibrated physical ceiling, 83.354% on Wide and 87.716% on Ultra Wide for black 528 and white 4095. A smooth mask reduces chroma at constant linear P3 luminance. The shoulder approaches display white gradually. No sharpening is applied. Missing essential calibration fails explicitly.
 - **48 MP** uses the processed Wide capture. The exporter checks the camera HEIC for ISO and Apple HDR gain maps. For uncropped HDR HEIC, it keeps the native encoding and bit depth when orientation and GPS match. Cropped HEIC and JPEG carry the corresponding region of the original map. The exporter reopens the file to verify map presence and dimensions. If the camera supplies no map, the output remains SDR. Manual exposure uses speed priority to preserve the chosen settings. The exporter crops and tags the delivered ISP image even if it is smaller than requested. The 12 MP fallback pill appears after import. A size reduction alone cannot establish why the ISP chose that resolution. There is no 48 MP RAW or ProRAW option.
 - ImageIO writes a physically cropped P3 image to a temporary URL. TIFF requests 16-bit LZW, re-encoded HEIC uses RGB10 at quality 0.95 and JPEG uses quality 1. Actual sizes depend on scene detail and noise. The writer checks dimensions and depth or compression for the precision formats. Photos imports a single resource. The temporary file is removed at completion.
 - At capture and before large renders the app checks thermal pressure and live process headroom against the probe's 12 bytes per pixel plus 768 MiB budget. The measured 3,181,951,184 bytes of available memory were a snapshot. The standard entitlement is used.
 
 ## Error & Crash Logs
 
-Open Camera tools → Error & Crash Logs. An orange dot marks a crash recovered from the preceding launch. Crash reports appear first. Copy and Share use the selected filter. Clear removes every retained report and log after confirmation.
+Open Camera tools → Logs. An orange dot marks a crash recovered from the preceding launch. Crash reports appear first. Copy and Share use the selected filter. Clear removes every retained report and log after confirmation.
 
 App events are mirrored to the unified log and two rolling 256 KiB UTF-8 files under `Application Support/LumenRaw/logs/`. The console retains the latest 1,000 events and five crash reports. The export entries give sensor statistics, DNG calibration, linear P3 samples before the highlight shoulder, file size and timing. Native DNG saves report a sampled 2×2 cell estimate and bypass the renderer. Inspect reports before sharing because they may include device details, exception reasons and file paths.
 
@@ -40,7 +67,7 @@ An uncaught Objective-C exception records its name, reason and symbolic stack. F
 
 ## Build and validation
 
-Version 1.3.0 is build 5. Codemagic runs `bash Tests/run.sh` on the macOS host before Xcode. The tests cover capture plans, exposure transitions, DNG tags, Bayer normalization, P3 color, log persistence, both landscape transforms, a 4224 × 3024 Ultra Wide fixture, highlight ramps, gain-map cropping and all five fatal signals in isolated child processes. Hosts with a Metal device also run the production demosaic kernels on padded frames and dark edges. Swift 6 complete concurrency and warnings as errors are enabled. XcodeGen reads `project.yml`. The unsigned arm64 build verifies the executable, icon catalog, Metal library and IPA structure.
+Version 2.0.1 is build 7. Codemagic runs `bash Tests/run.sh` on the macOS host before Xcode. The tests cover capture plans, exposure transitions, DNG tags, Bayer normalization, P3 color, log persistence, both landscape transforms, a 4224 × 3024 Ultra Wide fixture, highlight ramps, gain-map cropping and all five fatal signals in isolated child processes. Hosts with a Metal device also run the production demosaic kernels on padded frames and dark edges. Swift 6 complete concurrency and warnings as errors are enabled. XcodeGen reads `project.yml`. The unsigned arm64 build verifies the executable, icon catalog, Metal library and IPA structure.
 
 The Codemagic M2 workflow listens for pushes to main through the repository webhook. It checks for Xcode 27 and packages a Release build. Download the unsigned LumenRaw.ipa and sign it for the target device. No signing credentials are stored in the project.
 

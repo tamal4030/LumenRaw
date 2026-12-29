@@ -8,7 +8,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
     compiler=(xcrun --sdk macosx swiftc -target "$(uname -m)-apple-macosx15.0")
 fi
 ulimit -c 0
-python3 Tests/phase2_host.py
+python3 -B Tests/phase2_host.py
 clang -std=c11 -Wall -Wextra -Werror -c Processing/CheckpointCRC.c -o "$out/crc.o"
 clang -std=c11 -Wall -Wextra -Werror Tests/ABI.c "$out/crc.o" -o "$out/ABI"
 "$out/ABI"

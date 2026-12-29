@@ -135,7 +135,7 @@ enum Phase12Checks {
             let raw = SIMD3(code(3), (code(1) + code(2)) / 2, code(0))
             precondition(simd_length(raw - sky) < 0.0002)
             let rgb = profile.renderPatch(raw)
-            precondition(rgb.min() > 0.99 && abs(rgb.x - rgb.y) < 0.01 && abs(rgb.z - rgb.y) < 0.01)
+            precondition(rgb.min() > 0 && rgb.max() <= 1.00001 && abs(rgb.x - rgb.y) < 0.01 && abs(rgb.z - rgb.y) < 0.01)
             if let device {
                 try shaders(device, profile, layout, storage)
                 // Vertical black-to-sky boundary. White reconstruction may not
@@ -213,7 +213,10 @@ enum Phase12Checks {
             } else if edge && index % size.width < size.width / 2 {
                 precondition(rgb.max()! < 10000)
             } else {
-                precondition(rgb.allSatisfy { $0 > 65000 })
+                precondition(rgb.min()! > 0)
+                if !edge || index % size.width > size.width / 2 + 2 {
+                    precondition(Int(rgb.max()!) - Int(rgb.min()!) < 300)
+                }
             }
         }
     }

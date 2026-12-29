@@ -37,7 +37,7 @@ inline float sampleRaw(Mosaic raw, int2 p, constant Calibration& c) {
 }
 
 // A clipped neighbour across an edge must not bleach the dark side. Require
-// support on both sides along a CFA axis, and reject dark centre samples.
+// support on both sides along a CFA axis, even when the centre is a weak channel.
 // Use measured codes, never WB-amplified values or interpolation overshoot.
 inline float supported(Mosaic raw, int2 p, int2 d, constant Calibration& c) {
     return min(sensorCode(raw,p-d,c), sensorCode(raw,p+d,c));
@@ -49,18 +49,25 @@ inline float saturationMask(Mosaic raw, int2 p, constant Calibration& c) {
     float adjacent = max(supported(raw,p,X,c), supported(raw,p,Y,c));
     float diagonal = max(supported(raw,p,X+Y,c), supported(raw,p,X-Y,c));
     float evidence = max(own, max(adjacent, diagonal));
-    return smoothstep(c.limits.x, c.limits.y, evidence) * smoothstep(0.06f, 0.24f, own);
+    return smoothstep(c.limits.x, c.limits.y, evidence);
 }
 
-// Compress luminance, then fit the entire chroma vector into the available
-// P3 gamut with a single scale. This keeps the neutral axis and hue intact.
-inline float3 shoulder(float3 linear, float clipped, bool natural, float toe) {
-    float y = dot(linear, float3(0.2289746f, 0.6917385f, 0.0792869f));
+// Desaturate in linear P3. The neutral has exactly the original luminance,
+// independent of the sensor mask, WB multipliers and chosen output look.
+constant float3 rawP3Y = float3(0.2289746f, 0.6917385f, 0.0792869f);
+inline float3 recoverChroma(float3 linear, float mask) {
+    return mix(linear, float3(dot(linear, rawP3Y)), mask);
+}
+
+inline float3 shoulder(float3 linear, bool natural, float toe) {
+    float y = dot(linear, rawP3Y);
     float light = max(0.0f, y);
-    // Global, black-anchored toe. The shoulder has unit slope at the join.
-    float lifted = light * (1.0f + 0.86f * pow(max(0.0f, 1.0f-light), 1.18f) * light / (light + toe));
+    float gain = 1.0f + 0.42f * (1.0f - smoothstep(0.22f, 0.80f, light)) * light / (light + toe);
+    float lifted = light * gain;
+    // Unit slope at the join. A rational tail keeps meaningful separation
+    // even several stops above diffuse white.
     float mapped = natural
-        ? (lifted > 0.78f ? 1.0f - 0.22f * exp(-(lifted - 0.78f) / 0.22f) : lifted)
+        ? (lifted > 0.65f ? 1.0f - 0.1225f / (lifted - 0.30f) : lifted)
         : min(1.0f, light);
     float peak = max(linear.r, max(linear.g, linear.b));
     float saturation = (peak - min(linear.r, min(linear.g, linear.b))) / max(peak, 1e-7f);
@@ -69,7 +76,7 @@ inline float3 shoulder(float3 linear, float clipped, bool natural, float toe) {
     float top = max(chroma.r, max(chroma.g, chroma.b));
     float bottom = min(chroma.r, min(chroma.g, chroma.b));
     float scale = min(1.0f, min((1.0f-mapped)/max(top, 1e-7f), mapped/max(-bottom, 1e-7f)));
-    return mix(mapped + scale * chroma, float3(1.0f), clipped);
+    return mapped + scale * chroma;
 }
 
 // Hamilton–Adams green with second differences and a continuous direction blend.
@@ -125,17 +132,24 @@ kernel void developBayer(Mosaic raw [[texture(0)]], Green g [[texture(1)]],
         rgb.rb = channel == 0 ? float2(own, other) : float2(other, own);
     }
     float clipped = saturationMask(raw,p,c);
-    // Remove WB-induced chroma before the camera matrix can amplify it.
-    // The mask is local, based on sensor evidence, never a bright WB gain.
-    float peak = max(rgb.r, max(rgb.g, rgb.b));
-    float3 linear = c.transform * mix(rgb, float3(peak), clipped);
+    float3 linear = recoverChroma(c.transform * rgb, clipped);
     if (at.x % 15 == 0 && at.y % 15 == 0) {
         uint stride = (target.get_width() + 14) / 15;
         samples[(at.y / 15) * stride + at.x / 15] = float4(linear, 1);
     }
-    linear = shoulder(linear / c.limits.w, clipped, c.geometry.w != 0u, c.limits.z);
+    linear = shoulder(linear / c.limits.w, c.geometry.w != 0u, c.limits.z);
     // Display P3 uses the sRGB transfer curve. Encode once into RGBA16Unorm.
     float3 encoded = select(1.055f * pow(max(linear, 0.0f), float3(1.0f/2.4f)) - 0.055f,
                             12.92f * linear, linear <= 0.0031308f);
     target.write(float4(encoded, 1), at);
+}
+
+// Exercise the very same functions on-device, independent of scene content.
+// A strongly tinted ramp makes both forced-white and WB-peak substitutions visible.
+kernel void highlightRamp(device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    float x = 0.70f + float(i) * 0.00005f;
+    float3 flat = x * float3(2.28f, 1.0f, 1.88f);
+    float3 p = recoverChroma(flat, smoothstep(0.78353f, 0.83354f, x));
+    float3 mapped = shoulder(p / 0.83354f, true, 0.001875f);
+    out[i] = float4(dot(mapped, rawP3Y), dot(p, rawP3Y), dot(flat, rawP3Y), max(p.x, max(p.y, p.z)));
 }

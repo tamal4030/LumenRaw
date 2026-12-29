@@ -9,6 +9,15 @@ enum Panel: String, Identifiable {
     var id: String { rawValue }
 }
 
+@MainActor @Observable
+final class LiveReadings {
+    var reading = Reading()
+    var histogram: [UInt32] = []
+    var elapsed = 0.0
+    var frameCount = 0
+    var motionRMS = 0.0
+}
+
 @MainActor
 @Observable
 final class CameraModel {
@@ -25,7 +34,10 @@ final class CameraModel {
     var longMode = false
     var long = LongSettings() {
         didSet {
-            if oldValue.style != long.style || oldValue.raw != long.raw { calibratedReading = nil }
+            if oldValue.style != long.style {
+                calibratedReading = nil
+                darkRecommended = false
+            }
         }
     }
     private var alternatePlan = CapturePlan(format: .heic)
@@ -33,23 +45,26 @@ final class CameraModel {
     private var exposure: ExposureControl?
     var recording: Bool { exposure != nil }
     var calibrating = false
-    var elapsed = 0.0
-    var frameCount = 0
-    var motionRMS = 0.0
+    let live = LiveReadings()
     var needsDark = false
+    var darkSaved = false
+    var darkError: String?
+    private var darkKey: String?
+    private var dismissedKey: String?
+    private var cachedDark = false
+    private var darkCheck: Task<Void, Never>?
+    private var darkRecommended = false
+    var suggestDark: Bool { darkRecommended && !cachedDark && darkKey != dismissedKey && !needsDark }
+    private var returnToPro = false
+    private var armed = false
+    private var usbConsumed = false
+    var usbRunning = false
     var recovery = false
     private var calibratedReading: Reading?
     private var backgroundID = UIBackgroundTaskIdentifier.invalid
     private let power = ExposurePower()
     var plan = CapturePlan()
-    var lookCaption: String {
-        if plan.high { return "48 MP uses the camera’s processed image." }
-        if plan.format == .raw { return "Applies to 12 MP TIFF, HEIC and JPEG. RAW stays native." }
-        return plan.look == .natural ? "Lifted shadows and a soft highlight roll-off." : "Neutral color and linear midtones for grading."
-    }
     var controls = Controls()
-    var reading = Reading()
-    var histogram: [UInt32] = []
     var scope = ScopeMode.off
     var peaking = Peaking.auto
     var trimming = false
@@ -83,9 +98,9 @@ final class CameraModel {
     var reticle: CGPoint?
     var thumbnail: UIImage?
     var latest: AlbumItem?
-    var locked: Bool { busy || remaining > 0 }
+    var locked: Bool { busy || armed || remaining > 0 || usbRunning }
 
-    func connect(_ enabled: Bool) async {
+    func connect(_ enabled: Bool, usb: USBMode?) async {
         active = false
         cameraReleased = false
         controls.hold = false
@@ -97,7 +112,7 @@ final class CameraModel {
         sensors.track(false)
         if !enabled {
             interrupt()
-            tuneTask?.cancel()
+            cancelTuning()
             reticleTask?.cancel()
             await engine.stop()
             if !Task.isCancelled { cameraReleased = true }
@@ -108,21 +123,32 @@ final class CameraModel {
             _ = await AVCaptureDevice.requestAccess(for: .video)
         }
         guard !Task.isCancelled else { return }
-        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
-            problem = "Allow camera access in Settings to open the viewfinder."
-            return
-        }
         do {
+            while usbRunning { try await Task.sleep(for: .milliseconds(50)) }
+            if let usb, !usbConsumed {
+                usbConsumed = true
+                usbRunning = true
+                UIApplication.shared.isIdleTimerDisabled = true
+                await USBTestRunner(engine: engine, surface: surface, mode: usb).run()
+                UIApplication.shared.isIdleTimerDisabled = false
+                usbRunning = false
+                try Task.checkCancellation()
+            }
+            guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+                problem = "Allow camera access in Settings to open the viewfinder."
+                return
+            }
             try await engine.start(plan.lens, controls: controls, surface: surface)
             guard !Task.isCancelled else { return }
             active = true
             if !busy { recovery = await CheckpointStore.shared.available() }
             sensors.track(geotag)
-            Task { await refresh() }
+            if usb == nil { Task { await refresh() } }
             var misses = 0
             while !Task.isCancelled {
-                if let sample = await engine.read() {
-                    reading = sample
+                if let sample = await engine.read(meter: !armed && !recording && !needsDark) {
+                    live.reading = sample
+                    if longMode && long.raw && !busy && !needsDark { updateDark(sample) }
                     misses = 0
                 } else if !busy {
                     misses += 1
@@ -135,7 +161,7 @@ final class CameraModel {
                         misses = 0
                     }
                 }
-                if scope != .off { histogram = surface.histogram() }
+                if scope != .off && !recording { live.histogram = surface.histogram() }
                 try await Task.sleep(for: .milliseconds(100))
             }
         } catch {
@@ -158,7 +184,7 @@ final class CameraModel {
 
     func switchLens(_ lens: RearLens) {
         guard !locked, lens != plan.lens else { return }
-        tuneTask?.cancel()
+        cancelTuning()
         reticleTask?.cancel()
         active = false
         dial = nil
@@ -186,14 +212,32 @@ final class CameraModel {
         calibratedReading = nil
         controls = next
         tick.selectionChanged()
-        tuneTask?.cancel()
+        scheduleControls()
+    }
+
+    private func scheduleControls() {
+        // At most one writer and one pending value. The dial and haptics
+        // update synchronously, regardless of how slow the camera lock is.
+        guard tuneTask == nil else { return }
         tuneTask = Task {
-            guard !Task.isCancelled else { return }
-            do { try await engine.apply(next) } catch {
-                guard !Task.isCancelled else { return }
-                notice = error.localizedDescription
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(16))
+                    let latest = controls
+                    try await engine.apply(latest)
+                    if latest == controls { break }
+                } catch {
+                    if !Task.isCancelled { notice = error.localizedDescription }
+                    break
+                }
             }
+            if !Task.isCancelled { tuneTask = nil }
         }
+    }
+
+    private func cancelTuning() {
+        tuneTask?.cancel()
+        tuneTask = nil
     }
 
     func beginTrim() {
@@ -210,7 +254,7 @@ final class CameraModel {
         loupeTask = Task {
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.18)) { loupe = false }
+            loupe = false
         }
     }
 
@@ -222,7 +266,7 @@ final class CameraModel {
         calibratedReading = nil
         focusPoint = sensor
         reticle = sensor
-        tuneTask?.cancel()
+        cancelTuning()
         reticleTask?.cancel()
         controls.focus = nil
         controls.hold = hold
@@ -262,6 +306,7 @@ final class CameraModel {
     func cancelTimer() {
         countdown?.cancel()
         countdown = nil
+        armed = false
         remaining = 0
     }
 
@@ -273,10 +318,14 @@ final class CameraModel {
             return
         }
         if remaining > 0 { cancelTimer(); return }
-        guard active, !busy, panel == nil, countdown == nil, !recovery, !needsDark else { return }
+        guard active, !busy, !usbRunning, panel == nil, countdown == nil, (!longMode || !recovery), !needsDark else { return }
+        armed = true
+        cancelTuning()
+        reticleTask?.cancel()
         drawer = false
         notice = nil
         countdown = Task {
+            defer { if !Task.isCancelled { armed = false } }
             if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
                 _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
             }
@@ -304,7 +353,9 @@ final class CameraModel {
                 busy = true
                 let incomplete = await CheckpointStore.shared.available()
                 busy = false
+                guard active, !Task.isCancelled else { return }
                 if incomplete { recovery = true; return }
+                armed = false
                 await runLong(long)
                 return
             }
@@ -328,7 +379,7 @@ final class CameraModel {
                     }
                 }
                 if geotag && fix == nil { notice = "Saved without GPS. No recent location fix." }
-                await refresh()
+                Task { await refresh() }
             } catch {
                 LogStore.shared.error("Capture/export \(plan.formatLabel) | \(error.localizedDescription)")
                 notice = "Photo not saved. \(error.localizedDescription)"
@@ -345,6 +396,11 @@ extension CameraModel {
     }
 
     func selectMode(_ isLong: Bool) {
+        if !isLong && recording && !calibrating {
+            returnToPro = true
+            cancelExposure()
+            return
+        }
         guard !locked, longMode != isLong else { return }
         let lens = plan.lens
         let previousPlan = plan
@@ -365,10 +421,8 @@ extension CameraModel {
         reticleTask?.cancel()
         reticle = nil
         lockConfirmed = false
-        tuneTask?.cancel()
-        tuneTask = Task {
-            do { try await engine.apply(controls) } catch { notice = error.localizedDescription }
-        }
+        cancelTuning()
+        scheduleControls()
     }
 
     func cancelExposure() {
@@ -398,13 +452,56 @@ extension CameraModel {
         power.restore()
     }
 
-    func cancelDarkPrompt() {
+    private func updateDark(_ sample: Reading) {
+        let thermal = ProcessInfo.processInfo.thermalState
+        let pace = long.pacing(sample, controls: controls, lens: plan.lens, minimumFPS: 1)
+        let key = DarkMaster.key(plan.lens, iso: pace.iso, bucket: thermal.rawValue)
+        let recommended = long.suggestsDark(sample, controls: controls, elevated: thermal != .nominal)
+        if darkRecommended != recommended { darkRecommended = recommended }
+        guard key != darkKey else { return }
+        darkKey = key
+        cachedDark = true // wait for the file lookup before showing a suggestion
+        darkCheck?.cancel()
+        darkCheck = Task {
+            let found = await Task.detached(priority: .utility) { DarkMaster.load(key) != nil }.value
+            guard !Task.isCancelled, key == darkKey else { return }
+            cachedDark = found
+        }
+    }
+
+    func dismissDark() { dismissedKey = darkKey }
+
+    func useDark(_ enabled: Bool) {
+        if !enabled { long.useDark = false; dismissDark(); return }
+        let sample = live.reading
+        updateDark(sample)
+        let key = darkKey
+        Task {
+            await darkCheck?.value
+            guard !locked, longMode, long.raw, key == darkKey else { return }
+            if cachedDark { long.useDark = true }
+            else { showCalibration() }
+        }
+    }
+
+    func showCalibration() {
+        guard active, !locked, longMode, long.raw else { return }
+        drawer = false
+        calibratedReading = live.reading
+        darkSaved = false
+        darkError = nil
+        needsDark = true
+    }
+
+    func closeCalibration() {
+        if calibrating { cancelExposure() }
+        if !darkSaved { calibratedReading = nil }
         needsDark = false
-        calibratedReading = nil
     }
 
     func calibrate() {
-        guard !locked else { return }
+        guard !locked, needsDark else { return }
+        darkError = nil
         var opt = long
         opt.calibration = true
         Task { await runLong(opt) }
@@ -419,7 +516,7 @@ extension CameraModel {
                 if save {
                     let image = try await CheckpointStore.shared.recover()
                     try await exporter.saveLong(image,into: album)
-                    await refresh()
+                    Task { await refresh() }
                 }
                 await CheckpointStore.shared.clear()
             } catch { notice = error.localizedDescription }
@@ -431,28 +528,28 @@ extension CameraModel {
               UIApplication.shared.applicationState == .active else { return }
         busy = true
         status = nil
-        tuneTask?.cancel()
+        cancelTuning()
         reticleTask?.cancel()
         reticle = nil
         let control = ExposureControl()
         exposure = control
         calibrating = opt.calibration
-        elapsed = 0
-        frameCount = 0
-        motionRMS = 0
+        live.elapsed = 0
+        live.frameCount = 0
+        live.motionRMS = 0
         dial = nil
         endTrim(immediate: true)
         power.start()
         let hud = Task {
             while !Task.isCancelled && control.exit == .running {
                 let progress = control.progress
-                elapsed = progress.elapsed
-                motionRMS = progress.rms
-                frameCount = progress.count
-                if elapsed >= 5 && opt.longRun && !opt.calibration { power.dim() }
+                live.elapsed = progress.elapsed
+                live.motionRMS = progress.rms
+                live.frameCount = progress.count
+                if progress.elapsed >= 5 && opt.longRun && !opt.calibration { power.dim() }
                 let battery = UIDevice.current.batteryLevel
                 if !opt.calibration && opt.seconds == 0 && battery >= 0 && battery < 0.08 { control.end(.stop) }
-                do { try await Task.sleep(for: .seconds(1/min(opt.hudHz,CapturePressure.current.hz))) }
+                do { try await Task.sleep(for: .seconds(1/opt.hudHz)) }
                 catch { return }
             }
             if !Task.isCancelled {
@@ -464,10 +561,14 @@ extension CameraModel {
             hud.cancel()
             power.restore()
             exposure = nil
-            if opt.calibration && (control.exit != .stop || control.progress.count != 5) { calibratedReading = nil }
+            if opt.calibration && !needsDark && !darkSaved { calibratedReading = nil }
             calibrating = false
             busy = false
             endBackgroundSave()
+            if returnToPro {
+                returnToPro = false
+                selectMode(false)
+            }
         }
         do {
             let orientation = rotation.isMultiple(of: 2) ? FinderGeometry.exif(rotation) : sensors.orientation
@@ -485,7 +586,7 @@ extension CameraModel {
                 do {
                     try await exporter.saveLong(image,into: album)
                     await CheckpointStore.shared.clear()
-                    await refresh()
+                    Task { await refresh() }
                 } catch {
                     let exportError = error
                     do { try await CheckpointStore.shared.save(image) }
@@ -495,12 +596,17 @@ extension CameraModel {
             } else if control.exit == .interrupted {
                 recovery = await CheckpointStore.shared.available()
             } else if opt.calibration && control.exit == .stop && control.progress.count == 5 {
-                notice = "Dark master saved. Uncover the lens and press the shutter to begin."
+                darkCheck?.cancel()
+                darkKey = nil
+                long.useDark = true
+                darkSaved = true
+                live.frameCount = 5
             }
-        } catch let request as DarkNeeded {
-            calibratedReading = request.reading
-            needsDark = true
         } catch {
+            if opt.calibration {
+                darkError = error.localizedDescription
+                return
+            }
             calibratedReading = nil
             notice = error.localizedDescription
             recovery = await CheckpointStore.shared.available()
@@ -514,7 +620,6 @@ final class ExposurePower {
     var isActive: Bool { screen != nil }
     private var brightness: CGFloat?
     private var dimmed = false
-    private var idle = false
     private var battery = false
 
     func start() {
@@ -523,7 +628,6 @@ final class ExposurePower {
             .first(where: { $0.activationState == .foregroundActive }) else { return }
         screen = scene.screen
         brightness = scene.screen.brightness
-        idle = UIApplication.shared.isIdleTimerDisabled
         battery = UIDevice.current.isBatteryMonitoringEnabled
         UIDevice.current.isBatteryMonitoringEnabled = true
         UIApplication.shared.isIdleTimerDisabled = true
@@ -542,7 +646,7 @@ final class ExposurePower {
         LogStore.shared.notice("Brightness restore target=\(brightness) actual=\(screen.brightness) matched=\(restored)")
         self.screen = nil
         self.brightness = nil
-        UIApplication.shared.isIdleTimerDisabled = idle
+        UIApplication.shared.isIdleTimerDisabled = false
         UIDevice.current.isBatteryMonitoringEnabled = battery
         return restored
     }

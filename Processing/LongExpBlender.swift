@@ -1,5 +1,7 @@
 import AVFoundation
 import MetalKit
+import ImageIO
+import os
 import simd
 
 private struct ResolveParams {
@@ -9,13 +11,11 @@ private struct ResolveParams {
 }
 
 private final class OwnedMTLTexture: @unchecked Sendable {
-    let frame: StreamFrame
     private let views: [CVMetalTexture]
     let luma: MTLTexture
     let chroma: MTLTexture
 
-    init(_ input: StreamFrame, cache: CVMetalTextureCache, ten: Bool, device: MTLDevice) throws {
-        frame = input
+    init(_ input: StreamFrame, cache: CVMetalTextureCache, ten: Bool) throws {
         let buffer = input.pixels
         guard CVPixelBufferGetWidth(buffer) == 4032, CVPixelBufferGetHeight(buffer) == 3024,
               CVPixelBufferGetPlaneCount(buffer) == 2,
@@ -34,60 +34,49 @@ private final class OwnedMTLTexture: @unchecked Sendable {
                 retained.append(value)
                 return texture
             }
-            // Some CV pools expose only normalized views. Preserve the packed
-            // bits exactly by copying that plane, including its actual stride.
-            let width = CVPixelBufferGetWidthOfPlane(buffer,i)
-            let height = CVPixelBufferGetHeightOfPlane(buffer,i)
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,width: width,height: height,mipmapped: false)
-            desc.usage = .shaderRead
-            desc.storageMode = .shared
-            guard let copy = device.makeTexture(descriptor: desc),
-                  CVPixelBufferLockBaseAddress(buffer,.readOnly) == kCVReturnSuccess else {
-                throw CameraFailure("Cannot map YUV plane \(i) to Metal.")
-            }
-            defer { CVPixelBufferUnlockBaseAddress(buffer,.readOnly) }
-            guard let pixels = CVPixelBufferGetBaseAddressOfPlane(buffer,i) else { throw CameraFailure("Missing YUV plane.") }
-            copy.replace(region: MTLRegionMake2D(0,0,width,height),mipmapLevel: 0,withBytes: pixels,
-                         bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(buffer,i))
-            return copy
+            throw CameraFailure("Cannot map the video planes to Metal.")
         }
-        luma = try plane(0,ten ? .r16Uint : .r8Uint)
-        chroma = try plane(1,ten ? .rg16Uint : .rg8Uint)
+        // CV's native 420f / P010 normalized views avoid a CPU lock, full-frame
+        // copy and texture allocation on pools that reject integer views.
+        luma = try plane(0,ten ? .r16Unorm : .r8Unorm)
+        chroma = try plane(1,ten ? .rg16Unorm : .rg8Unorm)
         views = retained
     }
 }
 
 private struct Submission: @unchecked Sendable {
     let cmd: MTLCommandBuffer
-    let input: OwnedMTLTexture?
-    let warp: MTLBuffer?
-    func complete() async throws -> Bool {
-        try await withCheckedThrowingContinuation { result in
-            cmd.addCompletedHandler { @Sendable [self] command in
-                withExtendedLifetime(input) {
-                    if command.status == .completed {
-                        let dropped = warp?.contents().load(fromByteOffset: 52,as: UInt32.self) ?? 0
-                        result.resume(returning: dropped == 0)
-                    } else {
-                        result.resume(throwing: CameraFailure(command.error?.localizedDescription ?? "GPU capture failed."))
-                    }
-                }
+    func complete() async throws {
+        try await withCheckedThrowingContinuation { (result: CheckedContinuation<Void, Error>) in
+            cmd.addCompletedHandler { @Sendable command in
+                if command.status == .completed { result.resume() }
+                else { result.resume(throwing: CameraFailure(command.error?.localizedDescription ?? "GPU capture failed.")) }
             }
             cmd.commit()
         }
     }
 }
 
+// Each in-flight command owns distinct CPU-written registration data. The
+// full-resolution state and pyramids are GPU-only, tracked on one Metal queue.
+private struct RegistrationSlot: @unchecked Sendable {
+    let rows: MTLBuffer
+    let warp: MTLBuffer
+}
+
 private func setUniform<T>(_ value: T, _ encoder: MTLComputeCommandEncoder, _ index: Int) {
     withUnsafeBytes(of: value) { encoder.setBytes($0.baseAddress!, length: $0.count, index: index) }
 }
 
-/// All allocations have a run-bounded lifetime. The worst case is Trails
-/// (48 B/px state, 16 input, 16 immutable resolve) plus two half pyramids,
-/// three retained YUV surfaces and the app baseline. No duration-sized arrays.
-actor MetalComputeEngine {
-    private let executor = DispatchSerialQueue(label: "com.lumenraw.blend",qos: .userInitiated)
-    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+/// Single writer: the video delegate, or the session actor for RAW. Ownership
+/// transfers back to the actor only after delegate removal and the queue fence.
+/// Completion handlers use only immutable resources and synchronized counters.
+final class MetalComputeEngine: @unchecked Sendable {
+    private let slots = DispatchSemaphore(value: 2)
+    private let inFlight = DispatchGroup()
+    private let snapshotFree = DispatchSemaphore(value: 1)
+    private let failed = OSAllocatedUnfairLock(initialState: false)
+    private let available: OSAllocatedUnfairLock<[RegistrationSlot]>
     private let run: LongRun
     private let queue: MTLCommandQueue
     private let cache: CVMetalTextureCache
@@ -97,8 +86,6 @@ actor MetalComputeEngine {
     private let sensor: MTLTexture?
     private let states: [MTLTexture]
     private let pyr: [[MTLTexture]]
-    private let rows: MTLBuffer
-    private let warp: MTLBuffer
     private let dark: MTLTexture
     private let sparse: MTLBuffer
     private let training: MTLBuffer?
@@ -116,10 +103,11 @@ actor MetalComputeEngine {
     init(_ run: LongRun) throws {
         let failure = CameraFailure("Insufficient resources for LONG EXP.")
         var textureCache: CVMetalTextureCache?
-        guard let device = MTLCreateSystemDefaultDevice(), device.supportsFamily(.apple8),
+        let pipelines = try PipelineCache.shared()
+        let device = pipelines.device
+        guard device.supportsFamily(.apple8),
               device.readWriteTextureSupport == .tier2,
               let queue = device.makeCommandQueue(maxCommandBufferCount: 2),
-              let library = device.makeDefaultLibrary(),
               CVMetalTextureCacheCreate(nil,nil,device,nil,&textureCache) == kCVReturnSuccess,
               let textureCache else { throw failure }
         guard MemoryLayout<ResolveParams>.stride == 80,
@@ -131,24 +119,8 @@ actor MetalComputeEngine {
         self.run = run
         cache = textureCache
         let opt = run.options
-        var pipelines = [String: MTLComputePipelineState]()
-        for name in ["linearize_raw_bayer","linearize_video_yuv_to_p3","linearize_registered","gyro_luma",
-                     "gyro_down","iclk","longexp_light_trails_step","longexp_motion_smooth_step",
-                     "longexp_bulb_accumulate_ds","bulb_video","resolve_snapshot","dark_copy","dark_median","dark_cells"] {
-            guard let function = library.makeFunction(name: name) else { throw CameraFailure("Missing \(name)") }
-            let pipeline = try device.makeComputePipelineState(function: function)
-            guard pipeline.maxTotalThreadsPerThreadgroup >= 256,
-                  name != "iclk" || pipeline.threadExecutionWidth == 32 else {
-                throw CameraFailure("Unsupported threadgroup for \(name).")
-            }
-            pipelines[name] = pipeline
-        }
-        psos = pipelines
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "viewVertex")
-        descriptor.fragmentFunction = library.makeFunction(name: "developing")
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-        preview = try device.makeRenderPipelineState(descriptor: descriptor)
+        psos = pipelines.compute
+        preview = pipelines.developing
         func texture(_ format: MTLPixelFormat,_ w: Int = 4032,_ h: Int = 3024, shared: Bool = false) throws -> MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,width: w,height: h,mipmapped: false)
             d.usage = [.shaderRead,.shaderWrite]
@@ -161,24 +133,13 @@ actor MetalComputeEngine {
             return b
         }
         let bulb = opt.style == .lowLightBulb
-        let file = try bulb ? run.darkURL : nil
-        let match = !opt.calibration && opt.useDark && (file.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
-        if bulb && opt.useDark && !opt.calibration && !match {
-            throw DarkNeeded(key: run.key,reading: run.shot.reading)
+        let darkData = bulb && !opt.calibration && opt.useDark ? DarkMaster.load(run.key) : nil
+        hasDark = darkData != nil
+        if bulb && opt.useDark && !opt.calibration && darkData == nil {
+            LogStore.shared.notice("No matching dark frame. Continuing without subtraction.")
         }
-        hasDark = match
         let size = 64*48*4
-        let master: Data
-        if match, let file {
-            let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard (size+8...size+8*200_001).contains(bytes) else {
-                throw CameraFailure("Invalid dark master. Recalibrate with the lens covered.")
-            }
-            master = try Data(contentsOf: file)
-            try LongCodec.validateDark(master)
-        } else {
-            master = Data(count: size+8)
-        }
+        let master = darkData ?? Data(count: size+8)
         let smooth = try texture(.r32Float,64,48,shared: true)
         let entries = try buffer(master.count-size)
         master.withUnsafeBytes { data in
@@ -210,10 +171,12 @@ actor MetalComputeEngine {
         // Touch the reserved resolve buffer before shooting. A critical flush
         // then needs no full-frame allocation under pressure.
         if let reserved { _ = reserved.contents().initializeMemory(as: UInt8.self,repeating: 0,count: reserved.length) }
-        rows = try buffer(3024*9*4)
-        warp = try buffer(64)
+        let slots = try (0..<2).map { _ in
+            try RegistrationSlot(rows: buffer(3024*9*4), warp: buffer(64))
+        }
+        available = OSAllocatedUnfairLock(initialState: slots)
         var levels = [[MTLTexture]]()
-        if !opt.tripod && !opt.calibration {
+        if !opt.raw && !opt.tripod && !opt.calibration {
             for _ in 0..<2 {
                 levels.append(try (1...5).map { i in
                     let div = 1<<i
@@ -229,7 +192,7 @@ actor MetalComputeEngine {
                         _ width: Int = 4032, _ height: Int = 3024,
                         _ bind: (MTLComputeCommandEncoder) -> Void) throws {
         guard let pso = psos[name], let encoder = command.makeComputeCommandEncoder() else {
-            throw CameraFailure("Cannot encode \(name).")
+            throw CameraFailure("Cannot encode the exposure.")
         }
         encoder.setComputePipelineState(pso)
         for (i,t) in textures.enumerated() { encoder.setTexture(t,index: i) }
@@ -239,7 +202,9 @@ actor MetalComputeEngine {
         encoder.endEncoding()
     }
 
-    private func registration(_ cmd: MTLCommandBuffer, _ y: MTLTexture, _ sample: StreamFrame, _ ten: UInt32) throws -> Bool {
+    private func registration(_ cmd: MTLCommandBuffer, _ y: MTLTexture, _ sample: StreamFrame, _ ten: UInt32,
+                              _ slot: RegistrationSlot) throws -> Bool {
+        let rows = slot.rows, warp = slot.warp
         guard !pyr.isEmpty else { return false }
         let align = gyro.table(run.ring.drain(),pts: sample.pts,shutter: run.shot.reading.seconds,
                               lens: run.shot.plan.lens,intrinsics: sample.k,destination: rows,first: !referenceReady)
@@ -267,10 +232,10 @@ actor MetalComputeEngine {
         return true
     }
 
-    private func video(_ cmd: MTLCommandBuffer, _ input: StreamFrame) throws -> (OwnedMTLTexture,Bool) {
+    private func video(_ cmd: MTLCommandBuffer, _ input: StreamFrame, _ slot: RegistrationSlot) throws -> (OwnedMTLTexture,Bool) {
         let code = CVPixelBufferGetPixelFormatType(input.pixels)
         guard code == run.code else { throw CameraFailure("Stream format changed during exposure.") }
-        let owned = try OwnedMTLTexture(input,cache: cache,ten: code != StreamCode.full,device: queue.device)
+        let owned = try OwnedMTLTexture(input,cache: cache,ten: code != StreamCode.full)
         let y = owned.luma, c = owned.chroma
         func attachment(_ key: CFString) -> String? { CVBufferCopyAttachment(input.pixels,key,nil) as? String }
         let transfer = attachment(kCVImageBufferTransferFunctionKey)
@@ -287,12 +252,12 @@ actor MetalComputeEngine {
         p.transferID = hlg ? 3 : (transfer == kCVImageBufferTransferFunction_ITU_R_709_2 as String ? 2 : 1)
         p.gamutID = rec2020 ? 1 : (primaries == kCVImageBufferColorPrimaries_P3_D65 as String ? 0 : 2)
         p.ycbcrMatrixID = rec2020 ? 2 : (matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String ? 0 : 1)
-        let aligned = try registration(cmd,y,input,p.is10Bit)
+        let aligned = try registration(cmd,y,input,p.is10Bit,slot)
         try encode(cmd,aligned ? "linearize_registered" : "linearize_video_yuv_to_p3",[y,c,frame]) { e in
             setUniform(p,e,0)
             if aligned {
-                e.setBuffer(rows,offset: 0,index: 1)
-                e.setBuffer(warp,offset: 0,index: 2)
+                e.setBuffer(slot.rows,offset: 0,index: 1)
+                e.setBuffer(slot.warp,offset: 0,index: 2)
             }
         }
         return (owned,aligned)
@@ -303,6 +268,12 @@ actor MetalComputeEngine {
             throw CameraFailure("Missing RAW Bulb frame.")
         }
         let c = try inspect(buffer,dng: NativeDNG(bytes),shot: still.shot,raw: sensor)
+        if run.options.diagnostic {
+            let exif = still.photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            run.control.observedRAW(code: CVPixelBufferGetPixelFormatType(buffer),
+                iso: (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue,
+                seconds: (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue, scale: c.gains.w)
+        }
         resolve.gains = c.gains
         resolve.matrix = c.transform
         resolve.flags.w = c.geometry.z
@@ -318,7 +289,7 @@ actor MetalComputeEngine {
         try encode(cmd,"linearize_raw_bayer",[sensor,frame]) { setUniform(p,$0,0) }
     }
 
-    private func blend(_ cmd: MTLCommandBuffer) throws {
+    private func blend(_ cmd: MTLCommandBuffer, slot: RegistrationSlot? = nil) throws {
         let opt = run.options
         let i = UInt32(clamping: count)
         if let training {
@@ -341,7 +312,7 @@ actor MetalComputeEngine {
             p.hdrCap = 8; p.frameIndex = i; p.warmupFrames = 15; p.nBgCap = 1800
             try encode(cmd,"longexp_light_trails_step",[frame]+states) { e in
                 setUniform(p,e,0)
-                e.setBuffer(rows,offset: 0,index: 1)
+                e.setBuffer(slot?.rows,offset: 0,index: 1)
             }
         case .motionSmooth:
             var p = LRMotionSmoothParams()
@@ -401,31 +372,96 @@ actor MetalComputeEngine {
         lastPreview = now
     }
 
-    func consume(video: StreamFrame? = nil, still: CapturedStill? = nil) async throws {
+    func submit(_ video: StreamFrame) throws {
+        let pressure = CapturePressure.current
+        let control = run.control
+        guard pressure != .critical else { control.end(.interrupted); return }
+        guard slots.wait(timeout: .now()) == .success else { control.drop("GPU busy"); return }
+        let slot = available.withLock { $0.removeLast() }
+        var committed = false
+        defer {
+            if !committed {
+                available.withLock { $0.append(slot) }
+                slots.signal()
+            }
+        }
+        if count == 0 { start = ProcessInfo.processInfo.systemUptime }
+        guard let cmd = queue.makeCommandBuffer() else { throw CameraFailure("Cannot schedule capture.") }
+        let (textures, registered) = try self.video(cmd, video, slot)
+        try blend(cmd, slot: slot)
+        present(cmd, pressure)
+        // Reserve the snapshot until the disk writer has consumed it. Skip a
+        // checkpoint under I/O pressure instead of stalling the camera queue.
+        let checkpoint = !run.options.diagnostic && run.options.seconds != 3 && run.options.seconds != 5 &&
+            count + 1 - lastCheck >= 150 && snapshotFree.wait(timeout: .now()) == .success
+        if checkpoint {
+            do { try encodeSnapshot(cmd) }
+            catch { snapshotFree.signal(); throw error }
+            lastCheck = count + 1
+        }
+        count += 1
+        let rms = gyro.rms
+        let elapsed = control.progress.elapsed
+        inFlight.enter()
+        cmd.addCompletedHandler { @Sendable [self, textures] command in
+            // Core Video requires both texture views to live through GPU use.
+            // No CMSampleBuffer, CVPixelBuffer or StreamFrame is captured.
+            defer {
+                withExtendedLifetime(textures) {}
+                available.withLock { $0.append(slot) }
+                slots.signal()
+                inFlight.leave()
+            }
+            guard command.status == .completed else {
+                failed.withLock { $0 = true }
+                control.end(.interrupted)
+                if checkpoint { snapshotFree.signal() }
+                return
+            }
+            if registered && slot.warp.contents().load(fromByteOffset: 52, as: UInt32.self) != 0 {
+                control.drop("Registration rejected")
+            } else {
+                control.accepted(rms)
+            }
+            if checkpoint, let snapshot {
+                let image = LongImage(buffer: snapshot, shot: run.shot, style: run.options.style,
+                    frames: control.progress.count, elapsed: elapsed, start: start,
+                    shutter: run.shot.reading.seconds, dark: hasDark)
+                inFlight.enter()
+                Task { [inFlight, snapshotFree] in
+                    defer { snapshotFree.signal(); inFlight.leave() }
+                    do { try await CheckpointStore.shared.save(image) }
+                    catch { LogStore.shared.error("Checkpoint | \(error.localizedDescription)") }
+                }
+            }
+        }
+        committed = true
+        cmd.commit()
+    }
+
+    func consume(still: CapturedStill) async throws {
         let pressure = CapturePressure.current
         if pressure == .critical { run.control.end(.interrupted); return }
-        if pressure == .serious { CVMetalTextureCacheFlush(cache,0) }
         if count == 0 { start = ProcessInfo.processInfo.systemUptime }
         let submission = try autoreleasepool { () throws -> Submission in
             guard let cmd = queue.makeCommandBuffer() else { throw CameraFailure("Cannot schedule capture.") }
-            var owner: OwnedMTLTexture?
-            var registered = false
-            if let video { (owner,registered) = try self.video(cmd,video) }
-            else if let still { try raw(cmd,still) }
-            else { throw CameraFailure("Missing exposure frame.") }
+            try raw(cmd,still)
             try blend(cmd)
             present(cmd,pressure)
-            return Submission(cmd: cmd,input: owner,warp: registered ? warp : nil)
+            return Submission(cmd: cmd)
         }
-        guard try await submission.complete() else { return }
+        try await submission.complete()
         count += 1
-        run.control.frame(count,gyro.rms)
+        let rates = run.ring.drain()
+        let energy = rates.reduce(0.0) { sum, sample in
+            sum + sample.rx*sample.rx + sample.ry*sample.ry + sample.rz*sample.rz
+        }
+        run.control.frame(count, sqrt(energy / Double(max(1, rates.count))))
         if training != nil {
             if count == 5 { run.control.end(.stop) }
             return
         }
-        let period = run.options.raw ? 20 : (run.fps <= 2 ? 60 : 150)
-        if run.options.seconds != 3 && run.options.seconds != 5 && count-lastCheck >= period {
+        if !run.options.diagnostic && count-lastCheck >= 20 {
             if let pending {
                 do { try await pending.value } catch { LogStore.shared.error("Checkpoint | \(error.localizedDescription)") }
                 self.pending = nil
@@ -436,13 +472,18 @@ actor MetalComputeEngine {
         }
     }
 
-    private func resolved() async throws -> LongImage {
-        guard let cmd = queue.makeCommandBuffer(), let snapshot else { throw CameraFailure("Cannot resolve exposure.") }
+    private func encodeSnapshot(_ cmd: MTLCommandBuffer) throws {
+        guard let snapshot else { throw CameraFailure("Cannot resolve exposure.") }
         try encode(cmd,"resolve_snapshot",inputs) { e in
             e.setBuffer(snapshot,offset: 0,index: 0)
             setUniform(resolve,e,1)
         }
-        _ = try await Submission(cmd: cmd,input: nil,warp: nil).complete()
+    }
+
+    private func resolved() async throws -> LongImage {
+        guard let cmd = queue.makeCommandBuffer(), let snapshot else { throw CameraFailure("Cannot resolve exposure.") }
+        try encodeSnapshot(cmd)
+        try await Submission(cmd: cmd).complete()
         return LongImage(buffer: snapshot,shot: run.shot,style: run.options.style,frames: count,
                          elapsed: run.control.progress.elapsed,start: start,shutter: run.shot.reading.seconds,dark: hasDark)
     }
@@ -460,7 +501,7 @@ actor MetalComputeEngine {
             e.setBuffer(hot,offset: 0,index: 1)
             setUniform(noise,e,2)
         }
-        _ = try await Submission(cmd: cmd,input: nil,warp: nil).complete()
+        try await Submission(cmd: cmd).complete()
         let smooth = cells.contents().assumingMemoryBound(to: Float.self)
         let offset = (0..<(64*48)).reduce(Float(0)) { $0+abs(smooth[$1]) } / Float(64*48)
         guard offset.isFinite, offset < 0.025 else { throw CameraFailure("Cover the lens completely and recalibrate.") }
@@ -479,6 +520,10 @@ actor MetalComputeEngine {
     }
 
     private func drainWriter() async {
+        await withCheckedContinuation { done in
+            inFlight.notify(queue: .global(qos: .userInitiated)) { done.resume() }
+        }
+        count = run.control.progress.count
         if let pending {
             do { try await pending.value } catch { LogStore.shared.error(error.localizedDescription) }
             self.pending = nil
@@ -488,6 +533,7 @@ actor MetalComputeEngine {
     func abort() async {
         defer { CVMetalTextureCacheFlush(cache,0) }
         await drainWriter()
+        guard !run.options.diagnostic else { return }
         if run.control.exit == .discard {
             if training == nil { await CheckpointStore.shared.clear() }
         } else if training == nil && count > 0 {
@@ -501,6 +547,8 @@ actor MetalComputeEngine {
     func finish() async throws -> LongImage? {
         defer { CVMetalTextureCacheFlush(cache,0) }
         await drainWriter()
+        guard !failed.withLock({ $0 }) else { throw CameraFailure("GPU capture failed.") }
+        if run.options.diagnostic && run.control.exit != .stop { return nil }
         let output: LongImage?
         if run.control.exit == .discard {
             if training == nil { await CheckpointStore.shared.clear() }

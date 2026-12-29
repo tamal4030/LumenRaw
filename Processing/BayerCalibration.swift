@@ -178,22 +178,24 @@ extension BayerCalibration {
         let t = min(1, max(0, (raw.max() - (safeClip)) / (clip - safeClip)))
         let clipped = t * t * (3 - 2 * t)
         let rgb = raw * gains
-        let guarded = rgb * (1 - clipped) + SIMD3(repeating: rgb.max() * clipped)
-        let linear = (transform * guarded) / (white == 4095 ? clip : 1)
-        let y = simd_dot(linear, SIMD3(0.2289746, 0.6917385, 0.0792869))
+        let flat = (transform * rgb) / (white == 4095 ? clip : 1)
+        let y = simd_dot(flat, SIMD3(0.2289746, 0.6917385, 0.0792869))
+        let linear = flat * (1 - clipped) + SIMD3(repeating: y * clipped)
         let light = max(0, y)
         let natural = look == .natural
         let toe = 2.5 * Self.readNoise(100)
-        let lifted = light * (1 + 0.86 * pow(max(0, 1 - light), 1.18) * light / (light + toe))
+        let u = min(1, max(0, (light - 0.22) / 0.58))
+        let gain: Float = 1 + 0.42 * (1 - u * u * (3 - 2 * u)) * light / (light + toe)
+        let lifted = light * gain
         let mapped: Float = natural
-            ? (lifted > 0.78 ? 1 - 0.22 * exp(-(lifted - 0.78) / 0.22) : lifted)
+            ? (lifted > 0.65 ? 1 - 0.1225 / (lifted - 0.30) : lifted)
             : min(1, light)
         let saturation = (linear.max() - linear.min()) / max(linear.max(), 1e-7)
         let vibrance: Float = natural ? 1 + 0.22 * max(0, 1 - saturation) : 1
         let chroma = (linear - SIMD3(repeating: y)) * (vibrance * mapped / max(light, 1e-7))
         let scale = min(1, (1 - mapped) / max(chroma.max(), 1e-7), mapped / max(-chroma.min(), 1e-7))
         let result = SIMD3(repeating: mapped) + chroma * scale
-        return result * (1 - clipped) + SIMD3(repeating: clipped)
+        return result
     }
 }
 

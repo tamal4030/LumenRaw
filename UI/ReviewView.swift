@@ -78,7 +78,7 @@ struct ReviewView: View {
             guard let item = selected else { return }
             do {
                 let file = try await album.original(item)
-                guard !Task.isCancelled else { try? FileManager.default.removeItem(at: file); return }
+                guard !Task.isCancelled else { releaseOriginal(file); return }
                 original = file
                 let image = try await decoder.load(file)
                 guard !Task.isCancelled else { return }
@@ -100,8 +100,12 @@ struct ReviewView: View {
         index += delta
     }
 
+    private func releaseOriginal(_ file: URL) {
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: file) }
+    }
+
     private func clear() {
-        if let original { try? FileManager.default.removeItem(at: original) }
+        if let original { releaseOriginal(original) }
         original = nil
         detail = nil
         zoomed = false

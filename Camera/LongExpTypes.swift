@@ -20,27 +20,28 @@ struct LongSettings: Sendable {
     var style = LongExpStyle.lightTrails
     var seconds = 5
     var tripod = false
-    var preferRAW = true
     var comet = false
     var water = false
     var tukey = false
     var meteors = false
     var calibration = false
-    var useDark = true
-    var raw: Bool { style == .lowLightBulb && tripod && preferRAW }
+    var useDark = false
+    var diagnostic = false
+    var raw: Bool { style == .lowLightBulb }
     var longRun: Bool { seconds == 0 || seconds >= 60 }
-    var hudHz: Double { seconds == 0 || seconds >= 300 ? 5 : (seconds >= 60 ? 10 : 30) }
+    var hudHz: Double { seconds == 0 || seconds >= 300 ? 5 : (seconds >= 60 ? 10 : 12) }
     var targetFPS: Int {
         if raw { return 1 }
-        if style == .lowLightBulb { return 2 }
-        switch seconds {
-        case 0, 600: return 2
-        case 300: return 5
-        case 120: return 10
-        case 30, 60: return 15
-        default: return 30
-        }
+        return longRun || seconds >= 30 ? 15 : 30
     }
+
+    func suggestsDark(_ reading: Reading, controls: Controls, elevated: Bool) -> Bool {
+        guard raw && (seconds == 0 || seconds >= 15) else { return false }
+        let iso = controls.iso ?? reading.iso
+        let dark = reading.offset < -1.5 || reading.iso * reading.seconds >= 12
+        return dark && (tripod || (elevated && iso >= 800))
+    }
+
     func pacing(_ reading: Reading, controls: Controls, lens: RearLens, minimumFPS: Int,
                 thermalLimit: Int = 30) -> LongPace {
         let target = max(min(targetFPS,thermalLimit),minimumFPS)

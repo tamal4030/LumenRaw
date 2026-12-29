@@ -1,7 +1,7 @@
 import AVFoundation
 import SwiftUI
 
-private typealias ProbeRow = [String:String]
+typealias ProbeRow = [String:String]
 
 private struct Distribution {
     var mean = 0.0
@@ -110,13 +110,13 @@ private struct ProbeFrame {
     }
 }
 
-private actor CalibrationLab {
+actor CalibrationLab {
     private let executor = DispatchSerialQueue(label: "com.lumenraw.probes",qos: .userInitiated)
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
     private let engine = CameraEngine()
     private var masked: [Distribution]?
 
-    func run(_ step: Int) async throws -> [ProbeRow] {
+    func run(_ step: Int, automated: Bool = false) async throws -> [ProbeRow] {
         var rows = [ProbeRow]()
         do {
             for lens in RearLens.allCases {
@@ -137,12 +137,12 @@ private actor CalibrationLab {
                                  "usedBits":String(f.samples.usedBits,radix: 16),"maxLocked":String(still.shot.reading.seconds)])
                     for tag in [51008,51009,51022] { rows.append(try f.opcode(tag)) }
                     if lens == .ultraWide {
-                        masked = f.bands
-                        rows.append(["probe":"4","covered":"true","left":f.bands[0].summary,
+                        if !automated || abs(f.raw.reduce(0,+) / Double(f.raw.count)) < 0.025 { masked = f.bands }
+                        rows.append(["probe":"4","covered":automated ? "unverified" : "true","left":f.bands[0].summary,
                                      "active":f.bands[1].summary,"right":f.bands[2].summary])
                     }
                 case 1: rows += try await ramp(lens)
-                case 2: rows.append(try await engine.measureStream(fps: 30,seconds: 7,pan: true))
+                case 2: rows.append(try await engine.measureStream(fps: 30,seconds: 7,pan: true, saveFit: !automated))
                 default:
                     let start = await MainActor.run { UIDevice.current.batteryLevel }
                     var item = try await engine.measureStream(fps: step == 3 ? 30 : 15,seconds: 120,pan: false)
@@ -174,6 +174,10 @@ private actor CalibrationLab {
                 let time = (base.seconds*base.iso/iso*factor).bounded(0.000015...0.033)
                 let a = try ProbeFrame(await engine.probeStill(iso: iso,shutter: time))
                 let b = try ProbeFrame(await engine.probeStill(iso: iso,shutter: time))
+                if lens == .ultraWide && factor == 1 && iso == 18 && masked == nil {
+                    rows.append(["probe":"4","shielding":"inconclusive without a dark reference",
+                                 "left":a.bands[0].summary,"active":a.bands[1].summary,"right":a.bands[2].summary])
+                }
                 if lens == .ultraWide && factor == 1 && iso == 18, let masked {
                     let area = a.bands
                     let rise = area[1].mean-masked[1].mean
@@ -277,8 +281,11 @@ struct DeviceProbeRunner: View {
                         } catch { message = error.localizedDescription }
                     }.buttonStyle(.glass)
                     ForEach(rows.indices.reversed(),id: \.self) { i in
-                        let row = rows[i].filter { $0.key != "base64" }
-                        Text(String(describing: row)).font(.caption.monospaced()).textSelection(.enabled)
+                        let row = rows[i]
+                        let number = row["probe"] ?? ""
+                        let lens = row["lens"] ?? "Display"
+                        let status = row["status"] ?? row["shielding"] ?? "Recorded"
+                        Text("Probe \(number) · \(lens) · \(status)").font(.caption)
                     }
                 }
             }.padding(20)

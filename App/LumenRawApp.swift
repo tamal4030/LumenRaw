@@ -3,7 +3,10 @@ import SwiftUI
 @main
 struct LumenRawApp: App {
     init() {
-        CrashHandler.install()
+        DispatchQueue.global(qos: .userInitiated).async {
+            CrashHandler.install()
+            _ = try? PipelineCache.shared()
+        }
         precondition(MemoryLayout<FrameTelemetryRecord>.stride == 136 &&
                      MemoryLayout<LrawGyroSample>.stride == 96 &&
                      MemoryLayout<LrawCheckpointHeader>.stride == 128 &&
@@ -13,15 +16,17 @@ struct LumenRawApp: App {
                      MemoryLayout<LRP2State>.stride == 32 &&
                      MemoryLayout<LRSparseDarkEntry>.stride == 8 &&
                      MemoryLayout<LRBulbParams>.stride == 96)
-        let system = SystemSnapshot.read()
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        LogStore.shared.notice("LumenRaw \(version) (\(build)) startup | \(system.modelIdentifier) iOS \(system.iOSVersion)")
+        DispatchQueue.global(qos: .utility).async {
+            let system = SystemSnapshot.read()
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+            LogStore.shared.notice("LumenRaw \(version) (\(build)) startup | \(system.modelIdentifier) iOS \(system.iOSVersion)")
+        }
     }
 
     var body: some Scene {
         WindowGroup {
-            CameraView()
+            CameraView(usbMode: USBMode.launch(ProcessInfo.processInfo.arguments))
                 .preferredColorScheme(.dark)
         }
     }

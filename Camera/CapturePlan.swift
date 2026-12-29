@@ -159,6 +159,7 @@ struct Reading: Sendable {
     var kelvin = 5500.0
     var tint = 0.0
     var focus = 0.5
+    var offset = 0.0
 }
 
 struct Shot: Sendable {

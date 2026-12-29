@@ -59,6 +59,23 @@ final class LogStore: @unchecked Sendable {
     private var reports: [LogEntry] = []
     private var unseen = false
     private var stream: FileHandle?
+    private var diagnosticLog: FileHandle?
+    private let background = DispatchQueue(label: "com.lumenraw.log", qos: .utility)
+
+    func beginDiagnosticLog(_ url: URL) throws {
+        try lock.withLock {
+            try Data().write(to: url)
+            diagnosticLog = try FileHandle(forWritingTo: url)
+        }
+    }
+
+    func endDiagnosticLog() throws {
+        background.sync {}
+        try lock.withLock {
+            defer { diagnosticLog = nil }
+            try diagnosticLog?.close()
+        }
+    }
     private var length = 0
     private var revision = 0
 
@@ -120,6 +137,12 @@ final class LogStore: @unchecked Sendable {
     func error(_ message: String) { record(LogEntry(.error, message)) }
 
     private func record(_ entry: LogEntry) {
+        if Thread.isMainThread && self === Self.shared {
+            background.async { [self] in append(entry) }
+        } else { append(entry) }
+    }
+
+    private func append(_ entry: LogEntry) {
         switch entry.level {
         case .notice: logger.notice("\(entry.text, privacy: .private)")
         case .warning: logger.warning("\(entry.text, privacy: .private)")
@@ -130,6 +153,7 @@ final class LogStore: @unchecked Sendable {
             ring.append(entry)
             do {
                 let data = Data((entry.text + "\n").utf8)
+                try diagnosticLog?.write(contentsOf: data)
                 let files = FileManager.default
                 if length > 0 && length + data.count > limit {
                     try stream?.close()

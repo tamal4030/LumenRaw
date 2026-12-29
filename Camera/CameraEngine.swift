@@ -14,7 +14,7 @@ struct CapturedStill: @unchecked Sendable {
     let shot: Shot
 }
 
-private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
+private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
     private let shot: Shot
     private let continuation: CheckedContinuation<CapturedStill, Error>
     private struct Delivery {
@@ -26,6 +26,16 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
     init(_ shot: Shot, _ continuation: CheckedContinuation<CapturedStill, Error>) {
         self.shot = shot
         self.continuation = continuation
+    }
+
+    func expire() {
+        let resume = delivery.withLock { state in
+            guard !state.finished else { return false }
+            state.finished = true
+            state.result = nil
+            return true
+        }
+        if resume { continuation.resume(throwing: CameraFailure("Camera stopped delivering photos. Please retry.")) }
     }
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
@@ -90,9 +100,13 @@ actor CameraEngine: StillCapturing {
     private var nextMeter = ContinuousClock.now
     private var lastMeterFrame: UInt64 = 0
     private var exposureID: UUID?
+    private var focusID: UUID?
+    private var balanceID: UUID?
     private var preparingShot = false
+    private(set) var lastStillSettleMS = 0.0
 
     private var startup = UUID()
+    private var exposureLog: Task<Void, Never>?
     private var focusLog: Task<Void, Never>?
 
     func start(_ lens: RearLens, controls: Controls, surface: PreviewSurface) async throws {
@@ -149,6 +163,7 @@ actor CameraEngine: StillCapturing {
         startup = UUID()
         focusLog?.cancel()
         focusLog = nil
+        exposureLog?.cancel()
         if let longControl {
             longControl.end(.interrupted)
             stopAfterShot = true
@@ -172,6 +187,8 @@ actor CameraEngine: StillCapturing {
         applied = nil
         companion = nil
         exposureID = nil
+        focusID = nil
+        balanceID = nil
         pending.removeAll()
     }
 
@@ -216,7 +233,7 @@ actor CameraEngine: StillCapturing {
         still.maxPhotoDimensions = maximum
         video.automaticallyConfiguresOutputBufferDimensions = false
         video.deliversPreviewSizedOutputBuffers = false
-        if let reason = LRSetVideoOutput(video,StreamCode.full,true) { throw CameraFailure(reason) }
+        if LRSetVideoOutput(video,StreamCode.full,true) != nil { throw CameraFailure("Preview unavailable.") }
         video.setSampleBufferDelegate(preview, queue: frames)
         // Keep both data paths in sensor order. Presentation and EXIF handle rotation.
         for connection in [video.connection(with: .video), still.connection(with: .video)].compactMap({ $0 }) {
@@ -241,8 +258,6 @@ actor CameraEngine: StillCapturing {
         let interval = device.activeVideoMaxFrameDuration.seconds
         lastMeterFrame = preview?.surface.frameNumber ?? 0
         nextMeter = ContinuousClock.now.advanced(by: .seconds(interval.bounded(0.08...1)))
-        LogStore.shared.notice("Exposure settled S=\(device.exposureDuration.seconds)s ISO=\(device.iso) " +
-            "frame=\(device.activeVideoMinFrameDuration.seconds)...\(interval)s offset=\(device.exposureTargetOffset)")
     }
 
     /// Called only under the session actor's device configuration lock.
@@ -282,10 +297,13 @@ actor CameraEngine: StillCapturing {
             throw CameraFailure("Unsupported exposure combination on \(current?.title ?? "camera").")
         }
         let bias = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, Float(c.autoExposure ? c.ev : 0)))
-        let mode = c.autoExposure ? "AE" : "custom"
-        LogStore.shared.notice("Exposure \(current?.title ?? "") \(mode) live=\(live.seconds)s/\(liveISO) " +
-            "S=\(duration.value)/\(duration.timescale) ISO=\(plan.iso) EV=\(c.ev) bias=\(bias) exposureTargetOffset=\(d.exposureTargetOffset) " +
-            "limits=\(low.seconds)...\(high.seconds)s/\(f.minISO)...\(f.maxISO) frame=\(frame.seconds)s")
+        exposureLog?.cancel()
+        exposureLog = Task {
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard let d = self.camera else { return }
+            LogStore.shared.notice("Exposure S=\(d.exposureDuration.seconds)s ISO=\(d.iso) offset=\(d.exposureTargetOffset)")
+        }
+        if let exposureID { pending.remove(exposureID) }
         let id = UUID()
         exposureID = id
         if let reason = LRSetExposure(d, c.autoExposure, duration, plan.iso, frame, bias, setBias, completion(id)) {
@@ -298,6 +316,12 @@ actor CameraEngine: StillCapturing {
 
     func apply(_ requested: Controls, point: CGPoint? = nil, restoreSeconds: Double? = nil) throws {
         try Task.checkCancellation()
+        guard !preparingShot else { return }
+        try configureControls(requested, point: point, restoreSeconds: restoreSeconds)
+    }
+
+    // Restoration must also run in a cancelled task.
+    private func configureControls(_ requested: Controls, point: CGPoint? = nil, restoreSeconds: Double? = nil) throws {
         guard longControl == nil, let device = camera, let current, receiver == nil else { return }
         var c = requested
         c.constrain(current)
@@ -333,17 +357,23 @@ actor CameraEngine: StillCapturing {
             }
         }
         if old == nil || c.kelvin != old?.kelvin || c.tint != old?.tint {
-            LogStore.shared.notice("WB \(c.kelvin.map { String($0) } ?? "auto") tint=\(c.tint)")
             if let k = c.kelvin {
                 let wb = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: Float(k), tint: Float(c.tint))
                 let gains = safe(device.deviceWhiteBalanceGains(for: wb), device)
-                device.setWhiteBalanceModeLocked(with: gains, completionHandler: completion())
+                if let balanceID { pending.remove(balanceID) }
+                let id = UUID()
+                balanceID = id
+                device.setWhiteBalanceModeLocked(with: gains, completionHandler: completion(id))
             } else {
+                if let balanceID { pending.remove(balanceID) }
+                balanceID = nil
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
         }
         if current == .wide, old == nil || c.focus != old?.focus || point != nil || holdChanged {
             focusLog?.cancel()
+            if let focusID { pending.remove(focusID) }
+            focusID = nil
             if let focus = c.focus {
                 if old?.focus == nil { LogStore.shared.notice("Focus manual") }
                 focusLog = Task {
@@ -351,7 +381,9 @@ actor CameraEngine: StillCapturing {
                     guard !Task.isCancelled else { return }
                     LogStore.shared.notice(String(format: "Focus settled %.3f", focus))
                 }
-                device.setFocusModeLocked(lensPosition: Float(focus), completionHandler: completion())
+                let id = UUID()
+                focusID = id
+                device.setFocusModeLocked(lensPosition: Float(focus), completionHandler: completion(id))
             } else {
                 if old?.focus != nil { LogStore.shared.notice("Focus auto") }
                 if let point, device.isFocusPointOfInterestSupported { device.focusPointOfInterest = point }
@@ -392,21 +424,24 @@ actor CameraEngine: StillCapturing {
         }
     }
 
-    func read() -> Reading? {
+    func read(meter: Bool = true) -> Reading? {
         guard session.isRunning, !session.isInterrupted, let d = camera, let current else { return nil }
-        if !preparingShot && longControl == nil { updateMeter(d) }
+        if meter && !preparingShot && longControl == nil { updateMeter(d) }
         let wb = d.temperatureAndTintValues(for: safe(d.deviceWhiteBalanceGains, d))
         return Reading(iso: Double(d.iso).bounded(current.iso), seconds: d.exposureDuration.seconds.bounded(Controls.seconds),
                        kelvin: Double(wb.temperature).bounded(2500...10000),
-                       tint: Double(wb.tint).bounded(-150...150), focus: Double(d.lensPosition).bounded(0...1))
+                       tint: Double(wb.tint).bounded(-150...150), focus: Double(d.lensPosition).bounded(0...1),
+                       offset: Double(d.exposureTargetOffset).bounded(-12...12))
     }
 
     func take(_ plan: CapturePlan, controls: Controls, orientation: Int, location: Position?) async throws -> CapturedStill {
         guard !preparingShot else { throw CameraFailure("Another photo is in progress.") }
         preparingShot = true
         defer { preparingShot = false }
-        try apply(controls)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        try Task.checkCancellation()
+        let began = ProcessInfo.processInfo.systemUptime
+        try configureControls(controls)
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(controls.hold ? 1800 : 350))
         while ContinuousClock.now < deadline {
             if pending.isEmpty {
                 if controls.hold && !lockSettled() {
@@ -421,14 +456,16 @@ actor CameraEngine: StillCapturing {
             }
             try await Task.sleep(for: .milliseconds(12))
         }
-        let settleDeadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while !pending.isEmpty && ContinuousClock.now < settleDeadline {
-            try await Task.sleep(for: .milliseconds(12))
+        if !pending.isEmpty {
+            LogStore.shared.notice("PRO using current settings after bounded settle")
+            pending.removeAll()
+            exposureID = nil
         }
-        guard pending.isEmpty, !controls.hold || lockSettled(), receiver == nil, current == plan.lens,
+        lastStillSettleMS = 1000 * (ProcessInfo.processInfo.systemUptime - began)
+        guard receiver == nil, current == plan.lens,
               let reading = read(), let output, output.connection(with: .video)?.isActive == true,
               plan.formats.contains(plan.format), !plan.high || plan.lens == .wide else {
-            throw CameraFailure("Camera is still adjusting or interrupted. Try again.")
+            throw CameraFailure("Camera connection interrupted. Try again.")
         }
         try WorkBudget.check(plan.dimensions)
         let settings: AVCapturePhotoSettings
@@ -459,6 +496,18 @@ actor CameraEngine: StillCapturing {
             receiver = nil
             if stopAfterShot { stop() }
         }
+        return try await capture(output, settings, shot)
+    }
+
+    private func capture(_ output: AVCapturePhotoOutput, _ settings: AVCapturePhotoSettings,
+                         _ shot: Shot) async throws -> CapturedStill {
+        let watchdog = Task {
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self.receiver?.expire()
+            self.stopAfterShot = true
+        }
+        defer { watchdog.cancel() }
         return try await withCheckedThrowingContinuation { continuation in
             let delegate = PhotoReceiver(shot, continuation)
             receiver = delegate
@@ -485,27 +534,48 @@ extension CameraEngine {
                                                        duration: duration,iso: iso) else {
             throw CameraFailure("Format 54 rejected this shutter and frame rate.")
         }
+        // Freeze current optical state immediately, even while AE/AF are hunting.
+        if lens == .wide {
+            d.setFocusModeLocked(lensPosition: d.lensPosition, completionHandler: completion())
+        }
+        d.setWhiteBalanceModeLocked(with: safe(d.deviceWhiteBalanceGains,d),completionHandler: completion())
         let id = UUID()
         if let reason = LRSetExposure(d,false,duration,iso,frame,0,true,completion(id)) {
             pending.remove(id)
-            throw CameraFailure(reason)
+            LogStore.shared.error(reason)
+            throw CameraFailure("The camera rejected the requested shutter speed.")
         }
-        d.setWhiteBalanceModeLocked(with: safe(d.deviceWhiteBalanceGains,d),completionHandler: completion())
-        if lens == .wide { d.setFocusModeLocked(lensPosition: d.lensPosition,completionHandler: completion()) }
     }
 
-    private func waitForLock() async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
-        while !pending.isEmpty && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(12))
+    @discardableResult
+    private func settle(raw: Bool, control: ExposureControl? = nil) async throws -> Double {
+        let start = ProcessInfo.processInfo.systemUptime
+        let limit = raw ? 1.0 : 0.35
+        while !pending.isEmpty && (control == nil || control?.exit == .running) {
+            let remaining = limit - (ProcessInfo.processInfo.systemUptime - start)
+            if remaining <= 0 {
+                LogStore.shared.notice("Settle window ended. Capturing with current settings.")
+                break
+            }
+            try await Task.sleep(for: .seconds(min(0.01, remaining)))
         }
-        guard pending.isEmpty else { throw CameraFailure("Lens or exposure lock timed out.") }
+        pending.removeAll()
+        exposureID = nil
+        return 1000 * (ProcessInfo.processInfo.systemUptime - start)
+    }
+
+    private func detach(_ video: AVCaptureVideoDataOutput) async {
+        video.setSampleBufferDelegate(nil, queue: nil)
+        await withCheckedContinuation { done in frames.async { done.resume() } }
     }
 
     private func videoCode(_ video: AVCaptureVideoDataOutput, _ code: OSType, live: Bool) throws {
         video.setSampleBufferDelegate(nil,queue: nil)
         preview?.flush()
-        if let reason = LRSetVideoOutput(video,code,!live) { throw CameraFailure(reason) }
+        if let reason = LRSetVideoOutput(video,code,true) {
+            LogStore.shared.error(reason)
+            throw CameraFailure("Cannot configure the video stream.")
+        }
         if let c = video.connection(with: .video) {
             if c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = .off }
             if c.isCameraIntrinsicMatrixDeliverySupported { c.isCameraIntrinsicMatrixDeliveryEnabled = live }
@@ -520,11 +590,7 @@ extension CameraEngine {
         settings.photoQualityPrioritization = .speed
         settings.maxPhotoDimensions = CMVideoDimensions(width: 4032,height: 3024)
         defer { receiver = nil }
-        return try await withCheckedThrowingContinuation { continuation in
-            let delivery = PhotoReceiver(shot,continuation)
-            receiver = delivery
-            output.capturePhoto(with: settings,delegate: delivery)
-        }
+        return try await capture(output, settings, shot)
     }
 
     private func watch(_ control: ExposureControl, options: LongSettings) async {
@@ -533,7 +599,7 @@ extension CameraEngine {
                 control.stalled ||
                 CapturePressure.current == .critical {
                 control.end(.interrupted)
-            } else if !options.calibration && options.seconds > 0 &&
+            } else if !options.raw && options.seconds > 0 &&
                         control.progress.elapsed >= Double(options.seconds) {
                 control.end(.stop)
             } else if options.calibration && control.progress.elapsed > 30 {
@@ -551,21 +617,35 @@ extension CameraEngine {
         let peakBytes: UInt64 = options.style == .lightTrails ? 1_180_000_000 : (options.raw ? 620_000_000 : 1_020_000_000)
         guard LRProcessFootprint()+peakBytes <= 1_500_000_000,
               os_proc_available_memory() >= Int(peakBytes)+450_000_000 else { throw CameraFailure("Free memory before starting LONG EXP.") }
-        try apply(controls)
+        try Task.checkCancellation()
         preparingShot = true
         longControl = control
+        // Invalidate companion and dial completions from the previous generation.
+        companion = nil
+        exposureID = nil
+        focusID = nil
+        balanceID = nil
+        pending.removeAll()
+        exposureLog?.cancel()
+        focusLog?.cancel()
         let oldHDR = d.automaticallyAdjustsVideoHDREnabled
         let oldHDRValue = d.isVideoHDREnabled
         let oldStabilization = video.connection(with: .video)?.preferredVideoStabilizationMode
         let oldIntrinsics = video.connection(with: .video)?.isCameraIntrinsicMatrixDeliveryEnabled ?? false
-        var restoreSeconds: Double?
+        let originalSeconds = d.exposureDuration.seconds
+        let restoreSeconds = controls.iso != nil && controls.shutter == nil ? originalSeconds : nil
         let oldBoost = d.automaticallyEnablesLowLightBoostWhenAvailable
         let oldFocus = d.isSmoothAutoFocusEnabled
         defer {
+            control.end(.interrupted)
+            video.setSampleBufferDelegate(nil,queue: nil)
+            receiver = nil
             preparingShot = false
             longControl = nil
             pending.removeAll()
             exposureID = nil
+            focusID = nil
+            balanceID = nil
             applied = nil
             do {
                 try videoCode(video,StreamCode.full,live: false)
@@ -583,7 +663,12 @@ extension CameraEngine {
                 d.unlockForConfiguration()
                 if !session.isInterrupted {
                     // Restore the metered companion, not the 1s Bulb shutter.
-                    try apply(controls,restoreSeconds: restoreSeconds)
+                    // LRSetExposure restores both frame-duration bounds in safe
+                    // order, including a transition from 1 fps to 30 fps AE.
+                    try configureControls(controls,restoreSeconds: restoreSeconds)
+                    pending.removeAll()
+                    exposureID = nil
+                    nextMeter = ContinuousClock.now.advanced(by: .milliseconds(100))
                 } else { stopAfterShot = true }
             } catch {
                 LogStore.shared.error("Restore exposure \(error.localizedDescription)")
@@ -591,67 +676,68 @@ extension CameraEngine {
             }
             if stopAfterShot { stop() }
         }
-        try await waitForLock()
         guard control.exit == .running else { return nil }
-        guard let reading = read(), let range = d.activeFormat.videoSupportedFrameRateRanges.first(where: {
-            $0.maxFrameRate >= 30
-        }), let code = StreamCode.priority.first(where: video.availableVideoPixelFormatTypes.contains) else {
-            throw CameraFailure("No compatible Format 54 video stream.")
-        }
-        if controls.iso != nil && controls.shutter == nil {
-            restoreSeconds = reading.seconds
-        }
+        guard let reading = read(meter: false), let range = d.activeFormat.videoSupportedFrameRateRanges.first(where: {
+            $0.maxFrameRate >= 30 && $0.minFrameRate <= 1
+        }) else { throw CameraFailure("The camera stream is unavailable.") }
+        let code = options.raw ? plan.lens.bayer.rawValue :
+            StreamCode.priority.first(where: video.availableVideoPixelFormatTypes.contains)
+        guard let code else { throw CameraFailure("No compatible video stream.") }
         let pace = options.pacing(fixed ?? reading,controls: controls,lens: plan.lens,
                                   minimumFPS: Int(ceil(range.minFrameRate)),
-                                  thermalLimit: CapturePressure.current == .fair && options.longRun ? 10 : 30)
-        try videoCode(video,options.raw ? StreamCode.full : code,live: true)
+                                  thermalLimit: CapturePressure.current == .fair && options.longRun ? 15 : 30)
         try manualLock(d,pace,plan.lens)
-        try await waitForLock()
+        if options.raw { video.setSampleBufferDelegate(nil,queue: nil) }
+        else { try videoCode(video,code,live: true) }
+        let latency = try await settle(raw: options.raw, control: control)
+        control.configure(code: code, latency: latency, fps: pace.fps)
         guard control.exit == .running else { return nil }
-        guard let locked = read(), locked.seconds.isFinite, locked.seconds > 0, locked.iso.isFinite else {
-            throw CameraFailure("The camera was interrupted before exposure lock.")
-        }
+        guard var locked = read(meter: false) else { throw CameraFailure("Camera connection interrupted.") }
+        // A tardy callback must not label a 1 s RAW request with a stale
+        // preview duration or mis-key a pre-metered dark calibration.
+        locked.iso = pace.iso
+        locked.seconds = pace.seconds
         let shot = Shot(plan: plan,orientation: orientation,reading: locked,location: location,date: Date())
         let motion = MotionEngine()
-        let run = LongRun(shot: shot,options: options,fps: pace.fps,code: options.raw ? plan.lens.bayer.rawValue : code,
+        let run = LongRun(shot: shot,options: options,fps: pace.fps,code: code,
                           bucket: ProcessInfo.processInfo.thermalState.rawValue,surface: surface,control: control,ring: motion.ring)
         LogStore.shared.notice("LONG EXP \(options.style.title) \(run.key) \(FourCC(run.code).fourCC) \(pace.fps)fps")
         let gpu = try autoreleasepool { try MetalComputeEngine(run) }
         guard control.exit == .running else { return nil }
         if !options.tripod && !options.calibration { await motion.start() }
-        let delivery = StreamReceiver(fps: pace.fps,clock: session.synchronizationClock)
-        control.begin { [continuation = delivery.continuation] in continuation.finish() }
+        let delivery = StreamReceiver(clock: session.synchronizationClock, control: control, gpu: gpu)
+        control.begin()
         let monitor = Task { await self.watch(control,options: options) }
         defer { monitor.cancel() }
         do {
-            if options.raw {
-                while control.exit == .running {
-                    if !options.calibration && options.seconds > 0 && control.progress.count > 0 &&
-                        control.progress.elapsed + locked.seconds > Double(options.seconds) {
-                        control.end(.stop)
-                        break
+            try await withTaskCancellationHandler {
+                if options.raw {
+                    while control.exit == .running {
+                        let still = try await lockedRAW(shot)
+                        if control.exit == .running || control.exit == .stop { try await gpu.consume(still: still) }
+                        if !options.calibration && options.seconds > 0 && control.progress.count >= options.seconds {
+                            control.end(.stop)
+                        }
+                        if CapturePressure.current == .serious { try await Task.sleep(for: .milliseconds(250)) }
                     }
-                    let still = try await lockedRAW(shot)
-                    if control.exit == .running || control.exit == .stop { try await gpu.consume(still: still) }
-                    if CapturePressure.current == .serious { try await Task.sleep(for: .milliseconds(250)) }
+                } else {
+                    video.setSampleBufferDelegate(delivery,queue: frames)
+                    while control.exit == .running { try await Task.sleep(for: .milliseconds(15)) }
                 }
-            } else {
-                video.setSampleBufferDelegate(delivery,queue: frames)
-                for await input in delivery.stream {
-                    guard control.exit == .running else { break }
-                    try await gpu.consume(video: input)
-                }
-            }
+            } onCancel: { control.end(.interrupted) }
         } catch {
             control.end(.interrupted)
-            video.setSampleBufferDelegate(nil,queue: nil)
+            await detach(video)
             await motion.stop()
-            // Drain any outstanding snapshot even when mapping/encoding fails.
             await gpu.abort()
             throw error
         }
-        video.setSampleBufferDelegate(nil,queue: nil)
+        await detach(video)
         await motion.stop()
+        if let failure = delivery.failure {
+            await gpu.abort()
+            throw failure
+        }
         return try await gpu.finish()
     }
 }
@@ -668,13 +754,13 @@ extension CameraEngine {
     func probeStill(iso: Double, shutter: Double) async throws -> CapturedStill {
         guard let d = camera, let current else { throw CameraFailure("Reopen Diagnostics.") }
         try manualLock(d,LongPace(fps: shutter > 0.033 ? 1 : 30,seconds: shutter,iso: iso),current)
-        try await waitForLock()
+        try await settle(raw: shutter > 0.033)
         guard let reading = read() else { throw CameraFailure("Camera interrupted.") }
         return try await lockedRAW(Shot(plan: CapturePlan(lens: current),orientation: 1,
                                          reading: reading,location: nil,date: Date()))
     }
 
-    func measureStream(fps: Int, seconds: Double, pan: Bool) async throws -> [String:String] {
+    func measureStream(fps: Int, seconds: Double, pan: Bool, saveFit: Bool = true) async throws -> [String:String] {
         guard let d = camera, let video = streamOutput, let current,
               let code = StreamCode.priority.first(where: video.availableVideoPixelFormatTypes.contains) else {
             throw CameraFailure("Format 54 unavailable.")
@@ -685,30 +771,28 @@ extension CameraEngine {
         let meter = read() ?? Reading()
         let duration = pan ? 0.002 : LongPace.exposure(fps)
         try manualLock(d,LongPace(fps: fps,seconds: duration,iso: meter.iso*meter.seconds/duration),current)
-        try await waitForLock()
+        try await settle(raw: false)
         if pan { await motion.start() }
-        let receiver = StreamReceiver(fps: fps,clock: session.synchronizationClock)
-        let deadline = Task {
-            try? await Task.sleep(for: .seconds(seconds))
-            receiver.continuation.finish()
-        }
-        defer { deadline.cancel() }
-        var trace = ReadoutTrace()
-        var count = 0
+        let control = ExposureControl()
+        let receiver = StreamReceiver(clock: session.synchronizationClock,control: control,ring: pan ? motion.ring : nil)
         video.setSampleBufferDelegate(receiver,queue: frames)
-        for await sample in receiver.stream {
-            if CapturePressure.current == .critical { break }
-            count += 1
-            if pan { trace.add(sample,gyro: motion.ring.drain()) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+        while ContinuousClock.now < deadline && !Task.isCancelled && CapturePressure.current != .critical {
+            try? await Task.sleep(for: .milliseconds(50))
         }
+        control.end(.stop)
+        await detach(video)
         await motion.stop()
         try Task.checkCancellation()
+        let count = receiver.received
         guard count > 0, CapturePressure.current != .critical else {
             throw CameraFailure("The probe stream stopped before completing this pass.")
         }
-        let result = pan ? trace.fit(current,shutter: d.exposureDuration.seconds) :
+        var result = pan ? receiver.trace.fit(current,shutter: d.exposureDuration.seconds, save: saveFit) :
             ["probe":"2","fps":String(fps),"format":FourCC(code).fourCC,"received":String(count),
                 "seconds":String(seconds),"lockedShutter":String(d.exposureDuration.seconds)]
+        result["dropped"] = String(control.metrics.dropped)
+        result["outOfBuffers"] = String(control.metrics.outOfBuffers)
         return result
     }
 }

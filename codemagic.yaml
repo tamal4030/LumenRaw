@@ -66,8 +66,11 @@ workflows:
           plutil -lint "$app/Info.plist"
           [[ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" == com.lumenraw.app ]]
           [[ "$(plutil -extract MinimumOSVersion raw "$app/Info.plist")" == 27.0 ]]
-          [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" == 2.0.0 ]]
-          [[ "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" == 6 ]]
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" == 2.0.1 ]]
+          [[ "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" == 7 ]]
+          [[ "$(plutil -extract UIFileSharingEnabled raw "$app/Info.plist")" == true ]]
+          [[ "$(plutil -extract LSSupportsOpeningDocumentsInPlace raw "$app/Info.plist")" == true ]]
+          [[ ! -e "$app/Tools" && ! -e "$app/usb_test.ps1" ]]
           [[ -x "$app/LumenRaw" && -f "$app/Assets.car" && -s "$app/default.metallib" ]]
           [[ ! -e "$app/embedded.mobileprovision" && ! -e "$app/_CodeSignature" ]]
           xcrun lipo "$app/LumenRaw" -verify_arch arm64

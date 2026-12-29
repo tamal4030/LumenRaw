@@ -115,7 +115,8 @@ struct FinderView: View {
                                         loupePeak: model.peaking.visible(model.plan.lens, adjusting: model.trimming),
                                         scope: model.scope, ratio: model.plan.ratio)
             ZStack {
-                MetalFinder(model: model, flags: flags, enabled: model.active && (!model.busy || model.recording) && model.panel == nil)
+                MetalFinder(model: model, flags: flags, enabled: !model.usbRunning && model.active && (!model.busy || model.recording) && model.panel == nil)
+                    .transaction { $0.animation = nil }
                 Guides(ratio: model.plan.ratio, grid: model.grid).allowsHitTesting(false)
                 if model.level { Horizon(sensors: model.sensors).allowsHitTesting(false) }
                 if let sensor = model.reticle {
@@ -125,26 +126,10 @@ struct FinderView: View {
                         .position(x: size.width * point.x, y: size.height * point.y)
                 }
                 if model.recording {
-                    VStack(spacing: 5) {
-                        HStack(spacing: 8) {
-                            Circle().fill(.red).frame(width: 7,height: 7)
-                            Text(String(format: "%.1fs",model.elapsed))
-                            if model.calibrating {
-                                Text("Dark master")
-                            } else if model.long.seconds > 0 {
-                                Text(String(format: "%.1fs left",max(0,Double(model.long.seconds)-model.elapsed)))
-                            }
-                            Text("\(model.frameCount) frames")
-                        }
-                        if !model.long.tripod && !model.calibrating {
-                            let amount = min(1,model.motionRMS/0.08)
-                            ProgressView(value: 1-amount).tint(amount < 0.4 ? .green : .orange).frame(width: 108)
-                            Text(amount < 0.4 ? "Steady" : "Hold still")
-                        }
-                    }
-                    .font(.caption.monospacedDigit().bold()).padding(.horizontal,14).padding(.vertical,9)
-                    .background(.black.opacity(0.65),in: .rect(cornerRadius: 18))
-                    .padding(.top,14).frame(maxHeight: .infinity,alignment: .top).allowsHitTesting(false)
+                    RecordingHUD(model: model)
+                        .padding(.top, 12).frame(maxHeight: .infinity, alignment: .top).allowsHitTesting(false)
+                } else if model.longMode && model.long.raw && model.suggestDark && !model.locked {
+                    DarkSuggestion(model: model).frame(maxHeight: .infinity, alignment: .top)
                 }
                 if model.remaining > 0 {
                     Text("\(model.remaining)").font(.system(size: 82, weight: .semibold, design: .rounded))
@@ -172,8 +157,8 @@ struct FinderView: View {
                 .font(.caption.bold()).padding(.bottom, size.width > size.height && model.dial != nil ? 102 : 12).allowsHitTesting(false)
             }
             .overlay(alignment: .topLeading) {
-                if model.scope != .off {
-                    Histogram(bins: model.histogram, mode: model.scope)
+                if model.scope != .off && !model.recording && !(model.longMode && model.long.raw && model.suggestDark) {
+                    LiveHistogram(live: model.live, mode: model.scope)
                         .frame(width: 122, height: 58).padding(7)
                         .background(.black.opacity(0.53), in: .rect(cornerRadius: 12)).padding(12)
                         .allowsHitTesting(false)
@@ -263,5 +248,37 @@ struct Histogram: View {
             }
         }
         .accessibilityLabel("\(mode.rawValue) histogram")
+    }
+}
+
+private struct LiveHistogram: View {
+    let live: LiveReadings
+    let mode: ScopeMode
+    var body: some View { Histogram(bins: live.histogram, mode: mode) }
+}
+
+private struct RecordingHUD: View {
+    let model: CameraModel
+    var body: some View {
+        let live = model.live
+        let locking = model.long.style == .lightTrails && live.frameCount < 15
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Circle().fill(.red).frame(width: 8, height: 8)
+                if locking {
+                    Text("Locking scene…").transition(.opacity)
+                } else {
+                    Text(String(format: "%.1fs", live.elapsed))
+                    Text("\(live.frameCount) frames").foregroundStyle(.secondary)
+                }
+            }.animation(.easeOut(duration: 0.18), value: locking)
+            if !model.long.tripod && !model.calibrating && !locking {
+                let amount = min(1, live.motionRMS / 0.08)
+                ProgressView(value: 1 - amount).tint(amount < 0.4 ? .green : .orange).frame(width: 108)
+                    .accessibilityLabel("Stability")
+            }
+        }
+        .font(.caption.monospacedDigit().bold()).padding(.horizontal, 16).padding(.vertical, 8)
+        .background(.black.opacity(0.7), in: Capsule())
     }
 }

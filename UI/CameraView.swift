@@ -7,6 +7,7 @@ extension Color {
 }
 
 struct CameraView: View {
+    let usbMode: USBMode?
     @Environment(\.scenePhase) private var phase
     @State private var model = CameraModel()
 
@@ -22,10 +23,10 @@ struct CameraView: View {
             let wide = geo.size.width > geo.size.height
             ZStack(alignment: .top) {
                 if wide {
-                    landscape(width: geo.size.width, height: geo.size.height + geo.safeAreaInsets.bottom)
+                    landscape(width: geo.size.width, height: geo.size.height)
                 } else {
                     VStack(spacing: 0) {
-                        topBar.frame(height: 50)
+                        topBar.frame(height: 52)
                         Spacer(minLength: 0)
                         FinderView(model: model)
                             .aspectRatio(3.0 / 4, contentMode: .fit)
@@ -38,8 +39,8 @@ struct CameraView: View {
                     Color.clear.contentShape(Rectangle()).onTapGesture { toggleDrawer() }
                     CameraDrawer(model: model)
                         .frame(maxWidth: 420, maxHeight: min(380, geo.size.height - 62))
-                        .padding(.horizontal, 10).padding(.top, wide ? 4 : 54)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .padding(.horizontal, 16).padding(.top, wide ? 8 : 56)
+                        .transition(.opacity)
                 }
                 if let message = model.problem {
                     recovery(message)
@@ -57,12 +58,23 @@ struct CameraView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .disabled(model.usbRunning)
+            .overlay(alignment: .top) {
+                if model.usbRunning {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("USB Diagnostics Running…").font(.subheadline.bold())
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .background(.regularMaterial, in: Capsule()).padding(.top, 8)
+                }
+            }
         }
         .foregroundStyle(.white)
         .background { Color.black.ignoresSafeArea() }
         .tint(.cameraYellow)
         .statusBarHidden()
-        .task(id: key) { await model.connect(key.running) }
+        .task(id: key) { await model.connect(key.running, usb: usbMode) }
         .task(id: key.running) { if key.running { await model.sensors.run() } }
         .onChange(of: phase) {
             if phase != .active {
@@ -74,12 +86,11 @@ struct CameraView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { _ in model.interrupt() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in model.interrupt() }
         .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification).receive(on: DispatchQueue.main)) { _ in model.interrupt() }
-        .alert("No matching dark master", isPresented: $model.needsDark) {
-            Button("Lens covered · Calibrate") { model.calibrate() }
-            Button("Shoot without dark") { model.needsDark = false; model.long.useDark = false; model.shutter() }
-            Button("Cancel", role: .cancel) { model.cancelDarkPrompt() }
-        } message: {
-            Text("Cover the lens completely to record five dark frames at this ISO, shutter and thermal state. You can enable or refresh dark correction in Camera tools.")
+        .sheet(isPresented: $model.needsDark, onDismiss: model.closeCalibration) {
+            CalibrationSheet(model: model)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .interactiveDismissDisabled(model.calibrating)
         }
         .alert("Recover long exposure?", isPresented: $model.recovery) {
             Button("Finish and save") { model.recover(true) }
@@ -101,24 +112,24 @@ struct CameraView: View {
     }
 
     private func toggleDrawer() {
-        withAnimation(.snappy(duration: 0.24)) { model.drawer.toggle() }
+        model.drawer.toggle()
     }
 
     private func modes(vertical: Bool) -> some View {
-        let layout = vertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 4))
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         return layout {
             ForEach([true,false], id: \.self) { active in
                 Button { model.selectMode(active) } label: {
                     Text(active ? "LONG EXP" : "PRO")
                         .font(.system(size: vertical ? 10 : 12,weight: .bold)).tracking(0.5)
                         .foregroundStyle(model.longMode == active ? Color.black : .white)
-                        .frame(width: vertical ? 70 : 102,height: vertical ? 30 : 32)
+                        .frame(width: vertical ? 76 : 104,height: 44)
                         .background(model.longMode == active ? Color.cameraYellow : .clear,in: Capsule())
                         .contentShape(Rectangle())
                 }
             }
-        }.padding(3).background(.white.opacity(0.09),in: vertical ? AnyShape(RoundedRectangle(cornerRadius: 18)) : AnyShape(Capsule()))
-            .disabled(model.locked)
+        }.background(.white.opacity(0.09),in: vertical ? AnyShape(RoundedRectangle(cornerRadius: 18)) : AnyShape(Capsule()))
+            .disabled(model.locked && !model.recording)
     }
 
     private var styleMenu: some View {
@@ -131,7 +142,7 @@ struct CameraView: View {
             }
         } label: {
             Text(model.long.style.title).font(.caption.bold()).lineLimit(2).multilineTextAlignment(.center)
-                .padding(.horizontal,8).frame(minHeight: 38).glassEffect()
+                .padding(.horizontal,8).frame(minHeight: 44).glassEffect()
         }
     }
 
@@ -140,7 +151,6 @@ struct CameraView: View {
             ForEach(LongSettings.durations,id: \.self) { s in
                 Button {
                     model.long.seconds = s
-                    model.long.tripod = s == 0 || s >= 30
                 } label: {
                     if s == model.long.seconds { Label(LongSettings.label(s),systemImage: "checkmark") }
                     else { Text(LongSettings.label(s)) }
@@ -148,15 +158,8 @@ struct CameraView: View {
             }
         } label: {
             Text(LongSettings.label(model.long.seconds)).font(.subheadline.bold()).foregroundStyle(Color.cameraYellow)
-                .frame(minWidth: 56,minHeight: 38).glassEffect()
+                .frame(minWidth: 56,minHeight: 44).glassEffect()
         }
-    }
-
-    private var stability: some View {
-        Button { model.long.tripod.toggle() } label: {
-            Image(systemName: model.long.tripod ? "camera.on.rectangle" : "hand.raised")
-                .frame(width: 40,height: 38).glassEffect()
-        }.accessibilityLabel(model.long.tripod ? "Tripod" : "Handheld")
     }
 
     private var modeMenu: some View {
@@ -169,7 +172,7 @@ struct CameraView: View {
             HStack(spacing: 5) {
                 Image(systemName: "camera.aperture")
                 Text(model.plan.high ? "48 MP" : "12 MP")
-            }.padding(.horizontal, 7).frame(height: 38).glassEffect()
+            }.padding(.horizontal, 8).frame(height: 44).glassEffect()
         }
         .accessibilityLabel(model.plan.high ? "48 megapixel processed" : "Zero Processing 12 megapixel")
     }
@@ -181,7 +184,7 @@ struct CameraView: View {
                 Image(systemName: model.drawer ? "chevron.up" : "chevron.down").font(.caption2)
             }
             .foregroundStyle(model.drawer ? Color.cameraYellow : .white)
-            .frame(width: 62, height: 38).glassEffect()
+            .frame(width: 62, height: 44).glassEffect()
         }.accessibilityLabel("Camera tools")
     }
 
@@ -197,7 +200,7 @@ struct CameraView: View {
         } label: {
             Text(model.plan.format == .raw ? "RAW" : model.plan.format.rawValue)
                 .foregroundStyle(Color.cameraYellow)
-                .frame(minWidth: 74, minHeight: 38).glassEffect()
+                .frame(minWidth: 74, minHeight: 44).glassEffect()
         }
         .accessibilityLabel(model.plan.formatLabel)
     }
@@ -239,11 +242,7 @@ struct CameraView: View {
             ZStack {
                 Circle().stroke(.white, lineWidth: 3).frame(width: 76, height: 76)
                 if model.recording {
-                    let duration = Double(model.long.seconds)
-                    let timed = duration > 0 ? min(1,model.elapsed/duration) : model.elapsed.truncatingRemainder(dividingBy: 60)/60
-                    let progress = model.calibrating ? Double(model.frameCount)/5 : timed
-                    Circle().trim(from: 0,to: progress).stroke(Color.cameraYellow,style: StrokeStyle(lineWidth: 5,lineCap: .round))
-                        .rotationEffect(.degrees(-90)).frame(width: 76,height: 76)
+                    ProgressRing(live: model.live, seconds: model.long.seconds, calibration: model.calibrating)
                     RoundedRectangle(cornerRadius: 7).fill(.red).frame(width: 29,height: 29)
                 } else if model.busy {
                     ProgressView().tint(.cameraYellow)
@@ -268,85 +267,74 @@ struct CameraView: View {
                     Text(lens == .wide ? "1×" : "0.5×")
                         .font(.subheadline.weight(.semibold)).monospacedDigit()
                         .foregroundStyle(selected ? Color.cameraYellow : Color.white)
-                        .frame(width: 60, height: 38)
+                        .frame(width: 60, height: 44)
                         .background(.white.opacity(selected ? 0.16 : 0), in: Capsule())
                 }.accessibilityLabel(lens.title)
             }
         }
-        .padding(3).glassEffect()
+        .glassEffect()
     }
 
     private func landscape(width: CGFloat, height: CGFloat) -> some View {
-        let gate = height * 4 / 3
-        let margin = (width - gate - 230) / 2
-        return ZStack(alignment: .topLeading) {
-            FinderView(model: model)
-                .frame(width: gate, height: height)
-                .overlay(alignment: .bottomTrailing) {
-                    if let dial = model.dial {
-                        PrecisionDial(model: model, dial: dial).id(dial)
-                            .frame(width: min(350, gate - 60), height: 76)
-                            .background(.black.opacity(0.7), in: .rect(cornerRadius: 19))
-                            .overlay(RoundedRectangle(cornerRadius: 19).stroke(.white.opacity(0.2)))
-                            .padding(.trailing, max(12, -margin + 12)).padding(.bottom, 18)
-                            .disabled(model.locked)
-                    }
-                }
-                .offset(x: 80 + margin)
-            HStack(spacing: 0) {
-                VStack(spacing: model.longMode ? 4 : 9) {
-                    if model.longMode {
-                        styleMenu
-                        durationMenu
-                        stability
-                    } else { modeMenu }
+        let gate = max(1, min((height - 16) * 4 / 3, width - 264))
+        return HStack(spacing: 0) {
+            ZStack {
+                VStack(spacing: 8) {
+                    if model.longMode { styleMenu } else { modeMenu }
                     formatMenu
                     Spacer(minLength: 0)
-                    lenses(vertical: true)
                     tools
-                    Spacer(minLength: 0)
                     thumbnail
                 }
-                .font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.75)
-                .frame(width: 80).disabled(model.locked)
-                Spacer(minLength: 0)
-                HStack(spacing: 6) {
-                    ControlStrip(model: model, vertical: true)
-                        .frame(width: 65).disabled(model.locked)
-                    VStack(spacing: 0) {
-                        if model.recording { cancelButton } else { timerMenu.disabled(model.locked) }
-                        Spacer(minLength: 0)
-                        shutter
+                lenses(vertical: true)
+            }
+            .font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.75)
+            .frame(width: 96).disabled(model.locked)
+            Spacer(minLength: 0)
+            FinderView(model: model)
+                .frame(width: gate, height: gate * 0.75)
+                .overlay(alignment: .bottom) {
+                    if let dial = model.dial {
+                        PrecisionDial(model: model, dial: dial).id(dial)
+                            .frame(maxWidth: 352).background(.black.opacity(0.76), in: .rect(cornerRadius: 16))
+                            .padding(12).disabled(model.locked)
+                    } else {
+                        MeterLine(model: model)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(.black.opacity(0.58), in: Capsule()).padding(.bottom, 8)
+                    }
+                }
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                ControlStrip(model: model, vertical: true)
+                    .frame(width: 64).disabled(model.locked)
+                ZStack {
+                    VStack(spacing: 8) {
+                        if model.recording { cancelButton }
+                        else {
+                            timerMenu.disabled(model.locked)
+                            if model.longMode { durationMenu.disabled(model.locked) }
+                        }
                         Spacer(minLength: 0)
                         modes(vertical: true)
-                        VStack(spacing: 3) {
-                            Text("ISO \(Int(model.reading.iso.rounded()))")
-                            Text(Controls.duration(model.reading.seconds))
-                            Text(model.plan.ratio.rawValue)
-                        }
-                        .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-                        .frame(height: 52)
                     }
-                }.frame(width: 150)
+                    shutter
+                }.frame(width: 80)
             }
-            .padding(.vertical, 18)
         }
-        .frame(width: width, height: height, alignment: .topLeading)
+        .padding(.horizontal, 8).padding(.vertical, 8)
+        .frame(width: width, height: height)
     }
 
     private var topBar: some View {
-        HStack {
-            if model.longMode {
-                styleMenu
-                durationMenu
-                stability
-            } else { modeMenu }
-            Spacer(minLength: 2)
-            tools
-            Spacer()
+        HStack(spacing: 8) {
+            if model.longMode { styleMenu } else { modeMenu }
+            Spacer(minLength: 0)
+            if model.longMode { durationMenu }
             formatMenu
+            tools
         }
-        .font(.subheadline.weight(.semibold)).padding(.horizontal, 12)
+        .font(.subheadline.weight(.semibold)).padding(.horizontal, 16)
         .disabled(model.locked)
     }
 
@@ -356,23 +344,18 @@ struct CameraView: View {
     }
 
     private var controls: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 8) {
             ZStack {
                 if let dial = model.dial {
                     PrecisionDial(model: model, dial: dial).id(dial)
                 } else {
-                    VStack(spacing: 7) {
-                        HStack(spacing: 14) {
-                            Text("ISO \(Int(model.reading.iso.rounded()))")
-                            Text(Controls.duration(model.reading.seconds))
-                            Text("\(Int(model.reading.kelvin.rounded())) K")
-                            Text(model.plan.ratio.rawValue)
-                        }.monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                    VStack(spacing: 8) {
+                        MeterLine(model: model)
                         lenses(vertical: false)
                     }
                 }
             }
-            .frame(height: 76)
+            .frame(height: 84)
             .disabled(model.locked)
             ControlStrip(model: model).disabled(model.locked)
             modes(vertical: false)
@@ -384,8 +367,8 @@ struct CameraView: View {
                 }
                 shutter
             }
-            .padding(.horizontal, 26).frame(height: 88)
-        }.padding(.horizontal, 6)
+            .padding(.horizontal, 24).frame(height: 88)
+        }.padding(.horizontal, 8)
     }
 
     private func recovery(_ message: String) -> some View {
@@ -409,12 +392,12 @@ private struct CameraDrawer: View {
     @Bindable var model: CameraModel
     var body: some View {
         ScrollView {
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 HStack {
                     Text("Camera tools").font(.headline)
                     Spacer()
-                    Button("Close", systemImage: "xmark") { withAnimation(.snappy) { model.drawer = false } }
-                        .labelStyle(.iconOnly).frame(width: 34, height: 34).glassEffect()
+                    Button("Close", systemImage: "xmark") { model.drawer = false }
+                        .labelStyle(.iconOnly).frame(width: 44, height: 44).glassEffect()
                 }
                 Picker("Aspect ratio", selection: $model.plan.ratio) {
                     ForEach(FrameRatio.allCases, id: \.self) { ratio in Text(ratio.rawValue).tag(ratio) }
@@ -422,39 +405,52 @@ private struct CameraDrawer: View {
                 if model.longMode {
                     LongTools(model: model)
                 } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Zero Process Look")
-                        Spacer(minLength: 6)
-                        Picker("Zero Process Look", selection: $model.plan.look) {
-                            ForEach(ZeroProcessLook.allCases, id: \.self) { look in
-                                Text(look.rawValue).tag(look)
-                            }
-                        }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 162)
+                    HStack(spacing: 0) {
+                        Text("Look")
+                        InfoButton(.look)
+                        Spacer(minLength: 8)
+                        Picker("Look", selection: $model.plan.look) {
+                            ForEach(ZeroProcessLook.allCases, id: \.self) { look in Text(look.rawValue).tag(look) }
+                        }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 184)
                             .disabled(!model.plan.rendersBayer)
                     }
-                    Text(model.lookCaption).font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 0) {
+                        Text("Resolution")
+                        InfoButton(.resolution)
+                        Spacer(minLength: 8)
+                        Picker("Resolution", selection: Binding(get: { model.plan.high }, set: { high in
+                            model.plan.high = high
+                            model.plan.constrain()
+                        })) {
+                            Text("12 MP").tag(false)
+                            Text("48 MP").tag(true)
+                        }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 184)
+                            .disabled(model.plan.lens != .wide)
+                    }
                 }
-                }
-                Grid(horizontalSpacing: 10, verticalSpacing: 10) {
+                Grid(horizontalSpacing: 8, verticalSpacing: 8) {
                     GridRow {
                         tool("Grid", "grid", $model.grid)
                         tool("Level", "level", $model.level)
                     }
-                    GridRow {
-                        tool("Zebras", "sun.max", $model.zebras)
-                        Text(model.plan.lens == .wide ? "1× · AF / MF" : "0.5× · Fixed focus").font(.caption).foregroundStyle(.secondary)
-                    }
                 }
-                HStack {
-                    Label("Focus peaking", systemImage: "viewfinder")
+                HStack(spacing: 0) {
+                    Text("Zebras")
+                    InfoButton(.zebras)
+                    Spacer()
+                    Toggle("Zebras", isOn: $model.zebras).labelsHidden()
+                }
+                HStack(spacing: 0) {
+                    Text("Focus peaking")
+                    InfoButton(.peaking)
                     Spacer()
                     Picker("Focus peaking", selection: $model.peaking) {
                         ForEach(Peaking.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
                     }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 180)
                 }
-                HStack {
-                    Label("Histogram", systemImage: "chart.bar.fill")
+                HStack(spacing: 0) {
+                    Text("Histogram")
+                    InfoButton(.histogram)
                     Spacer()
                     Picker("Histogram", selection: $model.scope) {
                         ForEach(ScopeMode.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
@@ -467,12 +463,12 @@ private struct CameraDrawer: View {
                     }
                 }
                 Divider()
-                HStack(spacing: 10) {
-                    destination("Hardware Diagnostics", "waveform.path.ecg", .diagnostics)
-                    destination("Error & Crash Logs", "doc.text", .logs)
+                HStack(spacing: 8) {
+                    destination("Diagnostics", "waveform.path.ecg", .diagnostics)
+                    destination("Logs", "doc.text", .logs)
                 }
             }
-            .font(.subheadline.weight(.medium)).padding(18)
+            .font(.subheadline.weight(.medium)).padding(16)
         }
         .scrollIndicators(.hidden)
         .background(.black.opacity(0.54), in: .rect(cornerRadius: 28))
@@ -501,7 +497,7 @@ private struct CameraDrawer: View {
                 Spacer(minLength: 0)
             }
             .foregroundStyle(on.wrappedValue ? Color.cameraYellow : .white)
-            .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 42)
+            .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 44)
             .background(.white.opacity(0.10), in: .rect(cornerRadius: 15))
         }
         .accessibilityValue(on.wrappedValue ? "On" : "Off")
@@ -511,35 +507,85 @@ private struct CameraDrawer: View {
 private struct LongTools: View {
     @Bindable var model: CameraModel
     var body: some View {
-        VStack(alignment: .leading,spacing: 10) {
-            HStack {
-                Text(model.long.style.title).font(.headline)
+        VStack(alignment: .leading,spacing: 8) {
+            HStack(spacing: 0) {
+                Picker("Style", selection: $model.long.style) {
+                    ForEach(LongExpStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.labelsHidden().pickerStyle(.menu)
+                InfoButton(.style(model.long.style))
                 Spacer()
-                Button("Auto",action: model.resetLongControls)
-                    .buttonStyle(.glass)
+                Text(LongSettings.label(model.long.seconds)).monospacedDigit()
+                InfoButton(.duration)
             }
-            Picker("Stability",selection: $model.long.tripod) {
-                Text("Handheld").tag(false)
-                Text("Tripod").tag(true)
-            }.pickerStyle(.segmented)
+            HStack(spacing: 8) {
+                ForEach([false, true], id: \.self) { tripod in
+                    let selected = tripod == model.long.tripod
+                    Button { model.long.tripod = tripod } label: {
+                        Label(tripod ? "Tripod" : "Handheld", systemImage: tripod ? "camera.on.rectangle" : "hand.raised")
+                            .lineLimit(1).minimumScaleFactor(0.75).frame(maxWidth: .infinity, minHeight: 44)
+                            .foregroundStyle(selected ? Color.black : .white)
+                            .background(selected ? Color.cameraYellow : Color.white.opacity(0.1), in: Capsule())
+                    }
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+                InfoButton(.support)
+            }
             switch model.long.style {
             case .lightTrails:
-                Toggle("Comet · 4s half-life",isOn: $model.long.comet)
-                Text("Keep the camera still for the first 15 frames to set the background.")
+                HStack(spacing: 0) {
+                    Text("Trail Style")
+                    InfoButton(.trail)
+                    Spacer(minLength: 8)
+                    Picker("Trail Style", selection: $model.long.comet) {
+                        Text("Permanent").tag(false)
+                        Text("Comet 4s").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 208)
+                }
             case .motionSmooth:
-                Toggle("Preserve water and foam",isOn: $model.long.water)
-                Toggle("Tukey rejection for crowds",isOn: $model.long.tukey)
+                option("Preserve Water and Foam", $model.long.water, .water)
+                option("Remove Passing Crowds", $model.long.tukey, .crowds)
             case .lowLightBulb:
-                Toggle("1s RAW stacking",isOn: $model.long.preferRAW).disabled(!model.long.tripod)
-                Text(model.long.raw ? "Tripod · 1s Bayer frames" : "Continuous video · 2 fps")
-                Toggle("Keep meteors",isOn: $model.long.meteors)
-                Toggle("Subtract matching dark",isOn: $model.long.useDark)
-                Button("Calibrate with lens covered") {
-                    model.drawer = false
-                    model.long.useDark = true
-                    model.calibrate()
-                }.buttonStyle(.glass)
+                option("Preserve Bright Streaks", $model.long.meteors, .streaks)
+                option("Dark-Frame Noise Cleanup", Binding(get: { model.long.useDark }, set: model.useDark), .dark)
+                Button("Calibrate Dark Frame", action: model.showCalibration).frame(minHeight: 44)
             }
         }
+    }
+
+    private func option(_ title: String, _ value: Binding<Bool>, _ topic: HelpTopic) -> some View {
+        HStack(spacing: 0) {
+            Text(title)
+            InfoButton(topic)
+            Spacer(minLength: 8)
+            Toggle(title, isOn: value).labelsHidden()
+        }
+    }
+}
+
+private struct MeterLine: View {
+    let model: CameraModel
+    var body: some View {
+        let reading = model.live.reading
+        HStack(spacing: 16) {
+            Text("ISO \(Int(reading.iso.rounded()))")
+            Text(Controls.duration(reading.seconds))
+            Text("\(Int(reading.kelvin.rounded())) K")
+            Text("EV \(Controls.bias(reading.offset))")
+            Text(model.plan.ratio.rawValue)
+        }.lineLimit(1).minimumScaleFactor(0.8).monospacedDigit().font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+private struct ProgressRing: View {
+    let live: LiveReadings
+    let seconds: Int
+    let calibration: Bool
+    var body: some View {
+        let duration = Double(seconds)
+        let timed = duration > 0 ? min(1, live.elapsed / duration) : live.elapsed.truncatingRemainder(dividingBy: 60) / 60
+        let progress = calibration ? Double(live.frameCount) / 5 : timed
+        Circle().trim(from: 0, to: progress)
+            .stroke(Color.cameraYellow, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+            .rotationEffect(.degrees(-90)).frame(width: 76, height: 76)
     }
 }

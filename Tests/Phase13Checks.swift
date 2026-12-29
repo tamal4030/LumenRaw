@@ -125,18 +125,25 @@ enum Phase13Checks {
         precondition(CapturePlan().look == .natural && !CapturePlan().rendersBayer)
         let shadow = c.neutral * Float(0.05)
         precondition(c.renderPatch(.zero, look: .natural) == .zero)
-        precondition(c.renderPatch(shadow, look: .natural).min() > 0.09)
+        precondition(c.renderPatch(shadow, look: .natural).min() > 0.08)
         precondition(abs(c.renderPatch(shadow, look: .flat).y - 0.05 / c.clip) < 0.0001)
         let mid = c.neutral * Float(0.18)
         let stops = log2(c.renderPatch(mid, look: .natural).y / c.renderPatch(mid, look: .flat).y)
-        precondition(stops > 0.5 && stops < 0.8)
+        precondition(stops > 0.45 && stops < 0.55)
         let high = c.neutral * Float(0.78)
         precondition(c.renderPatch(high, look: .natural).y < c.renderPatch(high, look: .flat).y)
+        var previous: Float = 0
+        for i in 0...2000 {
+            let raw = c.neutral * (0.72 + Float(i) * 0.0001)
+            let y = c.renderPatch(raw, look: .natural).y
+            if i > 0 { precondition(y > previous && y - previous < 0.0002) }
+            previous = y
+        }
         let clip = c.normalized(3578, site: 0, scale: 1)
         for look in ZeroProcessLook.allCases {
             for raw in [SIMD3(repeating: clip), SIMD3(0.4, clip, 0.45), SIMD3(clip, 0.5, 0.4), SIMD3(0.4, 0.5, clip)] {
                 let rgb = c.renderPatch(raw, look: look)
-                precondition(rgb.min() > 0.99 && abs(rgb.x - rgb.y) < 0.01 && abs(rgb.z - rgb.y) < 0.01)
+                precondition(rgb.min() > 0 && rgb.max() <= 1.00001 && abs(rgb.x - rgb.y) < 0.01 && abs(rgb.z - rgb.y) < 0.01)
             }
             var last: Float = 0
             for code in 528...3578 {

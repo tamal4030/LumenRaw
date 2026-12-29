@@ -71,11 +71,13 @@ struct LogConsoleView: View {
             }
             .confirmationDialog("Delete all logs and crash reports?", isPresented: $confirming, titleVisibility: .visible) {
                 Button("Clear All", role: .destructive) {
-                    do {
-                        try store.clear()
-                        failure = nil
-                        reload()
-                    } catch { failure = error.localizedDescription }
+                    Task {
+                        do {
+                            try await Task.detached(priority: .utility) { [store] in try store.clear() }.value
+                            failure = nil
+                            reload()
+                        } catch { failure = error.localizedDescription }
+                    }
                 }
             }
             .onChange(of: filter) { copied = false }

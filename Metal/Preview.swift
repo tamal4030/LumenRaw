@@ -54,13 +54,11 @@ protocol PreviewInstrument {
 }
 
 private final class FrameResources: @unchecked Sendable {
-    let pixelBuffer: CVPixelBuffer
     let y: CVMetalTexture
     let uv: CVMetalTexture
     let bins: MTLBuffer?
 
-    init(_ buffer: CVPixelBuffer, _ y: CVMetalTexture, _ uv: CVMetalTexture, _ bins: MTLBuffer?) {
-        self.pixelBuffer = buffer
+    init(_ y: CVMetalTexture, _ uv: CVMetalTexture, _ bins: MTLBuffer?) {
         self.y = y
         self.uv = uv
         self.bins = bins
@@ -74,24 +72,27 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
     private let scope: MTLComputePipelineState
     private let cache: CVMetalTextureCache
     private let slots = DispatchSemaphore(value: 3)
+    private let counters: [MTLBuffer]
     private var frame = 0
     private var lastPeaking = false
 
     init(surface: PreviewSurface) throws {
         var textureCache: CVMetalTextureCache?
-        guard let device = MTLCreateSystemDefaultDevice(), device.supportsFamily(.apple8),
-              let queue = device.makeCommandQueue(), let library = device.makeDefaultLibrary(),
-              let histogram = library.makeFunction(name: "liveHistogram"),
+        let states = try PipelineCache.shared()
+        let device = states.device
+        guard device.supportsFamily(.apple8), let queue = device.makeCommandQueue(),
               CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache) == kCVReturnSuccess,
-              let textureCache else { throw CameraFailure("Apple8 Metal preview unavailable.") }
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "viewVertex")
-        descriptor.fragmentFunction = library.makeFunction(name: "viewPixel")
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+              let textureCache else { throw CameraFailure("Metal preview unavailable.") }
         self.surface = surface
         self.queue = queue
-        pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
-        scope = try device.makeComputePipelineState(function: histogram)
+        pipeline = states.finder
+        scope = try states.pipeline("liveHistogram")
+        counters = try (0..<3).map { _ in
+            guard let buffer = device.makeBuffer(length: 4096, options: .storageModeShared) else {
+                throw CameraFailure("Cannot allocate the live histogram.")
+            }
+            return buffer
+        }
         cache = textureCache
         super.init()
     }
@@ -127,11 +128,12 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
                 lastPeaking = flags.peak
                 LogStore.shared.notice("Viewfinder focus peaking \(flags.peak ? "on" : "off")")
             }
-            frame = (frame + 1) % 3
+            frame = (frame + 1) % 9
             var bins: MTLBuffer?
-            if flags.scope != .off, frame == 0,
-               let counts = queue.device.makeBuffer(length: 4096, options: .storageModeShared),
+            if flags.scope != .off, frame.isMultiple(of: 3),
                let compute = cmd.makeComputeCommandEncoder() {
+                let counts = counters[frame / 3]
+                memset(counts.contents(), 0, counts.length)
                 let crop = flags.ratio.crop(PixelSize(width: luma.width, height: luma.height))
                 var region = SIMD4<UInt32>(UInt32(crop.x), UInt32(crop.y), UInt32(crop.size.width), UInt32(crop.size.height))
                 compute.setComputePipelineState(scope)
@@ -170,7 +172,7 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
             if let lens = state.magnifier?.nextDrawable(), draw(lens, region: state.region, loupe: true) {
                 cmd.present(lens)
             }
-            let resources = FrameResources(buffer, y, uv, bins)
+            let resources = FrameResources(y, uv, bins)
             cmd.addCompletedHandler { @Sendable [surface, slots, resources] completed in
                 defer { slots.signal() }
                 if completed.status == .completed, let bins = resources.bins {

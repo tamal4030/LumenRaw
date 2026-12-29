@@ -83,11 +83,36 @@ struct SensorSamples {
     }
 
     static func linearStats(_ data: [SIMD4<Float>]) throws -> String {
+        try LinearP3Stats(data).description
+    }
+}
+
+struct LinearP3Stats: Codable, Sendable, CustomStringConvertible {
+    let minimum: [Float]
+    let median: [Float]
+    let maximum: [Float]
+    let samples: Int
+    var peak: Float { maximum.max() ?? 0 }
+
+    init(_ data: [SIMD4<Float>]) throws {
         guard !data.isEmpty else { throw CameraFailure("No linear RGB samples.") }
-        return try ["R", "G", "B"].enumerated().map { index, name in
+        var low = [Float](), mid = [Float](), high = [Float]()
+        for index in 0..<3 {
             let values = data.map { $0[index] }.sorted()
             guard values.allSatisfy(\.isFinite) else { throw CameraFailure("Invalid linear RGB sample.") }
-            return "\(name)=\(values[0])/\(values[values.count / 2])/\(values[values.count - 1])"
+            low.append(values[0])
+            mid.append(values[values.count / 2])
+            high.append(values[values.count - 1])
+        }
+        minimum = low
+        median = mid
+        maximum = high
+        samples = data.count
+    }
+
+    var description: String {
+        ["R", "G", "B"].enumerated().map { i, name in
+            "\(name)=\(minimum[i])/\(median[i])/\(maximum[i])"
         }.joined(separator: " ")
     }
 }

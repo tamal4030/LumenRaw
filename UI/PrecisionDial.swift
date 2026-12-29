@@ -59,7 +59,7 @@ enum Dial: String, CaseIterable {
     }
 
     @MainActor func set(_ value: Double?, _ model: CameraModel) {
-        let reading = model.reading
+        let reading = model.live.reading
         model.adjust { c in
             switch self {
             case .ev: c.ev = value ?? 0
@@ -88,7 +88,7 @@ struct PrecisionDial: View {
         let spacing = self.spacing
         let values = dial.stops(model)
         let manual = dial.value(model.controls)
-        let value = manual ?? dial.measured(model.reading)
+        let value = manual ?? dial.measured(model.live.reading)
         let index = values.indices.min { abs(values[$0] - value) < abs(values[$1] - value) } ?? 0
         VStack(spacing: 0) {
             HStack {
@@ -102,7 +102,7 @@ struct PrecisionDial: View {
                 Spacer()
                 Button(dial == .ev ? "Reset" : "Auto") { dial.set(nil, model) }
                     .font(.caption.bold()).foregroundStyle(manual == nil ? Color.cameraYellow : .white)
-                    .frame(minWidth: 48, minHeight: 32)
+                    .frame(minWidth: 56, minHeight: 40)
                     .glassEffect()
             }
             .padding(.horizontal, 12)
@@ -156,7 +156,7 @@ struct ControlStrip: View {
     let model: CameraModel
     var vertical = false
     var body: some View {
-        let stack = vertical ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: 0))
+        let stack = vertical ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 0))
         stack {
             if model.longMode {
                 Button {
@@ -175,7 +175,7 @@ struct ControlStrip: View {
                 let value = dial.value(model.controls)
                 let active = model.dial == dial || (dial == .ev ? value != 0 : value != nil)
                 Button {
-                    withAnimation(.snappy) { model.dial = model.dial == dial ? nil : dial }
+                    model.dial = model.dial == dial ? nil : dial
                 } label: {
                     VStack(spacing: 4) {
                         Text(fixed ? "FIXED" : dial.rawValue).font(.system(size: 10, weight: .bold))

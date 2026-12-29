@@ -1,0 +1,160 @@
+# Run from Windows PowerShell 5.1 or PowerShell 7 with pymobiledevice3 on PATH.
+[CmdletBinding()]
+param(
+    [ValidateSet('probes','smoke','suite')][string]$Mode = 'suite',
+    [ValidateRange(1,7200)][int]$TimeoutSeconds = 1500,
+    [ValidatePattern('^com\.lumenraw\.[A-Za-z0-9.-]+$')][string]$BundleId
+)
+$ErrorActionPreference = 'Stop'
+$Mode = $Mode.ToLowerInvariant()
+$cli = (Get-Command pymobiledevice3 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$destination = Join-Path (Split-Path $PSScriptRoot -Parent) ('TestResults\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+$null = New-Item -ItemType Directory -Path $destination
+$consoleFile = Join-Path $destination 'console.log'
+$ansi = [char]27 + '\[[0-?]*[ -/]*[@-~]'
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+
+function Invoke-MobileCommand {
+    param([string[]]$Arguments, [int]$Seconds = 120, [switch]$Console)
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $cli
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = $utf8
+    $start.StandardErrorEncoding = $utf8
+    $start.EnvironmentVariables['NO_COLOR'] = '1'
+    $start.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'
+    # Arguments are fixed switches, validated identifiers or literal Windows paths.
+    $start.Arguments = ($Arguments | ForEach-Object {
+        if ($_ -match '["\r\n]') { throw 'Invalid command argument.' }
+        '"' + $_ + '"'
+    }) -join ' '
+    $process = [Diagnostics.Process]::Start($start)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $output = [Text.StringBuilder]::new()
+    $writer = $null
+    try {
+        if ($Console) {
+            $writer = [IO.StreamWriter]::new($consoleFile, $false, $utf8)
+            $writer.AutoFlush = $true
+        }
+        $readers = @($process.StandardOutput, $process.StandardError)
+        $pending = @($readers[0].ReadLineAsync(), $readers[1].ReadLineAsync())
+        while ($null -ne $pending[0] -or $null -ne $pending[1]) {
+            if ($clock.Elapsed.TotalSeconds -gt $Seconds) { throw "Timeout after $Seconds seconds running $($Arguments[0])." }
+            $progress = $false
+            for ($i = 0; $i -lt 2; $i++) {
+                if ($null -eq $pending[$i] -or !$pending[$i].IsCompleted) { continue }
+                $progress = $true
+                $line = $pending[$i].GetAwaiter().GetResult()
+                if ($null -eq $line) { $pending[$i] = $null; continue }
+                $pending[$i] = $readers[$i].ReadLineAsync()
+                $line = $line -replace $ansi, ''
+                if ($Console) {
+                    $writer.WriteLine($line)
+                    Write-Host $line
+                    if ($line -match '\[USB_TEST_START\] run_id=([0-9a-f-]{36})\s') {
+                        $script:startedRun = $Matches[1]
+                    }
+                    if ($line -match '\[USB_TEST_DONE\] run_id=([0-9a-f-]{36}) status=(pass|fail)\b') {
+                        if ($Matches[1] -ne $script:startedRun) { throw 'USB run ID changed during capture.' }
+                        return $Matches[2]
+                    }
+                } else { $null = $output.AppendLine($line) }
+            }
+            if (!$progress) { Start-Sleep -Milliseconds 25 }
+        }
+        if (!$process.WaitForExit(3000)) { throw 'The USB client stopped responding.' }
+        if ($process.ExitCode -ne 0) { throw "pymobiledevice3 failed ($($process.ExitCode)) $output" }
+        if ($Console) { throw 'Console closed before the completion marker.' }
+        return $output.ToString()
+    } finally {
+        if ($writer) { $writer.Dispose() }
+        # Disconnect only the local console reader. Leave the iOS app interactive.
+        if (!$process.HasExited) {
+            if ($PSVersionTable.PSVersion.Major -ge 7) { $process.Kill($true) }
+            else { $process.Kill() }
+        }
+        $process.Dispose()
+    }
+}
+
+function Receive-LumenFile {
+    param([string]$Remote, [string]$Local, [long]$Expected = -1)
+    if (!$script:afcOnly) {
+        try {
+            $null = Invoke-MobileCommand -Arguments @('developer','core-device','read-file','appDataContainer',
+                $Remote,'--identifier',$BundleId,'--output',$Local) -Seconds 180
+            if (!(Test-Path -LiteralPath $Local -PathType Leaf) -or
+                ($Expected -ge 0 -and (Get-Item -LiteralPath $Local).Length -ne $Expected)) { throw 'Incomplete file.' }
+            return
+        } catch {
+            Write-Warning "CoreDevice transfer unavailable. Switching to House Arrest over AFC. $_"
+            $script:afcOnly = $true
+        }
+    }
+    # apps pull uses HouseArrestService.create(..., documents_only=True).
+    $null = Invoke-MobileCommand -Arguments @('apps','pull',$BundleId,('/' + $Remote),$Local,'--documents') -Seconds 180
+    if ($Expected -ge 0 -and (Get-Item -LiteralPath $Local).Length -ne $Expected) { throw "Incomplete file $Remote" }
+}
+
+$script:afcOnly = $false
+$script:startedRun = $null
+$installed = Invoke-MobileCommand -Arguments @('apps','list','--type','User')
+$ids = @([regex]::Matches($installed, '(?i)"(com\.lumenraw\.[A-Za-z0-9.-]+)"\s*:') |
+    ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+if (!$BundleId) {
+    if ($ids.Count -ne 1) { throw "Expected one LumenRaw installation. Found $($ids -join ', '). Specify -BundleId if needed." }
+    $BundleId = $ids[0]
+} elseif ($ids -notcontains $BundleId) { throw "App $BundleId was not found." }
+
+Write-Host "LumenRaw $Mode on $BundleId"
+Write-Host "Local results in $destination"
+$null = Invoke-MobileCommand -Arguments @('mounter','auto-mount') -Seconds 300
+$finished = $null
+try {
+    try {
+        $finished = Invoke-MobileCommand -Arguments @('developer','core-device','launch-application',
+            '--kill-existing',$BundleId,'--console','--',"--usb-$Mode") -Console -Seconds $TimeoutSeconds
+    } catch {
+        if (!$script:startedRun) { throw }
+        Write-Warning "$_ Attempting to recover partial output."
+    }
+    $latest = Join-Path $destination 'latest.json'
+    Receive-LumenFile 'Documents/USBDiagnostics/latest.json' $latest
+    $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $latest | ConvertFrom-Json
+    if ($manifest.runID -ne $script:startedRun -or $manifest.runID -notmatch '^[0-9a-f-]{36}$') {
+        throw 'Refusing to import stale USB results.'
+    }
+    $null = New-Item -ItemType Directory -Path (Join-Path $destination 'images')
+    $failed = @()
+    foreach ($entry in ($manifest.files.PSObject.Properties | Sort-Object { $_.Value })) {
+        $path = $entry.Name
+        if ($path -notmatch '^(report\.json|probes\.json|session\.log|images/[a-z0-9_-]+\.(json|jpg|heic|tiff|dng))$') {
+            throw "Unexpected diagnostics path $path"
+        }
+        $expected = [long]$entry.Value
+        if (!$finished -and $path -eq 'session.log') { $expected = -1 }
+        try {
+            Receive-LumenFile "Documents/USBDiagnostics/$script:startedRun/$path" (Join-Path $destination $path) $expected
+        } catch { $failed += $path; Write-Warning "$_" }
+    }
+    $report = Get-Content -LiteralPath (Join-Path $destination 'report.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($report.runID -ne $script:startedRun) { throw 'Report does not match this launch.' }
+    $report.steps | Select-Object name,status,@{n='Sec';e={[math]::Round($_.seconds,2)}},frames,
+        @{n='Drops';e={$_.capture.dropped}},@{n='Buffers';e={$_.capture.outOfBuffers}},
+        @{n='Peak P3';e={if ($_.linearP3) { [math]::Round(($_.linearP3.maximum | Measure-Object -Maximum).Maximum,4) }}},
+        @{n='Peak MB';e={[math]::Round($_.peakFootprintMB)}} | Format-Table -AutoSize
+    foreach ($path in @('probes.json','report.json','session.log','images')) { Write-Host (Join-Path $destination $path) }
+    foreach ($issue in $report.errors) { Write-Warning $issue }
+    if ($failed.Count) { throw "Incomplete transfers $($failed -join ', ')" }
+    if ($finished -ne 'pass' -or $report.status -ne 'pass') { throw 'Diagnostics incomplete or failed. Review the local report.' }
+} finally {
+    try {
+        $crashes = Join-Path $destination 'crashes'
+        $null = New-Item -ItemType Directory -Path $crashes -Force
+        $null = Invoke-MobileCommand -Arguments @('crash','pull',$crashes,'--match','(?i)^LumenRaw.*')
+    } catch { Write-Warning "Crash log retrieval failed. $_" }
+}

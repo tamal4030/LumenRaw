@@ -66,3 +66,10 @@ NSString *LRSetVideoOutput(AVCaptureVideoDataOutput *output, OSType code, BOOL d
         return [NSString stringWithFormat:@"Video format rejected | %@", exception.reason];
     }
 }
+
+// Keep Darwin's mutable stdout global on the C side of the Swift 6 bridge.
+#include <stdio.h>
+void LRUSBLine(NSString *line) {
+    puts(line.UTF8String);
+    fflush(stdout);
+}

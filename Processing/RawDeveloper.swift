@@ -83,15 +83,12 @@ struct RawDeveloper: StillDeveloping {
     private let color: MTLComputePipelineState
 
     init(_ device: MTLDevice) throws {
-        guard let queue = device.makeCommandQueue(), let library = device.makeDefaultLibrary(),
-              let first = library.makeFunction(name: "directionalGreen"),
-              let second = library.makeFunction(name: "developBayer") else {
-            throw CameraFailure("RAW development shaders are unavailable.")
-        }
+        let cache = try PipelineCache.shared()
+        guard let queue = device.makeCommandQueue() else { throw CameraFailure("Metal is busy.") }
         self.device = device
         self.queue = queue
-        green = try device.makeComputePipelineState(function: first)
-        color = try device.makeComputePipelineState(function: second)
+        green = try cache.pipeline("directionalGreen")
+        color = try cache.pipeline("developBayer")
     }
 
     static func logNative(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot) {
@@ -100,6 +97,10 @@ struct RawDeveloper: StillDeveloping {
     }
 
     func develop(_ still: CapturedStill) throws -> CGImage {
+        try develop(still) { _ in }
+    }
+
+    func develop(_ still: CapturedStill, report: (LinearP3Stats) -> Void) throws -> CGImage {
         let size = PixelSize.gate
         let crop = still.shot.plan.ratio.crop(size)
         func texture(_ format: MTLPixelFormat, _ dimensions: PixelSize) throws -> MTLTexture {
@@ -146,7 +147,8 @@ struct RawDeveloper: StillDeveloping {
             throw CameraFailure(command.error?.localizedDescription ?? "Metal RAW rendering failed.")
         }
         let first = samples.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        let stats = try SensorSamples.linearStats(Array(UnsafeBufferPointer(start: first, count: count)))
+        let stats = try LinearP3Stats(Array(UnsafeBufferPointer(start: first, count: count)))
+        report(stats)
         LogStore.shared.notice("Metal linear P3 before shoulder n=\(count) min/median/max \(stats)")
         // Preserve the encoded 16-bit master, including in TIFF. The first
         // sensor row is the top CGImage row. EXIF supplies camera orientation.

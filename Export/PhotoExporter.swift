@@ -34,6 +34,7 @@ actor PhotoExporter: PhotoExporting {
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
     private var context: CIContext?
     private var developer: RawDeveloper?
+    private(set) var linearP3: LinearP3Stats?
 
     func save(_ still: CapturedStill, into album: PhotoAlbum) async throws -> PixelSize {
         let shot = still.shot
@@ -42,7 +43,18 @@ actor PhotoExporter: PhotoExporting {
         let name = "LumenRaw-\(UUID().uuidString).\(shot.plan.format.rawValue.lowercased())"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
         defer { try? FileManager.default.removeItem(at: url) }
-        let delivered = try autoreleasepool { () throws -> PixelSize in
+        let delivered = try writeStill(still, to: url)
+        let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        LogStore.shared.notice("Encoded \(shot.plan.formatLabel) \(bytes) bytes in \(start.duration(to: .now))")
+        try await album.importFile(url, shot: shot)
+        LogStore.shared.notice("Photo saved in \(start.duration(to: .now))")
+        return delivered
+    }
+
+    func writeStill(_ still: CapturedStill, to url: URL) throws -> PixelSize {
+        let shot = still.shot
+        linearP3 = nil
+        return try autoreleasepool { () throws -> PixelSize in
             if shot.plan.format == .raw {
                 guard still.photo.isRawPhoto, let buffer = still.photo.pixelBuffer,
                       let bytes = still.photo.fileDataRepresentation() else {
@@ -60,11 +72,6 @@ actor PhotoExporter: PhotoExporting {
                 return try render(still, to: url)
             }
         }
-        let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        LogStore.shared.notice("Encoded \(shot.plan.formatLabel) \(bytes) bytes in \(start.duration(to: .now))")
-        try await album.importFile(url, shot: shot)
-        LogStore.shared.notice("Photo saved in \(start.duration(to: .now))")
-        return delivered
     }
 
     private func render(_ still: CapturedStill, to url: URL) throws -> PixelSize {
@@ -133,7 +140,7 @@ actor PhotoExporter: PhotoExporting {
             try WorkBudget.check(delivered)
             if developer == nil { developer = try RawDeveloper(device) }
             guard let developer else { throw CameraFailure("RAW developer unavailable.") }
-            master = try developer.develop(still)
+            master = try developer.develop(still) { linearP3 = $0 }
         }
         return try encode(shot,master: master,delivered: delivered,crop: crop,context: context,
                           metadata: still.photo.metadata,gainMap: gainMap,makerNotes: makerNotes,to: url)
@@ -277,16 +284,16 @@ extension PhotoExporter {
         return false
     }
 
-    // Deliberately synchronous overload. Do not allocate a command buffer until
-    // compilation succeeds, or suspend until every encoder has been ended.
-    private func longPipeline(_ device: MTLDevice) throws -> MTLComputePipelineState {
-        guard let function = device.makeDefaultLibrary()?.makeFunction(name: "long_master") else {
-            throw CameraFailure("Missing long exposure export shader.")
-        }
-        return try device.makeComputePipelineState(function: function)
+    func saveLong(_ image: LongImage, into album: PhotoAlbum) async throws {
+        let shot = image.shot
+        let url = try LongFiles.folder("Exports").appending(path: "\(UUID()).\(shot.plan.format.rawValue.lowercased())")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeLong(image, to: url)
+        try await album.importFile(url,shot: shot)
+        LogStore.shared.notice("Saved \(image.description) \(shot.plan.formatLabel)")
     }
 
-    func saveLong(_ image: LongImage, into album: PhotoAlbum) async throws {
+    func writeLong(_ image: LongImage, to url: URL) async throws {
         let shot = image.shot
         let crop = shot.plan.ratio.crop(.gate)
         let failure = CameraFailure("Cannot render the long exposure.")
@@ -295,7 +302,7 @@ extension PhotoExporter {
               let space = CGColorSpace(name: CGColorSpace.displayP3) else { throw failure }
         try WorkBudget.check(.gate)
         let device = image.buffer.device
-        let pipeline = try longPipeline(device)
+        let pipeline = try PipelineCache.shared().pipeline("long_master")
         guard let queue = device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
               let out = device.makeBuffer(length: crop.size.pixels*8,options: .storageModeShared),
               let e = cmd.makeComputeCommandEncoder() else { throw failure }
@@ -312,8 +319,6 @@ extension PhotoExporter {
             cmd.commit()
         }
         guard complete else { throw failure }
-        let url = try LongFiles.folder("Exports").appending(path: "\(UUID()).\(shot.plan.format.rawValue.lowercased())")
-        defer { try? FileManager.default.removeItem(at: url) }
         try autoreleasepool {
             let data = Data(bytesNoCopy: out.contents(),count: out.length,deallocator: .none)
             let alpha = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
@@ -327,7 +332,5 @@ extension PhotoExporter {
                 try encode(shot,master: master,delivered: .gate,crop: crop,context: ctx,metadata: [:],long: image,to: url)
             }
         }
-        try await album.importFile(url,shot: shot)
-        LogStore.shared.notice("Saved \(image.description) \(shot.plan.formatLabel)")
     }
 }

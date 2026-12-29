@@ -21,7 +21,7 @@ final class ViewfinderSensors: NSObject, CLLocationManagerDelegate {
 
     func run() async {
         guard motion.isDeviceMotionAvailable else { return }
-        motion.deviceMotionUpdateInterval = 1 / 30
+        motion.deviceMotionUpdateInterval = 1 / 15
         motion.startDeviceMotionUpdates()
         defer { motion.stopDeviceMotionUpdates() }
         while !Task.isCancelled {
@@ -37,7 +37,7 @@ final class ViewfinderSensors: NSObject, CLLocationManagerDelegate {
                     roll = nil
                 }
             }
-            try? await Task.sleep(for: .milliseconds(33))
+            try? await Task.sleep(for: .milliseconds(67))
         }
     }
 
