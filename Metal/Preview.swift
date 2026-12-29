@@ -18,14 +18,15 @@ struct OverlaySettings: Sendable {
 /// video queue acquires drawables. No UIKit view is touched on that queue.
 final class PreviewSurface: Sendable {
     struct State: @unchecked Sendable {
-        var layer: CAMetalLayer?
-        var flags = OverlaySettings()
+        let layer: CAMetalLayer?
+        let flags: OverlaySettings
     }
 
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state = OSAllocatedUnfairLock(initialState: State(layer: nil, flags: OverlaySettings()))
     private let bins = OSAllocatedUnfairLock(initialState: [UInt32]())
     func attach(_ layer: CAMetalLayer?, flags: OverlaySettings) {
-        state.withLock { $0 = State(layer: layer, flags: flags) }
+        let next = State(layer: layer, flags: flags)
+        state.withLock { $0 = next }
     }
     func snapshot() -> State { state.withLock { $0 } }
     func publish(_ data: [UInt32]) { bins.withLock { $0 = data } }

@@ -64,7 +64,7 @@ struct CameraView: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .foregroundStyle(.white)
-        .background(.black.ignoresSafeArea())
+        .background { Color.black.ignoresSafeArea() }
         .tint(.cameraYellow)
         .statusBarHidden()
         .task(id: key) { await model.connect(key.running) }

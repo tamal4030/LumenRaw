@@ -2,6 +2,7 @@ import CoreLocation
 import Foundation
 import Photos
 import UIKit
+import UniformTypeIdentifiers
 
 extension Position {
     var location: CLLocation {
@@ -87,7 +88,8 @@ actor PhotoAlbum {
               let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }) else {
             throw CameraFailure("This original is no longer available in Photos.")
         }
-        let ext = (resource.originalFilename as NSString).pathExtension
+        let suffix = ((resource.filename ?? "") as NSString).pathExtension
+        let ext = suffix.isEmpty ? (resource.contentType.preferredFilenameExtension ?? "img") : suffix
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("LumenRaw-\(UUID().uuidString)")
             .appendingPathExtension(ext)
         let options = PHAssetResourceRequestOptions()
