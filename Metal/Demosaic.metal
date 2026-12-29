@@ -10,7 +10,6 @@ struct Calibration {
 
 using Mosaic = texture2d<ushort, access::read>;
 using Green = texture2d<float, access::read>;
-constexpr int2 X(1, 0), Y(0, 1);
 
 inline uint site(int2 p) { return uint((p.x & 1) | ((p.y & 1) << 1)); }
 
@@ -31,6 +30,7 @@ inline float sampleRaw(Mosaic raw, int2 p, constant Calibration& c) {
 // Hamilton–Adams green with second differences and a continuous direction blend.
 kernel void directionalGreen(Mosaic raw [[texture(0)]], texture2d<float, access::write> green [[texture(1)]],
                              constant Calibration& c [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {
+    constexpr int2 X(1, 0), Y(0, 1);
     int2 p = int2(at);
     float center = sampleRaw(raw, p, c);
     if (site(p) == 0 || site(p) == 3) {
@@ -57,6 +57,7 @@ inline float interpolate(Mosaic raw, Green g, int2 p, int2 axis, constant Calibr
 kernel void developBayer(Mosaic raw [[texture(0)]], Green g [[texture(1)]],
                          texture2d<half, access::write> target [[texture(2)]],
                          constant Calibration& c [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {
+    constexpr int2 X(1, 0), Y(0, 1);
     int2 p = int2(at + c.geometry.xy);
     uint channel = site(p) ^ c.geometry.z;
     float center = g.read(uint2(p)).r;
