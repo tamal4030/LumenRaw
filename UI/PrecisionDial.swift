@@ -21,7 +21,7 @@ enum Dial: String, CaseIterable {
         case .iso: Controls.isoStops(model.plan.lens)
         case .kelvin: Array(stride(from: 2500.0, through: 10000, by: 50))
         case .tint: (-150...150).map { Double($0) }
-        case .focus: (0...100).map { Double($0) / 100 }
+        case .focus: (0...200).map { FocusScale.position(Double($0) / 200) }
         }
     }
 
@@ -81,9 +81,11 @@ struct PrecisionDial: View {
     let model: CameraModel
     let dial: Dial
     @State private var anchor: Int?
-    private let spacing: CGFloat = 12
+    @State private var focusAnchor: Double?
+    private var spacing: CGFloat { dial == .focus ? 5 : 12 }
 
     var body: some View {
+        let spacing = self.spacing
         let values = dial.stops(model)
         let manual = dial.value(model.controls)
         let value = manual ?? dial.measured(model.reading)
@@ -91,6 +93,9 @@ struct PrecisionDial: View {
         VStack(spacing: 0) {
             HStack {
                 Text(dial.title).font(.caption.weight(.medium))
+                if dial == .focus {
+                    Text("Near  ·  Far").font(.caption2).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Text(dial.text(value)).monospacedDigit().fontWeight(.semibold)
                     .foregroundStyle(manual == nil ? Color.white : .cameraYellow)
@@ -115,6 +120,13 @@ struct PrecisionDial: View {
             .mask(LinearGradient(colors: [.clear, .black, .black, .black, .clear], startPoint: .leading, endPoint: .trailing))
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                if dial == .focus {
+                    model.beginTrim()
+                    let start = focusAnchor ?? FocusScale.coordinate(value)
+                    focusAnchor = start
+                    dial.set(FocusScale.position(start - Double(drag.translation.width) / 1000), model)
+                    return
+                }
                 let start = anchor ?? index
                 anchor = start
                 let distance = Double(drag.translation.width / spacing)
@@ -122,7 +134,12 @@ struct PrecisionDial: View {
                 let bound = Double(values.count)
                 let delta = Int(distance.bounded(-bound...bound).rounded())
                 dial.set(values[min(values.count - 1, max(0, start - delta))], model)
-            }.onEnded { _ in anchor = nil })
+            }.onEnded { _ in
+                anchor = nil
+                focusAnchor = nil
+                if dial == .focus { model.endTrim() }
+            })
+            .onDisappear { if dial == .focus { model.endTrim(immediate: true) } }
             .accessibilityElement()
             .accessibilityLabel(dial.title)
             .accessibilityValue(dial.text(value))
@@ -137,11 +154,13 @@ struct PrecisionDial: View {
 
 struct ControlStrip: View {
     let model: CameraModel
+    var vertical = false
     var body: some View {
-        HStack(spacing: 0) {
+        let stack = vertical ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: 0))
+        stack {
             ForEach(Dial.allCases, id: \.self) { dial in
                 let fixed = dial == .focus && model.plan.lens == .ultraWide
-                let disabled = fixed || (dial == .ev && !model.controls.autoExposure)
+                let disabled = fixed || (dial == .ev && model.controls.iso != nil && model.controls.shutter != nil)
                 let value = dial.value(model.controls)
                 let active = model.dial == dial || (dial == .ev ? value != 0 : value != nil)
                 Button {
@@ -156,6 +175,7 @@ struct ControlStrip: View {
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(active ? Color.cameraYellow : .white)
                     .opacity(disabled ? 0.45 : 1)
+                    .background(.white.opacity(vertical ? (active ? 0.17 : 0.08) : 0), in: Capsule())
                     .contentShape(Rectangle())
                 }
                 .disabled(disabled)

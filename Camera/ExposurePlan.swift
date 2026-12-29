@@ -22,18 +22,22 @@ struct ExposurePlan {
         let gain = liveISO.isFinite && liveISO > 0 ? liveISO : Double(minISO)
         let requestedSeconds = controls.shutter ?? time * correction
         let requestedISO = controls.iso ?? gain * correction
-        let limit = controls.shutter == nil ? min(longest, max(Self.preview, minSeconds)) : longest
+        // Only full AE is constrained to the preview cadence. A pinned ISO
+        // may need several stops more light than 1/30 s can provide.
+        let limit = controls.autoExposure ? min(longest, max(Self.preview, minSeconds)) : longest
         seconds = (requestedSeconds.isFinite && requestedSeconds > 0 ? requestedSeconds : time)
             .bounded(minSeconds...limit)
         let value = requestedISO.isFinite && requestedISO > 0 ? requestedISO : gain
         iso = min(maxISO, max(minISO, Float(value)))
-        frameSeconds = max(Self.preview, seconds)
+        frameSeconds = controls.autoExposure ? Self.preview : max(Self.preview, seconds)
     }
 
     // On formats without hardware priority, let the meter adjust the unpinned
     // control. A dead band and a bounded step prevent oscillation at 10 Hz.
-    static func correction(offset: Float) -> Double? {
-        guard offset.isFinite, abs(offset) > 0.15 else { return nil }
-        return exp2((-Double(offset) * 0.6).bounded(-1...1))
+    static func correction(offset: Float, ev: Double = 0) -> Double? {
+        // Hardware bias is zero in custom mode. Apply the user target once.
+        let error = ev - Double(offset)
+        guard error.isFinite, abs(error) > 0.10 else { return nil }
+        return exp2((error * 0.6).bounded(-1...1))
     }
 }

@@ -16,6 +16,7 @@ enum LosslessPrefix {
         func word() throws -> Int { try byte() * 256 + byte() }
         guard try word() == 0xffd8 else { throw Failure.unsupported }
         var precision = 0, components = 0
+        var order: [Int] = []
         var tables: [Int: [Int: Int]] = [:]
         while cursor < bytes.count {
             let marker = try word()
@@ -31,7 +32,7 @@ enum LosslessPrefix {
                 guard (2...16).contains(precision), [1, 2, 4].contains(components),
                       width * components >= 16 else { throw Failure.unsupported }
                 for _ in 0..<components {
-                    _ = try byte()
+                    order.append(try byte())
                     guard try byte() == 0x11 else { throw Failure.unsupported }
                     _ = try byte()
                 }
@@ -54,8 +55,10 @@ enum LosslessPrefix {
             case 0xffda:
                 guard components > 0, try byte() == components else { throw Failure.unsupported }
                 var lookup: [[Int: Int]] = []
-                for _ in 0..<components {
-                    _ = try byte()
+                // A reordered scan cannot be compared directly to CFA words.
+                guard order.count == components else { throw Failure.unsupported }
+                for component in order {
+                    guard try byte() == component else { throw Failure.unsupported }
                     guard let table = tables[try byte() >> 4] else { throw Failure.unsupported }
                     lookup.append(table)
                 }

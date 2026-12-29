@@ -4,12 +4,14 @@ NSString *LRSetExposure(AVCaptureDevice *device, BOOL automatic,
                         CMTime duration, float iso, CMTime frame, float bias, BOOL setBias,
                         void (^completion)(CMTime)) {
     @try {
-        CMTime preview = CMTimeMake(1, 30);
         // Widen before lengthening the shutter. Narrow only after switching
         // back to a shorter shutter or continuous AE. AVFoundation can
         // change both bounds itself during a custom mode transition.
         if (CMTimeCompare(device.activeVideoMaxFrameDuration, frame) < 0) {
             device.activeVideoMaxFrameDuration = frame;
+        }
+        if (CMTimeCompare(device.activeVideoMinFrameDuration, frame) > 0) {
+            device.activeVideoMinFrameDuration = frame;
         }
         if (automatic) {
             if (device.exposureMode != AVCaptureExposureModeContinuousAutoExposure) {
@@ -18,8 +20,12 @@ NSString *LRSetExposure(AVCaptureDevice *device, BOOL automatic,
         } else {
             [device setExposureModeCustomWithDuration:duration ISO:iso completionHandler:completion];
         }
-        if (CMTimeCompare(device.activeVideoMinFrameDuration, preview) != 0) {
-            device.activeVideoMinFrameDuration = preview;
+        // Re-read after mode changes. Keep min <= max at every setter.
+        if (CMTimeCompare(device.activeVideoMaxFrameDuration, frame) < 0) {
+            device.activeVideoMaxFrameDuration = frame;
+        }
+        if (CMTimeCompare(device.activeVideoMinFrameDuration, frame) != 0) {
+            device.activeVideoMinFrameDuration = frame;
         }
         if (CMTimeCompare(device.activeVideoMaxFrameDuration, frame) != 0) {
             device.activeVideoMaxFrameDuration = frame;

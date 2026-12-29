@@ -66,6 +66,12 @@ struct CapturePlan: Equatable, Sendable {
     var format = OutputKind.raw
     var dimensions: PixelSize { high ? .high : .gate }
     var formats: [OutputKind] { OutputKind.allCases.filter { !high || $0 != .raw } }
+    func deliveryNotice(_ delivered: PixelSize) -> String? {
+        guard high, delivered.pixels < dimensions.pixels else { return nil }
+        if delivered.photoClass == "12MP" { return "Saved 12 MP · Hardware binned" }
+        return "Saved \(delivered.label) · Reduced resolution"
+    }
+
     mutating func constrain() {
         if lens != .wide { high = false }
         if !formats.contains(format) { format = .heic }
@@ -92,6 +98,7 @@ struct Controls: Equatable, Sendable {
     var kelvin: Double?
     var tint = 0.0
     var focus: Double?
+    var hold = false
     var autoExposure: Bool { shutter == nil && iso == nil }
 
     mutating func constrain(_ lens: RearLens) {
@@ -101,6 +108,7 @@ struct Controls: Equatable, Sendable {
         kelvin = kelvin?.bounded(2500...10000)
         tint = kelvin == nil ? 0 : tint.bounded(-150...150)
         focus = lens == .wide ? focus?.bounded(0...1) : nil
+        if lens != .wide || focus != nil || !autoExposure { hold = false }
     }
 
     static func gain(_ value: Float, maximum: Float) -> Float {
@@ -149,4 +157,64 @@ struct Shot: Sendable {
     let reading: Reading
     let location: Position?
     let date: Date
+}
+
+enum Peaking: String, CaseIterable, Sendable {
+    case off = "Off", auto = "Auto", on = "On"
+
+    func visible(_ lens: RearLens, adjusting: Bool) -> Bool {
+        lens == .wide && (self == .on || (self == .auto && adjusting))
+    }
+}
+
+enum FocusScale {
+    // The slope falls smoothly toward the far end. Use the inverse to anchor
+    // a drag at the measured lens position without snapping to a tick.
+    static func position(_ t: Double) -> Double {
+        let u = t.bounded(0...1)
+        return u * (1.82 - 0.82 * u)
+    }
+
+    static func coordinate(_ position: Double) -> Double {
+        let p = position.bounded(0...1)
+        return 2 * p / (1.82 + sqrt(1.82 * 1.82 - 3.28 * p))
+    }
+}
+
+enum FinderGeometry {
+    // Inverse of the Metal presentation transform on a full, uncropped gate.
+    static func sensor(_ point: CGPoint, rotation: UInt32) -> CGPoint {
+        switch rotation {
+        case 1: CGPoint(x: point.y, y: 1 - point.x)
+        case 2: CGPoint(x: 1 - point.x, y: 1 - point.y)
+        case 3: CGPoint(x: 1 - point.y, y: point.x)
+        default: point
+        }
+    }
+
+    static func screen(_ point: CGPoint, rotation: UInt32) -> CGPoint {
+        sensor(point, rotation: (4 - rotation) % 4)
+    }
+
+    static func loupeRegion(point: CGPoint, rotation: UInt32, window: CGSize, finder: CGSize) -> SIMD4<Float> {
+        let dx = window.width / max(1, finder.width) / 2.5
+        let dy = window.height / max(1, finder.height) / 2.5
+        let p = screen(point, rotation: rotation)
+        let x = max(dx / 2, min(1 - dx / 2, p.x))
+        let y = max(dy / 2, min(1 - dy / 2, p.y))
+        return SIMD4(Float(x), Float(y), Float(dx), Float(dy))
+    }
+
+    static func guide(_ ratio: FrameRatio, size: CGSize) -> CGRect {
+        let crop = ratio.crop(.gate)
+        let w = CGFloat(crop.size.width) / CGFloat(PixelSize.gate.width)
+        let h = CGFloat(crop.size.height) / CGFloat(PixelSize.gate.height)
+        let portrait = size.height > size.width
+        return CGRect(origin: .zero, size: size).insetBy(dx: size.width * (1 - (portrait ? h : w)) / 2,
+                                                        dy: size.height * (1 - (portrait ? w : h)) / 2)
+    }
+
+    static func exif(_ rotation: UInt32) -> Int {
+        [1, 6, 3, 8][Int(rotation % 4)]
+    }
 }

@@ -6,46 +6,50 @@ import Metal
 import UniformTypeIdentifiers
 
 protocol PhotoExporting: Sendable {
-    func save(_ still: CapturedStill, into album: PhotoAlbum) async throws
+    func save(_ still: CapturedStill, into album: PhotoAlbum) async throws -> PixelSize
 }
 
 actor PhotoExporter: PhotoExporting {
     private var context: CIContext?
     private var developer: RawDeveloper?
 
-    func save(_ still: CapturedStill, into album: PhotoAlbum) async throws {
+    func save(_ still: CapturedStill, into album: PhotoAlbum) async throws -> PixelSize {
         let shot = still.shot
         let start = ContinuousClock.now
         LogStore.shared.notice("Export \(shot.plan.lens.title) \(shot.plan.format.label) \(shot.plan.dimensions.label)")
         let name = "LumenRaw-\(UUID().uuidString).\(shot.plan.format.rawValue.lowercased())"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
         defer { try? FileManager.default.removeItem(at: url) }
-        try autoreleasepool {
+        let delivered = try autoreleasepool { () throws -> PixelSize in
             if shot.plan.format == .raw {
                 guard still.photo.isRawPhoto, let buffer = still.photo.pixelBuffer,
-                      CVPixelBufferGetPixelFormatType(buffer) == shot.plan.lens.bayer.rawValue,
                       let bytes = still.photo.fileDataRepresentation() else {
                     throw CameraFailure("Native Bayer DNG unavailable.")
                 }
                 var native = try NativeDNG(bytes)
                 RawDeveloper.logNative(buffer, dng: native, shot: shot)
+                guard CVPixelBufferGetPixelFormatType(buffer) == shot.plan.lens.bayer.rawValue else {
+                    throw CameraFailure("Native Bayer FourCC differs from the requested lens.")
+                }
                 try native.annotate(shot)
                 try native.data.write(to: url)
+                return .gate
             } else {
-                try render(still, to: url)
+                return try render(still, to: url)
             }
         }
         let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         LogStore.shared.notice("Encoded \(shot.plan.format.label) \(bytes) bytes in \(start.duration(to: .now))")
         try await album.importFile(url, shot: shot)
         LogStore.shared.notice("Photo saved in \(start.duration(to: .now))")
+        return delivered
     }
 
-    private func render(_ still: CapturedStill, to url: URL) throws {
+    private func render(_ still: CapturedStill, to url: URL) throws -> PixelSize {
         let shot = still.shot
         let plan = shot.plan
-        let crop = plan.ratio.crop(plan.dimensions)
-        try WorkBudget.check(plan.dimensions)
+        let delivered: PixelSize
+        let crop: Crop
         guard let device = MTLCreateSystemDefaultDevice(), let space = CGColorSpace(name: CGColorSpace.displayP3) else {
             throw CameraFailure("Display P3 unavailable.")
         }
@@ -57,16 +61,27 @@ actor PhotoExporter: PhotoExporting {
         guard let context else { throw CameraFailure("Rendering unavailable.") }
         let master: CGImage
         if plan.high {
-            guard let native = still.photo.cgImageRepresentation(),
-                  native.width == plan.dimensions.width, native.height == plan.dimensions.height else {
-                throw CameraFailure("The camera did not deliver the requested 8064 × 6048 pixels.")
+            guard let native = still.photo.cgImageRepresentation() else {
+                throw CameraFailure("The camera returned no processed image.")
             }
+            delivered = PixelSize(width: native.width, height: native.height)
+            crop = plan.ratio.crop(delivered)
+            let reason = plan.deliveryNotice(delivered) == nil ? "full resolution" :
+                "ISP returned fewer pixels than requested (cause unavailable)"
+            LogStore.shared.notice("Processed requested=\(plan.dimensions.label) delivered=\(delivered.label) " +
+                                   "crop=\(crop.size.label) \(reason)")
+            // Keep the processed route even for 12 MP. Admission for the larger
+            // request has already succeeded before capture.
+            if delivered.pixels >= plan.dimensions.pixels { try WorkBudget.check(delivered) }
             guard let cropped = native.cropping(to: CGRect(x: crop.x, y: crop.y,
                                                            width: crop.size.width, height: crop.size.height)) else {
                 throw CameraFailure("Could not crop the processed photo.")
             }
             master = cropped
         } else {
+            delivered = .gate
+            crop = plan.ratio.crop(delivered)
+            try WorkBudget.check(delivered)
             if developer == nil { developer = try RawDeveloper(device) }
             guard let developer else { throw CameraFailure("RAW developer unavailable.") }
             master = try developer.develop(still)
@@ -131,5 +146,6 @@ actor PhotoExporter: PhotoExporting {
             guard depth == 16, [5, 8, 32946].contains(compression) else { throw malformed }
         }
         if shot.location != nil && info[kCGImagePropertyGPSDictionary as String] == nil { throw malformed }
+        return delivered
     }
 }

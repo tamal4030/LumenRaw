@@ -7,42 +7,52 @@ protocol StillDeveloping {
     func develop(_ still: CapturedStill) throws -> CGImage
 }
 
-/// Matches Metal's float4 / float4 / float4 / float3x3 / uint4 ABI.
-private struct Calibration {
-    let black: SIMD4<Float>
-    let reciprocalRange: SIMD4<Float>
-    let gains: SIMD4<Float>
-    let transform: simd_float3x3
-    let geometry: SIMD4<UInt32>
-}
-
 private func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: MTLTexture?) throws -> Calibration {
     let size = PixelSize.gate
-    let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
-    guard let bayer = Bayer(rawValue: CVPixelBufferGetPixelFormatType(buffer)),
-          bayer == shot.plan.lens.bayer, !CVPixelBufferIsPlanar(buffer),
-          CVPixelBufferGetWidth(buffer) == size.width, CVPixelBufferGetHeight(buffer) == size.height,
-          rowBytes >= size.width * 2, rowBytes.isMultiple(of: 2),
-          CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
-        throw CameraFailure("Unexpected RAW size, stride or Bayer layout.")
+    let log = LogStore.shared
+    let planes = CVPixelBufferGetPlaneCount(buffer)
+    let single = planes == 1
+    let bufferSize = PixelSize(width: single ? CVPixelBufferGetWidthOfPlane(buffer, 0) : CVPixelBufferGetWidth(buffer),
+                               height: single ? CVPixelBufferGetHeightOfPlane(buffer, 0) : CVPixelBufferGetHeight(buffer))
+    let rowBytes = single ? CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) : CVPixelBufferGetBytesPerRow(buffer)
+    let code = CVPixelBufferGetPixelFormatType(buffer)
+    func describe(_ key: Int) -> String {
+        (try? dng.tag(key).description) ?? "unreadable"
+    }
+    log.notice("RAW buffer=\(bufferSize.label) bytesPerRow=\(rowBytes) planes=\(planes) FourCC=\(FourCC(code).fourCC) " +
+        "DNG=\(describe(256))×\(describe(257)) ActiveArea=\(describe(50829)) CFAPattern=\(describe(33422)) " +
+        ((try? dng.storageLayout()) ?? "storage unreadable"))
+    guard let bayer = Bayer(rawValue: code), bayer == shot.plan.lens.bayer, planes <= 1 else {
+        throw CameraFailure("Unexpected RAW FourCC or plane count.")
+    }
+    guard let width = try dng.tag(256).first.flatMap(Int.init(exactly:)),
+          let height = try dng.tag(257).first.flatMap(Int.init(exactly:)) else {
+        throw CameraFailure("Missing DNG sensor dimensions.")
+    }
+    let layout = try SensorLayout(buffer: bufferSize, bytesPerRow: rowBytes,
+                                  image: PixelSize(width: width, height: height), area: dng.tag(50829))
+    let profile = try BayerCalibration(dng: dng, bayer: bayer, kelvin: shot.reading.kelvin, layout: layout)
+    log.notice("DNG \(profile.metadata) gateOrigin=\(layout.origin.x),\(layout.origin.y) phase=\(layout.phase)")
+    guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+        throw CameraFailure("Could not lock the RAW pixel buffer.")
     }
     defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-    guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw CameraFailure("Missing RAW pixels.") }
-    let words = UnsafeRawPointer(base).assumingMemoryBound(to: UInt16.self)
-    let samples = SensorSamples(words: words, width: size.width, height: size.height, stride: rowBytes / 2)
-    let log = LogStore.shared
-    log.notice("RAW \(FourCC(bayer.rawValue).fourCC) UInt16 min/median/max=" +
-        "\(samples.minimum)/\(samples.median)/\(samples.maximum) mask=\(String(samples.usedBits, radix: 16)) stride=\(rowBytes)")
-    let profile = try BayerCalibration(dng: dng, bayer: bayer, kelvin: shot.reading.kelvin)
-    log.notice("DNG \(profile.metadata)")
-    let sameOrigin = try dng.tag(256).first == Double(size.width) && dng.tag(257).first == Double(size.height)
-    let reference = sameOrigin ? try dng.referenceCodes() : []
+    let address = single ? CVPixelBufferGetBaseAddressOfPlane(buffer, 0) : CVPixelBufferGetBaseAddress(buffer)
+    guard let base = address else { throw CameraFailure("Missing RAW pixels.") }
+    let storage = UnsafeRawPointer(base).assumingMemoryBound(to: UInt16.self)
+    let words = storage.advanced(by: layout.offset)
+    let samples = SensorSamples(words: words, width: size.width, height: size.height, stride: layout.stride,
+                                referenceOrigin: layout.sameOrigin ? storage : nil)
+    log.notice("RAW UInt16 min/median/max=\(samples.minimum)/\(samples.median)/\(samples.maximum) " +
+               "mask=\(String(samples.usedBits, radix: 16))")
+    let reference = layout.sameOrigin ? try dng.referenceCodes() : []
+    log.notice("RAW sameOrigin=\(layout.sameOrigin) buffer=\(samples.prefix) DNG=\(reference)")
     let scale = try samples.scale(reference: reference, bits: profile.bits, white: profile.white)
-    log.notice("RAW scale=\(scale.factor) from \(scale.source) buffer=\(samples.prefix) DNG=\(reference)")
+    log.notice("RAW scale=\(scale.factor) from \(scale.source)")
     let crop = shot.plan.ratio.crop(size)
     if let raw {
         raw.replace(region: MTLRegionMake2D(0, 0, size.width, size.height), mipmapLevel: 0,
-                    withBytes: base, bytesPerRow: rowBytes)
+                    withBytes: words, bytesPerRow: rowBytes)
     } else {
         // Native DNG bypasses rendering. Report a 2x2 CFA-cell estimate
         // without allocating any full-size Metal intermediates.
@@ -54,7 +64,8 @@ private func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: M
                     let word = words[index + (i >> 1) * (rowBytes / 2) + (i & 1)]
                     return profile.normalized(UInt16(littleEndian: word), site: i, scale: scale.factor)
                 }
-                let rgb = SIMD3(site(profile.redSite), (site(1) + site(2)) * 0.5, site(3 ^ profile.redSite))
+                let red = profile.redSite
+                let rgb = SIMD3(site(red), (site(red ^ 1) + site(red ^ 2)) * 0.5, site(red ^ 3))
                 let linear = profile.transform * (rgb * profile.gains)
                 values.append(SIMD4(simd_max(linear, .zero), 1))
             }

@@ -26,7 +26,13 @@ final class CameraModel {
     var reading = Reading()
     var histogram: [UInt32] = []
     var scope = ScopeMode.off
-    var peaking = false
+    var peaking = Peaking.auto
+    var trimming = false
+    var loupe = false
+    var focusPoint = CGPoint(x: 0.5, y: 0.5)
+    var lockConfirmed = false
+    var rotation: UInt32 = 1
+    private var loupeTask: Task<Void, Never>?
     var zebras = false
     var grid = false
     var level = false
@@ -38,6 +44,8 @@ final class CameraModel {
     var dial: Dial?
     var active = false
     var busy = false
+    private var statusTask: Task<Void, Never>?
+    var status: String?
     var notice: String? {
         didSet { if let notice { LogStore.shared.warning(notice) } }
     }
@@ -52,6 +60,11 @@ final class CameraModel {
 
     func connect(_ enabled: Bool) async {
         active = false
+        controls.hold = false
+        lockConfirmed = false
+        endTrim(immediate: true)
+        reticleTask?.cancel()
+        reticle = nil
         cancelTimer()
         sensors.track(false)
         if !enabled {
@@ -113,6 +126,7 @@ final class CameraModel {
         active = false
         dial = nil
         reticle = nil
+        focusPoint = CGPoint(x: 0.5, y: 0.5)
         plan.lens = lens
         plan.constrain()
         controls.constrain(lens)
@@ -125,6 +139,12 @@ final class CameraModel {
         change(&next)
         next.constrain(plan.lens)
         guard controls != next else { return }
+        if controls.hold {
+            reticleTask?.cancel()
+            reticle = nil
+            lockConfirmed = false
+            next.hold = false
+        }
         controls = next
         tick.selectionChanged()
         tuneTask?.cancel()
@@ -137,24 +157,65 @@ final class CameraModel {
         }
     }
 
-    func meter(_ point: CGPoint, rotation: UInt32) {
-        if drawer { drawer = false; return }
-        guard active, !locked else { return }
-        let sensor: CGPoint = switch rotation {
-        case 1: CGPoint(x: point.y, y: 1 - point.x)
-        case 2: CGPoint(x: 1 - point.x, y: 1 - point.y)
-        case 3: CGPoint(x: 1 - point.y, y: point.x)
-        default: point
+    func beginTrim() {
+        guard plan.lens == .wide, !locked, !trimming else { return }
+        loupeTask?.cancel()
+        trimming = true
+        loupe = true
+    }
+
+    func endTrim(immediate: Bool = false) {
+        trimming = false
+        loupeTask?.cancel()
+        if immediate { loupe = false; return }
+        loupeTask = Task {
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.18)) { loupe = false }
         }
-        reticle = point
+    }
+
+    func meter(_ point: CGPoint, hold: Bool) {
+        if drawer { drawer = false; return }
+        if remaining > 0 { cancelTimer(); return }
+        guard active, !locked, !hold || plan.lens == .wide else { return }
+        let sensor = FinderGeometry.sensor(point, rotation: rotation)
+        focusPoint = sensor
+        reticle = sensor
+        tuneTask?.cancel()
         reticleTask?.cancel()
+        controls.focus = nil
+        controls.hold = hold
+        lockConfirmed = false
+        if hold {
+            controls.iso = nil
+            controls.shutter = nil
+        }
+        let requested = controls
         reticleTask = Task {
             do {
-                try await engine.apply(controls, point: sensor)
+                try Task.checkCancellation()
+                try await engine.apply(requested, point: sensor)
+                if hold {
+                    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                    while !(await engine.lockSettled()) {
+                        guard ContinuousClock.now < deadline else { throw CameraFailure("AE/AF did not settle.") }
+                        try await Task.sleep(for: .milliseconds(40))
+                    }
+                    try Task.checkCancellation()
+                    lockConfirmed = true
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
                 try await Task.sleep(for: .milliseconds(1300))
                 reticle = nil
             } catch is CancellationError {
-            } catch { notice = error.localizedDescription }
+            } catch {
+                guard !Task.isCancelled else { return }
+                controls.hold = false
+                reticle = nil
+                notice = error.localizedDescription
+                try? await engine.apply(controls)
+            }
         }
     }
 
@@ -197,8 +258,17 @@ final class CameraModel {
             }
             do {
                 let fix = geotag ? sensors.position : nil
-                let still = try await engine.take(plan, controls: controls, orientation: sensors.orientation, location: fix)
-                try await exporter.save(still, into: album)
+                let still = try await engine.take(plan, controls: controls, orientation: rotation.isMultiple(of: 2) ? FinderGeometry.exif(rotation) : sensors.orientation, location: fix)
+                let delivered = try await exporter.save(still, into: album)
+                statusTask?.cancel()
+                status = still.shot.plan.deliveryNotice(delivered)
+                if let status {
+                    LogStore.shared.notice(status)
+                    statusTask = Task {
+                        try? await Task.sleep(for: .seconds(3))
+                        if !Task.isCancelled { self.status = nil }
+                    }
+                }
                 if geotag && fix == nil { notice = "Saved without GPS. No recent location fix." }
                 await refresh()
             } catch {

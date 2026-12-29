@@ -6,12 +6,32 @@ struct MetalFinder: UIViewRepresentable {
     let model: CameraModel
     let flags: OverlaySettings
     let enabled: Bool
-    @Binding var rotation: UInt32
 
     final class Finder: MTKView {
+        weak var model: CameraModel?
+
+        @objc func meter(_ gesture: UIGestureRecognizer) {
+            let hold = gesture is UILongPressGestureRecognizer
+            guard gesture.state == (hold ? .began : .ended), bounds.width > 0, bounds.height > 0 else { return }
+            let p = gesture.location(in: self)
+            guard bounds.contains(p) else { return }
+            model?.meter(CGPoint(x: p.x / bounds.width, y: p.y / bounds.height), hold: hold)
+        }
+
         var rotated: ((UInt32) -> Void)?
         override func layoutSubviews() {
             super.layoutSubviews()
+            syncOrientation()
+        }
+
+        @objc func orientationChanged() {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                self?.syncOrientation()
+            }
+        }
+
+        func syncOrientation() {
             guard let orientation = window?.windowScene?.effectiveGeometry.interfaceOrientation else { return }
             let value: UInt32 = switch orientation {
             case .landscapeRight: 0
@@ -30,9 +50,19 @@ struct MetalFinder: UIViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = true
         view.autoResizeDrawable = true
-        view.rotated = { value in
-            Task { @MainActor in if rotation != value { rotation = value } }
+        view.model = model
+        // A direct landscape-to-landscape flip can leave the view bounds unchanged.
+        NotificationCenter.default.addObserver(view, selector: #selector(Finder.orientationChanged),
+                                               name: UIDevice.orientationDidChangeNotification, object: nil)
+        view.rotated = { [weak model] value in
+            Task { @MainActor in if model?.rotation != value { model?.rotation = value } }
         }
+        let tap = UITapGestureRecognizer(target: view, action: #selector(Finder.meter(_:)))
+        let hold = UILongPressGestureRecognizer(target: view, action: #selector(Finder.meter(_:)))
+        hold.minimumPressDuration = 0.45
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(hold)
         let hardware = AVCaptureEventInteraction { [weak model] event in
             if event.phase == .ended { model?.shutter() }
         }
@@ -41,41 +71,83 @@ struct MetalFinder: UIViewRepresentable {
     }
 
     func updateUIView(_ view: Finder, context: Context) {
+        view.syncOrientation()
         model.surface.attach(view.layer as? CAMetalLayer, flags: flags)
         for case let hardware as AVCaptureEventInteraction in view.interactions { hardware.isEnabled = enabled }
     }
 }
 
+/// A second drawable samples the same frame, in display coordinates before
+/// rotation. It never zooms the capture device or changes the histogram crop.
+private struct Loupe: UIViewRepresentable {
+    let surface: PreviewSurface
+    let region: SIMD4<Float>
+
+    final class Lens: MTKView {
+        var surface: PreviewSurface?
+    }
+
+    func makeUIView(context: Context) -> Lens {
+        let lens = Lens(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        lens.isPaused = true
+        lens.enableSetNeedsDisplay = false
+        lens.surface = surface
+        return lens
+    }
+
+    func updateUIView(_ view: Lens, context: Context) {
+        surface.magnify(view.layer as? CAMetalLayer, region: region)
+    }
+
+    static func dismantleUIView(_ view: Lens, coordinator: ()) {
+        view.surface?.magnify(nil, region: .zero)
+    }
+}
+
 struct FinderView: View {
     let model: CameraModel
-    @State private var rotation: UInt32 = 1
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
+            let rotation = model.rotation
             let flags = OverlaySettings(rotation: rotation, zebra: model.zebras,
-                                        peak: model.peaking || (model.dial == .focus && model.plan.lens == .wide),
+                                        peak: model.peaking.visible(model.plan.lens, adjusting: model.trimming),
+                                        loupePeak: model.peaking.visible(model.plan.lens, adjusting: model.trimming),
                                         scope: model.scope, ratio: model.plan.ratio)
             ZStack {
-                MetalFinder(model: model, flags: flags, enabled: model.active && !model.busy && model.panel == nil,
-                            rotation: $rotation)
-                Guides(ratio: model.plan.ratio, grid: model.grid)
-                if model.level { Horizon(sensors: model.sensors) }
-                if let point = model.reticle {
+                MetalFinder(model: model, flags: flags, enabled: model.active && !model.busy && model.panel == nil)
+                Guides(ratio: model.plan.ratio, grid: model.grid).allowsHitTesting(false)
+                if model.level { Horizon(sensors: model.sensors).allowsHitTesting(false) }
+                if let sensor = model.reticle {
+                    let point = FinderGeometry.screen(sensor, rotation: rotation)
                     Rectangle().stroke(Color.cameraYellow, lineWidth: 1.4)
-                        .frame(width: 68, height: 68)
+                        .frame(width: 68, height: 68).allowsHitTesting(false)
                         .position(x: size.width * point.x, y: size.height * point.y)
                 }
                 if model.remaining > 0 {
                     Text("\(model.remaining)").font(.system(size: 82, weight: .semibold, design: .rounded))
                         .monospacedDigit().shadow(radius: 8).contentTransition(.numericText(countsDown: true))
                         .animation(.snappy, value: model.remaining)
-                        .accessibilityLabel("Cancel countdown")
+                        .accessibilityLabel("Cancel countdown").allowsHitTesting(false)
                 }
             }
-            .contentShape(Rectangle())
-            .onTapGesture { point in
-                if model.remaining > 0 { model.cancelTimer(); return }
-                model.meter(CGPoint(x: point.x / size.width, y: point.y / size.height), rotation: rotation)
+            .overlay(alignment: .topTrailing) {
+                if model.loupe && model.plan.lens == .wide {
+                    magnifier(size).transition(.opacity).allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 6) {
+                    if model.lockConfirmed {
+                        Text("AE/AF LOCK").foregroundStyle(.black)
+                            .padding(.horizontal, 10).padding(.vertical, 5).background(Color.cameraYellow, in: Capsule())
+                    }
+                    if let status = model.status {
+                        Text(status).padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(.black.opacity(0.7), in: Capsule())
+                    }
+                }
+                .font(.caption.bold()).padding(.bottom, size.width > size.height && model.dial != nil ? 102 : 12).allowsHitTesting(false)
             }
             .overlay(alignment: .topLeading) {
                 if model.scope != .off {
@@ -88,6 +160,20 @@ struct FinderView: View {
         }
         .clipped()
     }
+
+    private func magnifier(_ size: CGSize) -> some View {
+        let w = min(180, size.width * 0.45), h = w * 0.75
+        let region = FinderGeometry.loupeRegion(point: model.focusPoint, rotation: model.rotation,
+                                                window: CGSize(width: w, height: h), finder: size)
+        return Loupe(surface: model.surface, region: region)
+            .frame(width: w, height: h)
+            .overlay(alignment: .bottomLeading) {
+                Text("2.5×").font(.caption2.bold()).padding(5).background(.black.opacity(0.62), in: Capsule()).padding(7)
+            }
+            .clipShape(.rect(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.85), lineWidth: 1.25))
+            .shadow(radius: 7).padding(12)
+    }
 }
 
 private struct Guides: View {
@@ -96,13 +182,8 @@ private struct Guides: View {
 
     var body: some View {
         Canvas { context, size in
-            let portrait = size.height > size.width
-            let crop = ratio.crop(.gate)
-            let w = CGFloat(crop.size.width) / 4032
-            let h = CGFloat(crop.size.height) / 3024
             let full = CGRect(origin: .zero, size: size)
-            let frame = full.insetBy(dx: size.width * (1 - (portrait ? h : w)) / 2,
-                                     dy: size.height * (1 - (portrait ? w : h)) / 2)
+            let frame = FinderGeometry.guide(ratio, size: size)
             var mask = Path(full)
             mask.addRect(frame)
             context.fill(mask, with: .color(.black.opacity(0.57)), style: FillStyle(eoFill: true))

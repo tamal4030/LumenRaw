@@ -20,13 +20,45 @@ inline int2 reflectPixel(Mosaic raw, int2 p) {
     return last - int2(abs(last - int2(abs(p))));
 }
 
-inline float sampleRaw(Mosaic raw, int2 p, constant Calibration& c) {
-    uint channel = site(p) ^ c.geometry.z;
-    float gain = channel == 0 ? c.gains.x : (channel == 3 ? c.gains.z : 1.0f);
+inline float sensorCode(Mosaic raw, int2 p, constant Calibration& c) {
     float black = c.black[site(p)];
     float code = float(raw.read(uint2(reflectPixel(raw, p))).r) * c.gains.w;
-    float normalized = max(0.0f, (code - black) * c.reciprocalRange[site(p)]);
-    return normalized * gain;
+    return max(0.0f, (code - black) * c.reciprocalRange[site(p)]);
+}
+
+inline float sampleRaw(Mosaic raw, int2 p, constant Calibration& c) {
+    uint channel = site(p) ^ c.geometry.z;
+    float gain = channel == 0 ? c.gains.x : (channel == 3 ? c.gains.z : c.gains.y);
+    return sensorCode(raw,p,c) * gain;
+}
+
+// A clipped neighbour across an edge must not bleach the dark side. Require
+// support on both sides along a CFA axis, and reject dark centre samples.
+// Use measured codes, never WB-amplified values or interpolation overshoot.
+inline float supported(Mosaic raw, int2 p, int2 d, constant Calibration& c) {
+    return min(sensorCode(raw,p-d,c), sensorCode(raw,p+d,c));
+}
+
+inline float saturationMask(Mosaic raw, int2 p, constant Calibration& c) {
+    constexpr int2 X(1, 0), Y(0, 1);
+    float own = sensorCode(raw,p,c);
+    float adjacent = max(supported(raw,p,X,c), supported(raw,p,Y,c));
+    float diagonal = max(supported(raw,p,X+Y,c), supported(raw,p,X-Y,c));
+    float evidence = max(own, max(adjacent, diagonal));
+    return smoothstep(0.92f, 0.96f, evidence) * smoothstep(0.06f, 0.24f, own);
+}
+
+// Compress luminance, then fit the entire chroma vector into the available
+// P3 gamut with a single scale. This keeps the neutral axis and hue intact.
+inline float3 shoulder(float3 linear, float clipped) {
+    float y = dot(linear, float3(0.2289746f, 0.6917385f, 0.0792869f));
+    float light = max(0.0f, y);
+    float mapped = light > 0.75f ? 1.0f - 0.25f * exp(-4.0f * (light-0.75f)) : light;
+    float3 chroma = (linear - y) * (mapped / max(light, 1e-7f));
+    float top = max(chroma.r, max(chroma.g, chroma.b));
+    float bottom = min(chroma.r, min(chroma.g, chroma.b));
+    float scale = min(1.0f, min((1.0f-mapped)/max(top, 1e-7f), mapped/max(-bottom, 1e-7f)));
+    return mix(mapped + scale * chroma, float3(1.0f), clipped);
 }
 
 // Hamilton–Adams green with second differences and a continuous direction blend.
@@ -35,7 +67,8 @@ kernel void directionalGreen(Mosaic raw [[texture(0)]], texture2d<float, access:
     constexpr int2 X(1, 0), Y(0, 1);
     int2 p = int2(at);
     float center = sampleRaw(raw, p, c);
-    if (site(p) == 0 || site(p) == 3) {
+    uint channel = site(p) ^ c.geometry.z;
+    if (channel == 0 || channel == 3) {
         float2 left = float2(sampleRaw(raw,p-X,c), sampleRaw(raw,p-Y,c));
         float2 right = float2(sampleRaw(raw,p+X,c), sampleRaw(raw,p+Y,c));
         float2 d = 2*center - float2(sampleRaw(raw,p-2*X,c) + sampleRaw(raw,p+2*X,c),
@@ -76,20 +109,15 @@ kernel void developBayer(Mosaic raw [[texture(0)]], Green g [[texture(1)]],
         float own = sampleRaw(raw,p,c);
         rgb.rb = channel == 0 ? float2(own, other) : float2(other, own);
     }
-    // At three-channel sensor saturation WB no longer carries chromatic
-    // information. Fade only those blown highlights toward neutral white.
-    float3 sensor = rgb / c.gains.xyz;
-    float clipped = smoothstep(0.92f, 1.0f, min(sensor.r, min(sensor.g, sensor.b)));
-    float3 linear = max(c.transform * mix(rgb, float3(1), clipped), 0.0f);
+    float clipped = saturationMask(raw,p,c);
+    float3 linear = c.transform * rgb;
     if (at.x % 15 == 0 && at.y % 15 == 0) {
         uint stride = (target.get_width() + 14) / 15;
         samples[(at.y / 15) * stride + at.x / 15] = float4(linear, 1);
     }
-    // Linear shadows and midtones. A differentiable shoulder preserves hue.
-    float peak = max(max(linear.r,linear.g),linear.b);
-    if (peak > 0.75f) linear *= (1.0f - 0.25f * exp(-4.0f * (peak-0.75f))) / peak;
+    linear = shoulder(linear, clipped);
     // Display P3 uses the sRGB transfer curve. Encode once into RGBA16Unorm.
-    float3 encoded = select(1.055f * pow(linear, float3(1.0f/2.4f)) - 0.055f,
+    float3 encoded = select(1.055f * pow(max(linear, 0.0f), float3(1.0f/2.4f)) - 0.055f,
                             12.92f * linear, linear <= 0.0031308f);
     target.write(float4(encoded, 1), at);
 }

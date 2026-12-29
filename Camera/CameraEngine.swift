@@ -36,6 +36,9 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
+        let size = resolvedSettings.photoDimensions
+        LogStore.shared.notice("Capture requested=\(shot.plan.dimensions.label) " +
+                               "resolvedSettings.photoDimensions=\(size.width)×\(size.height)")
         if let error {
             continuation.resume(throwing: error)
         } else {
@@ -70,8 +73,11 @@ actor CameraEngine: StillCapturing {
     private var stopAfterShot = false
     private var preview: PreviewRenderer?
     private var pending: Set<UUID> = []
-    private enum Priority { case none, waiting, native, metered }
-    private var priority = Priority.none
+    private enum Companion: String { case shutter, iso }
+    private var companion: Companion?
+    private var nextMeter = ContinuousClock.now
+    private var lastMeterFrame: UInt64 = 0
+    private var exposureID: UUID?
     private var preparingShot = false
 
     func start(_ lens: RearLens, controls: Controls, surface: PreviewSurface) throws {
@@ -113,7 +119,8 @@ actor CameraEngine: StillCapturing {
         output = nil
         current = nil
         applied = nil
-        priority = .none
+        companion = nil
+        exposureID = nil
         pending.removeAll()
     }
 
@@ -179,24 +186,20 @@ actor CameraEngine: StillCapturing {
     }
 
     private func settled(_ id: UUID) {
-        guard pending.remove(id) != nil, pending.isEmpty, priority == .waiting,
-              let device = camera, let applied else { return }
-        // The initial numeric pair is already valid. Only now try to unlock
-        // the companion parameter, and only on a format that supports it.
-        do {
-            try device.lockForConfiguration()
-            defer { device.unlockForConfiguration() }
-            try expose(device, applied, usePriority: true)
-            priority = .native
-        } catch {
-            priority = .metered
-            LogStore.shared.warning("Using metered companion | \(error.localizedDescription)")
-        }
+        guard pending.remove(id) != nil, exposureID == id, let device = camera else { return }
+        exposureID = nil
+        // Wait for a fresh metered frame instead of applying a stale offset
+        // repeatedly while a slow exposure is still in flight.
+        let interval = device.activeVideoMaxFrameDuration.seconds
+        lastMeterFrame = preview?.surface.frameNumber ?? 0
+        nextMeter = ContinuousClock.now.advanced(by: .seconds(interval.bounded(0.08...1)))
+        LogStore.shared.notice("Exposure settled S=\(device.exposureDuration.seconds)s ISO=\(device.iso) " +
+            "frame=\(device.activeVideoMinFrameDuration.seconds)...\(interval)s offset=\(device.exposureTargetOffset)")
     }
 
     /// Called only under the session actor's device configuration lock.
     private func expose(_ d: AVCaptureDevice, _ c: Controls, setBias: Bool = false,
-                        usePriority: Bool = false, correction: Double = 1) throws {
+                        correction: Double = 1) throws {
         let f = d.activeFormat
         let low = f.minExposureDuration, high = f.maxExposureDuration
         let preview = CMTime(value: 1, timescale: 30)
@@ -216,7 +219,7 @@ actor CameraEngine: StillCapturing {
         let rounded = plan.seconds == ExposurePlan.preview ? preview :
             CMTime(seconds: plan.seconds, preferredTimescale: 1_000_000_000)
         let duration = min(high, range.maxFrameDuration, max(low, rounded))
-        let frame = c.autoExposure ? preview : max(preview, duration)
+        let frame = plan.frameSeconds == ExposurePlan.preview ? preview : max(preview, duration)
         if correction != 1 {
             if c.iso == nil && abs(liveISO - plan.iso) < 0.5 { return }
             if c.shutter == nil && abs(live.seconds - duration.seconds) < 0.000001 { return }
@@ -226,23 +229,20 @@ actor CameraEngine: StillCapturing {
               plan.iso.isFinite, plan.iso >= f.minISO, plan.iso <= f.maxISO else {
             throw CameraFailure("Custom shutter or ISO is outside the current format.")
         }
-        let time = usePriority && c.shutter == nil ? AVCaptureDevice.autoExposureDuration : duration
-        let iso = usePriority && c.iso == nil ? AVCaptureDevice.autoISO : plan.iso
-        if !c.autoExposure {
-            guard (!usePriority || d.exposureMode == .custom),
-                  f.supportsExposureModeCustom(lensAperture: AVCaptureDevice.currentLensAperture,
-                                               duration: time, iso: iso) else {
-                throw CameraFailure("Unsupported exposure combination on \(current?.title ?? "camera").")
-            }
+        if !c.autoExposure, !f.supportsExposureModeCustom(lensAperture: AVCaptureDevice.currentLensAperture,
+                                                          duration: duration, iso: plan.iso) {
+            throw CameraFailure("Unsupported exposure combination on \(current?.title ?? "camera").")
         }
         let bias = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, Float(c.autoExposure ? c.ev : 0)))
-        let mode = c.autoExposure ? "AE" : (usePriority ? (c.iso == nil ? "auto ISO" : "auto S") : "custom")
+        let mode = c.autoExposure ? "AE" : "custom"
         LogStore.shared.notice("Exposure \(current?.title ?? "") \(mode) live=\(live.seconds)s/\(liveISO) " +
-            "S=\(duration.value)/\(duration.timescale) ISO=\(plan.iso) EV=\(bias) " +
-            "limits=\(low.seconds)...\(high.seconds)s/\(f.minISO)...\(f.maxISO) frame=\(preview.seconds)...\(frame.seconds)s")
+            "S=\(duration.value)/\(duration.timescale) ISO=\(plan.iso) EV=\(c.ev) bias=\(bias) exposureTargetOffset=\(d.exposureTargetOffset) " +
+            "limits=\(low.seconds)...\(high.seconds)s/\(f.minISO)...\(f.maxISO) frame=\(frame.seconds)s")
         let id = UUID()
-        if let reason = LRSetExposure(d, c.autoExposure, time, iso, frame, bias, setBias, completion(id)) {
+        exposureID = id
+        if let reason = LRSetExposure(d, c.autoExposure, duration, plan.iso, frame, bias, setBias, completion(id)) {
             pending.remove(id)
+            exposureID = nil
             LogStore.shared.error("Exposure rejected | \(reason)")
             throw CameraFailure("The camera rejected this exposure. Try Auto.")
         }
@@ -257,17 +257,29 @@ actor CameraEngine: StillCapturing {
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
 
+        let holdChanged = old?.hold != c.hold
+        if c.hold && (holdChanged || point != nil) {
+            guard device.isExposureModeSupported(.autoExpose), device.isFocusModeSupported(.autoFocus),
+                  device.isExposurePointOfInterestSupported, device.isFocusPointOfInterestSupported else {
+                throw CameraFailure("AE/AF lock is unavailable on this camera.")
+            }
+        }
         if let point, device.isExposurePointOfInterestSupported {
             device.exposurePointOfInterest = point
         }
         let biasChanged = old?.ev != c.ev || old?.autoExposure != c.autoExposure
-        if biasChanged || old?.iso != c.iso || old?.shutter != c.shutter || point != nil {
-            priority = .none
+        if biasChanged || old?.iso != c.iso || old?.shutter != c.shutter || point != nil || holdChanged {
             do {
                 try expose(device, c, setBias: biasChanged)
-                if (c.iso == nil) != (c.shutter == nil) { priority = .waiting }
+                let next: Companion? = c.autoExposure ? nil : (c.iso == nil ? .iso : (c.shutter == nil ? .shutter : nil))
+                if let next, next != companion {
+                    LogStore.shared.notice("Using metered companion: \(next.rawValue)")
+                }
+                companion = next
+                if c.hold { device.exposureMode = .autoExpose }
             } catch {
                 applied = nil
+                companion = nil
                 throw error
             }
         }
@@ -281,16 +293,22 @@ actor CameraEngine: StillCapturing {
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
         }
-        if current == .wide, old == nil || c.focus != old?.focus || point != nil {
+        if current == .wide, old == nil || c.focus != old?.focus || point != nil || holdChanged {
             LogStore.shared.notice("Focus \(c.focus.map { String($0) } ?? "auto")")
             if let focus = c.focus {
                 device.setFocusModeLocked(lensPosition: Float(focus), completionHandler: completion())
             } else {
                 if let point, device.isFocusPointOfInterestSupported { device.focusPointOfInterest = point }
-                device.focusMode = point == nil ? .continuousAutoFocus : .autoFocus
+                let single = (point != nil || c.hold) && device.isFocusModeSupported(.autoFocus)
+                device.focusMode = single ? .autoFocus : .continuousAutoFocus
             }
         }
         applied = c
+    }
+
+    func lockSettled() -> Bool {
+        guard applied?.hold == true, let camera else { return false }
+        return camera.exposureMode == .locked && camera.focusMode == .locked
     }
 
     private func safe(_ gains: AVCaptureDevice.WhiteBalanceGains, _ device: AVCaptureDevice) -> AVCaptureDevice.WhiteBalanceGains {
@@ -299,19 +317,28 @@ actor CameraEngine: StillCapturing {
                                                  blueGain: clamp(gains.blueGain))
     }
 
+    private var hasFreshReading: Bool {
+        guard let frame = preview?.surface.frameNumber else { return false }
+        return frame != lastMeterFrame && ContinuousClock.now >= nextMeter
+    }
+
+    private func updateMeter(_ device: AVCaptureDevice) {
+        guard companion != nil, pending.isEmpty, receiver == nil, let applied,
+              hasFreshReading,
+              let correction = ExposurePlan.correction(offset: device.exposureTargetOffset, ev: applied.ev) else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            try expose(device, applied, correction: correction)
+        } catch {
+            companion = nil
+            LogStore.shared.error("Companion metering stopped | \(error.localizedDescription)")
+        }
+    }
+
     func read() -> Reading? {
         guard session.isRunning, !session.isInterrupted, let d = camera, let current else { return nil }
-        if priority == .metered, pending.isEmpty, receiver == nil, !preparingShot, let applied,
-           let correction = ExposurePlan.correction(offset: d.exposureTargetOffset) {
-            do {
-                try d.lockForConfiguration()
-                defer { d.unlockForConfiguration() }
-                try expose(d, applied, correction: correction)
-            } catch {
-                priority = .none
-                LogStore.shared.error("Companion metering stopped | \(error.localizedDescription)")
-            }
-        }
+        if !preparingShot { updateMeter(d) }
         let wb = d.temperatureAndTintValues(for: safe(d.deviceWhiteBalanceGains, d))
         return Reading(iso: Double(d.iso).bounded(current.iso), seconds: d.exposureDuration.seconds.bounded(Controls.seconds),
                        kelvin: Double(wb.temperature).bounded(2500...10000),
@@ -324,10 +351,25 @@ actor CameraEngine: StillCapturing {
         defer { preparingShot = false }
         try apply(controls)
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        while !pending.isEmpty && ContinuousClock.now < deadline {
+        while ContinuousClock.now < deadline {
+            if pending.isEmpty {
+                if controls.hold && !lockSettled() {
+                    try await Task.sleep(for: .milliseconds(20))
+                    continue
+                }
+                guard companion != nil, let camera else { break }
+                if hasFreshReading {
+                    updateMeter(camera)
+                    if pending.isEmpty { break } // settled or at a hardware limit
+                }
+            }
             try await Task.sleep(for: .milliseconds(12))
         }
-        guard pending.isEmpty, receiver == nil, current == plan.lens,
+        let settleDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !pending.isEmpty && ContinuousClock.now < settleDeadline {
+            try await Task.sleep(for: .milliseconds(12))
+        }
+        guard pending.isEmpty, !controls.hold || lockSettled(), receiver == nil, current == plan.lens,
               let reading = read(), let output, output.connection(with: .video)?.isActive == true,
               plan.formats.contains(plan.format), !plan.high || plan.lens == .wide else {
             throw CameraFailure("Camera is still adjusting or interrupted. Try again.")
@@ -338,13 +380,19 @@ actor CameraEngine: StillCapturing {
             guard output.availablePhotoCodecTypes.contains(.hevc) else { throw CameraFailure("48 MP HEVC unavailable.") }
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc,
                 AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 1.0]])
-            settings.photoQualityPrioritization = controls.autoExposure ? .quality : .speed
+            settings.photoQualityPrioritization = controls.autoExposure && !controls.hold ? .quality : .speed
         } else {
             settings = AVCapturePhotoSettings(rawPixelFormatType: plan.lens.bayer.rawValue)
             settings.photoQualityPrioritization = .speed
         }
         settings.maxPhotoDimensions = CMVideoDimensions(width: Int32(plan.dimensions.width),
                                                        height: Int32(plan.dimensions.height))
+        if let device = camera {
+            LogStore.shared.notice("Capture \(plan.lens.title) \(plan.format.label) requested=\(plan.dimensions.label) " +
+                "path=\(plan.high ? "ISP" : "Bayer") priority=\(settings.photoQualityPrioritization.rawValue) " +
+                "exposureMode=\(device.exposureMode.rawValue) iso=\(device.iso) duration=\(device.exposureDuration.seconds)s " +
+                "exposureTargetOffset=\(device.exposureTargetOffset) EV=\(controls.ev) EXIF=\(orientation)")
+        }
         let shot = Shot(plan: plan, orientation: orientation, reading: reading, location: location, date: Date())
         defer {
             receiver = nil

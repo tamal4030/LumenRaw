@@ -23,7 +23,7 @@ struct BayerCalibration {
         50829: "ActiveArea", 50964: "ForwardMatrix1", 50965: "ForwardMatrix2"
     ]
 
-    init(dng: NativeDNG, bayer: Bayer, kelvin: Double) throws {
+    init(dng: NativeDNG, bayer: Bayer, kelvin: Double, layout: SensorLayout) throws {
         var values: [Int: [Double]] = [:]
         for key in Self.tags.keys { values[key] = try dng.tag(key) }
         if try dng.tag(50931) != dng.tag(50932) {
@@ -31,10 +31,10 @@ struct BayerCalibration {
             values[50723] = []
             values[50724] = []
         }
-        try self.init(values, bayer: bayer, kelvin: kelvin)
+        try self.init(values, bayer: bayer, kelvin: kelvin, layout: layout)
     }
 
-    init(_ tags: [Int: [Double]], bayer: Bayer, kelvin: Double) throws {
+    init(_ tags: [Int: [Double]], bayer: Bayer, kelvin: Double, layout: SensorLayout? = nil) throws {
         func tag(_ id: Int) -> [Double] { tags[id] ?? [] }
         let invalid = CameraFailure("Invalid per-frame DNG calibration.")
         guard let depth = tag(258).first.flatMap(Int.init(exactly:)), (1...16).contains(depth),
@@ -43,21 +43,15 @@ struct BayerCalibration {
               tag(50710).isEmpty || tag(50710) == [0, 1, 2] else { throw invalid }
         bits = depth
         white = Float(saturation)
-        let area = tag(50829)
-        var phase = 0
-        if !area.isEmpty {
-            guard area.count == 4, let y = Int(exactly: area[0]), let x = Int(exactly: area[1]),
-                  x >= 0, y >= 0 else { throw invalid }
-            // DNG pattern and repeat blocks start at ActiveArea. A buffer
-            // already trimmed to ActiveArea has that origin at (0,0).
-            if tag(256).first == Double(PixelSize.gate.width) && tag(257).first == Double(PixelSize.gate.height) {
-                phase = (x & 1) | ((y & 1) << 1)
-            }
-        }
+        let phase = layout?.phase ?? 0
         let cfa = tag(33422)
-        let red = bayer.redSite
-        guard cfa.count == 4, cfa[phase ^ red] == 0, cfa[phase ^ red ^ 3] == 2,
-              cfa[phase ^ 1] == 1, cfa[phase ^ 2] == 1 else {
+        guard cfa.count == 4, let activeRed = cfa.firstIndex(of: 0),
+              cfa[activeRed ^ 3] == 2, cfa[activeRed ^ 1] == 1, cfa[activeRed ^ 2] == 1 else {
+            throw CameraFailure("Invalid Bayer CFAPattern.")
+        }
+        let red = activeRed ^ phase
+        // FourCC may describe the storage origin or the already-active mosaic.
+        guard red ^ (layout?.bufferPhase ?? 0) == bayer.redSite || activeRed == bayer.redSite else {
             throw CameraFailure("DNG CFAPattern disagrees with the Bayer buffer.")
         }
         redSite = red
@@ -72,7 +66,8 @@ struct BayerCalibration {
         guard shot.count == 3, shot.allSatisfy({ $0.isFinite && $0 > 0 }) else { throw invalid }
         let n = SIMD3(shot[0], shot[1], shot[2]) / shot[1]
         neutral = n
-        gains = SIMD3<Float>(repeating: 1) / n
+        let inverse = SIMD3<Float>(repeating: 1) / n
+        gains = inverse / inverse.min()
         guard gains.min() > 0, gains.max() <= 64 else { throw invalid }
 
         func temperature(_ id: Int) -> Double? {
@@ -157,4 +152,30 @@ struct BayerCalibration {
     func normalized(_ word: UInt16, site: Int, scale: Float) -> Float {
         max(0, (Float(word) * scale - black[site]) / (white - black[site]))
     }
+}
+
+/// CPU reference for a flat Bayer patch. Keep the transfer-independent shoulder
+/// in sync with Demosaic.metal. Input is black-subtracted sensor RGB, before WB.
+extension BayerCalibration {
+    func renderPatch(_ raw: SIMD3<Float>) -> SIMD3<Float> {
+        let t = min(1, max(0, (raw.max() - 0.92) / 0.04))
+        let clipped = t * t * (3 - 2 * t)
+        let linear = transform * (raw * gains)
+        let y = simd_dot(linear, SIMD3(0.2289746, 0.6917385, 0.0792869))
+        let light = max(0, y)
+        let mapped = light > 0.75 ? 1 - 0.25 * exp(-4 * (light - 0.75)) : light
+        let chroma = (linear - SIMD3(repeating: y)) * (mapped / max(light, 1e-7))
+        let scale = min(1, (1 - mapped) / max(chroma.max(), 1e-7), mapped / max(-chroma.min(), 1e-7))
+        let result = SIMD3(repeating: mapped) + chroma * scale
+        return result * (1 - clipped) + SIMD3(repeating: clipped)
+    }
+}
+
+/// Matches Metal's float4 / float4 / float4 / float3x3 / uint4 ABI.
+struct Calibration {
+    let black: SIMD4<Float>
+    let reciprocalRange: SIMD4<Float>
+    let gains: SIMD4<Float>
+    let transform: simd_float3x3
+    let geometry: SIMD4<UInt32>
 }

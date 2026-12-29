@@ -10,6 +10,7 @@ struct OverlaySettings: Sendable {
     var rotation: UInt32 = 1
     var zebra = false
     var peak = false
+    var loupePeak = false
     var scope = ScopeMode.off
     var ratio = FrameRatio.gate
 }
@@ -20,13 +21,26 @@ final class PreviewSurface: Sendable {
     struct State: @unchecked Sendable {
         let layer: CAMetalLayer?
         let flags: OverlaySettings
+        var magnifier: CAMetalLayer?
+        var region = SIMD4<Float>(0.5, 0.5, 1, 1)
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State(layer: nil, flags: OverlaySettings()))
+    private let frames = OSAllocatedUnfairLock(initialState: UInt64(0))
+    func receivedFrame() { frames.withLock { $0 &+= 1 } }
+    var frameNumber: UInt64 { frames.withLock { $0 } }
+
     private let bins = OSAllocatedUnfairLock(initialState: [UInt32]())
     func attach(_ layer: CAMetalLayer?, flags: OverlaySettings) {
-        let next = State(layer: layer, flags: flags)
-        state.withLock { $0 = next }
+        state.withLock {
+            $0 = State(layer: layer, flags: flags, magnifier: $0.magnifier, region: $0.region)
+        }
+    }
+    func magnify(_ layer: CAMetalLayer?, region: SIMD4<Float>) {
+        state.withLock {
+            $0.magnifier = layer
+            $0.region = region
+        }
     }
     func snapshot() -> State { state.withLock { $0 } }
     func publish(_ data: [UInt32]) { bins.withLock { $0 = data } }
@@ -92,6 +106,7 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
         autoreleasepool {
             guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
                   CVPixelBufferGetPlaneCount(buffer) == 2, slots.wait(timeout: .now()) == .success else { return }
+            surface.receivedFrame()
             let state = surface.snapshot()
             guard let layer = state.layer, let y = texture(buffer, 0, .r8Unorm), let uv = texture(buffer, 1, .rg8Unorm),
                   let luma = CVMetalTextureGetTexture(y), let chroma = CVMetalTextureGetTexture(uv),
@@ -125,17 +140,31 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
                 compute.endEncoding()
                 bins = counts
             }
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = drawable.texture
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            guard let render = cmd.makeRenderCommandEncoder(descriptor: pass) else { slots.signal(); return }
-            render.setRenderPipelineState(pipeline)
-            render.setFragmentTexture(luma, index: 0)
-            render.setFragmentTexture(chroma, index: 1)
-            render.setFragmentBytes(&params, length: 16, index: 0)
-            render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            render.endEncoding()
+            func draw(_ target: CAMetalDrawable, region: SIMD4<Float>, loupe: Bool) -> Bool {
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = target.texture
+                pass.colorAttachments[0].loadAction = .dontCare
+                pass.colorAttachments[0].storeAction = .store
+                guard let render = cmd.makeRenderCommandEncoder(descriptor: pass) else { return false }
+                var viewport = region
+                var options = params
+                if loupe {
+                    options.y = 0
+                    options.z = flags.loupePeak ? 1 : 0
+                }
+                render.setRenderPipelineState(pipeline)
+                render.setFragmentTexture(luma, index: 0)
+                render.setFragmentTexture(chroma, index: 1)
+                render.setFragmentBytes(&options, length: 16, index: 0)
+                render.setFragmentBytes(&viewport, length: 16, index: 1)
+                render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                render.endEncoding()
+                return true
+            }
+            guard draw(drawable, region: SIMD4(0.5, 0.5, 1, 1), loupe: false) else { slots.signal(); return }
+            if let lens = state.magnifier?.nextDrawable(), draw(lens, region: state.region, loupe: true) {
+                cmd.present(lens)
+            }
             let resources = FrameResources(buffer, y, uv, bins)
             cmd.addCompletedHandler { [surface, slots, resources] completed in
                 defer { slots.signal() }

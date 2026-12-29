@@ -142,6 +142,15 @@ struct NativeDNG {
         return try Self.values(data, entry, little)
     }
 
+    func storageLayout() throws -> String {
+        let entries = try Self.directory(data, raw, little).entries
+        let tile = entries[324] != nil
+        let count = try entries[tile ? 324 : 273].map { try Self.number($0, 4, 4, little) } ?? 0
+        let shape = tile ? "tiles=\(count) \(try tag(322))×\(try tag(323))" :
+            "strips=\(count) rows=\(try tag(278))"
+        return "compression=\(try tag(259)) \(shape)"
+    }
+
     /// Sample the first strip/tile at the same origin as the CVPixelBuffer.
     /// Only a short prefix is needed, even for multi-megabyte compressed DNGs.
     func referenceCodes() throws -> [UInt16] {
@@ -152,6 +161,7 @@ struct NativeDNG {
               let offset = try Self.values(data, offsets, little, prefix: 1).first,
               let length = try Self.values(data, counts, little, prefix: 1).first,
               offset >= 8, length >= 32, offset + length <= Double(data.count) else { return [] }
+        if tiled, let width = try tag(322).first, width < 16 { return [] }
         let start = Int(offset)
         switch try tag(259).first ?? 1 {
         case 1:

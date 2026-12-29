@@ -20,14 +20,7 @@ struct CameraView: View {
             let wide = geo.size.width > geo.size.height
             ZStack(alignment: .top) {
                 if wide {
-                    HStack(spacing: 0) {
-                        FinderView(model: model).aspectRatio(4.0 / 3, contentMode: .fit)
-                        VStack(spacing: 6) {
-                            topBar
-                            Spacer(minLength: 0)
-                            controls
-                        }.padding(.horizontal, 6)
-                    }
+                    landscape(width: geo.size.width, height: geo.size.height + geo.safeAreaInsets.bottom)
                 } else {
                     VStack(spacing: 0) {
                         topBar.frame(height: 50)
@@ -92,43 +85,175 @@ struct CameraView: View {
         withAnimation(.snappy(duration: 0.24)) { model.drawer.toggle() }
     }
 
-    private var topBar: some View {
-        HStack {
-            Menu {
-                Button("Zero Processing · 12 MP") { model.plan.high = false }
-                if model.plan.lens == .wide {
-                    Button("48 MP · Processed") { model.plan.high = true; model.plan.constrain() }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "camera.aperture")
-                    Text(model.plan.high ? "48 MP" : "12 MP")
-                }.padding(.horizontal, 12).frame(height: 38).glassEffect()
+    private var modeMenu: some View {
+        Menu {
+            Button("Zero Processing · 12 MP") { model.plan.high = false }
+            if model.plan.lens == .wide {
+                Button("48 MP · Processed") { model.plan.high = true; model.plan.constrain() }
             }
-            .accessibilityLabel(model.plan.high ? "48 megapixel processed" : "Zero Processing 12 megapixel")
-            Spacer()
-            Button(action: toggleDrawer) {
-                HStack(spacing: 5) {
-                    Image(systemName: "slider.horizontal.3")
-                    Image(systemName: model.drawer ? "chevron.up" : "chevron.down").font(.caption2)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "camera.aperture")
+                Text(model.plan.high ? "48 MP" : "12 MP")
+            }.padding(.horizontal, 7).frame(height: 38).glassEffect()
+        }
+        .accessibilityLabel(model.plan.high ? "48 megapixel processed" : "Zero Processing 12 megapixel")
+    }
+
+    private var tools: some View {
+        Button(action: toggleDrawer) {
+            HStack(spacing: 5) {
+                Image(systemName: "slider.horizontal.3")
+                Image(systemName: model.drawer ? "chevron.up" : "chevron.down").font(.caption2)
+            }
+            .foregroundStyle(model.drawer ? Color.cameraYellow : .white)
+            .frame(width: 62, height: 38).glassEffect()
+        }.accessibilityLabel("Camera tools")
+    }
+
+    private var formatMenu: some View {
+        Menu {
+            ForEach(model.plan.formats, id: \.self) { kind in
+                Button { model.plan.format = kind } label: {
+                    if model.plan.format == kind { Label(kind.label, systemImage: "checkmark") }
+                    else { Text(kind.label) }
                 }
-                .foregroundStyle(model.drawer ? Color.cameraYellow : .white)
-                .frame(width: 62, height: 38).glassEffect()
-            }.accessibilityLabel("Camera tools")
-            Spacer()
-            Menu {
-                ForEach(model.plan.formats, id: \.self) { kind in
-                    Button { model.plan.format = kind } label: {
-                        if model.plan.format == kind { Label(kind.label, systemImage: "checkmark") }
-                        else { Text(kind.label) }
+            }
+        } label: {
+            Text(model.plan.format == .raw ? "RAW" : model.plan.format.rawValue)
+                .foregroundStyle(Color.cameraYellow)
+                .frame(minWidth: 74, minHeight: 38).glassEffect()
+        }
+        .accessibilityLabel(model.plan.format.label)
+    }
+
+    private var thumbnail: some View {
+        Button { model.panel = .review } label: {
+            Group {
+                if let thumb = model.thumbnail {
+                    Image(uiImage: thumb).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "photo.on.rectangle").font(.title3)
+                }
+            }
+            .frame(width: 52, height: 52)
+            .background(.white.opacity(0.1))
+            .clipShape(.rect(cornerRadius: 15))
+            .overlay(RoundedRectangle(cornerRadius: 15).stroke(.white.opacity(0.28), lineWidth: 0.8))
+        }
+        .accessibilityLabel("Review LumenRaw album")
+    }
+
+    private var timerMenu: some View {
+        Menu {
+            ForEach([0, 3, 5, 10], id: \.self) { delay in
+                Button(delay == 0 ? "Off" : "\(delay) seconds") { model.timer = delay }
+            }
+        } label: {
+            VStack(spacing: 1) {
+                Image(systemName: "timer").font(.title2)
+                if model.timer > 0 { Text("\(model.timer)s").font(.caption.bold()) }
+            }
+            .foregroundStyle(model.timer == 0 ? Color.white : .cameraYellow)
+            .frame(width: 52, height: 52).glassEffect()
+        }.accessibilityLabel("Self-timer")
+    }
+
+    private var shutter: some View {
+        Button(action: model.shutter) {
+            ZStack {
+                Circle().stroke(.white, lineWidth: 3).frame(width: 76, height: 76)
+                if model.busy {
+                    ProgressView().tint(.cameraYellow)
+                } else if model.remaining > 0 {
+                    RoundedRectangle(cornerRadius: 7).fill(Color.cameraYellow).frame(width: 28, height: 28)
+                } else {
+                    Circle().fill(.white).frame(width: 65, height: 65)
+                }
+            }
+        }
+        .accessibilityLabel(model.remaining > 0 ? "Cancel timer" : "Take photo")
+        .disabled(!model.active || model.busy)
+        .opacity(model.active ? 1 : 0.45)
+    }
+
+    private func lenses(vertical: Bool) -> some View {
+        let stack = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+        return stack {
+            ForEach([RearLens.ultraWide, .wide], id: \.self) { lens in
+                let selected = model.plan.lens == lens
+                Button { model.switchLens(lens) } label: {
+                    Text(lens == .wide ? "1×" : "0.5×")
+                        .font(.subheadline.weight(.semibold)).monospacedDigit()
+                        .foregroundStyle(selected ? Color.cameraYellow : Color.white)
+                        .frame(width: 60, height: 38)
+                        .background(.white.opacity(selected ? 0.16 : 0), in: Capsule())
+                }.accessibilityLabel(lens.title)
+            }
+        }
+        .padding(3).glassEffect()
+    }
+
+    private func landscape(width: CGFloat, height: CGFloat) -> some View {
+        let gate = height * 4 / 3
+        let margin = (width - gate - 230) / 2
+        return ZStack(alignment: .topLeading) {
+            FinderView(model: model)
+                .frame(width: gate, height: height)
+                .overlay(alignment: .bottomTrailing) {
+                    if let dial = model.dial {
+                        PrecisionDial(model: model, dial: dial).id(dial)
+                            .frame(width: min(350, gate - 60), height: 76)
+                            .background(.black.opacity(0.7), in: .rect(cornerRadius: 19))
+                            .overlay(RoundedRectangle(cornerRadius: 19).stroke(.white.opacity(0.2)))
+                            .padding(.trailing, max(12, -margin + 12)).padding(.bottom, 18)
+                            .disabled(model.locked)
                     }
                 }
-            } label: {
-                Text(model.plan.format == .raw ? "RAW" : model.plan.format.rawValue)
-                    .foregroundStyle(Color.cameraYellow)
-                    .frame(minWidth: 74, minHeight: 38).glassEffect()
+                .offset(x: 80 + margin)
+            HStack(spacing: 0) {
+                VStack(spacing: 9) {
+                    modeMenu
+                    formatMenu
+                    Spacer(minLength: 0)
+                    lenses(vertical: true)
+                    tools
+                    Spacer(minLength: 0)
+                    thumbnail
+                }
+                .font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.75)
+                .frame(width: 80).disabled(model.locked)
+                Spacer(minLength: 0)
+                HStack(spacing: 6) {
+                    ControlStrip(model: model, vertical: true)
+                        .frame(width: 65).disabled(model.locked)
+                    VStack(spacing: 0) {
+                        timerMenu.disabled(model.locked)
+                        Spacer(minLength: 0)
+                        shutter
+                        Spacer(minLength: 0)
+                        VStack(spacing: 3) {
+                            Text("ISO \(Int(model.reading.iso.rounded()))")
+                            Text(Controls.duration(model.reading.seconds))
+                            Text(model.plan.ratio.rawValue)
+                        }
+                        .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                        .frame(height: 52)
+                    }
+                }.frame(width: 150)
             }
-            .accessibilityLabel(model.plan.format.label)
+            .padding(.vertical, 18)
+        }
+        .frame(width: width, height: height, alignment: .topLeading)
+    }
+
+    private var topBar: some View {
+        HStack {
+            modeMenu
+            Spacer()
+            tools
+            Spacer()
+            formatMenu
         }
         .font(.subheadline.weight(.semibold)).padding(.horizontal, 12)
         .disabled(model.locked)
@@ -147,19 +272,7 @@ struct CameraView: View {
                             Text("\(Int(model.reading.kelvin.rounded())) K")
                             Text(model.plan.ratio.rawValue)
                         }.monospacedDigit().font(.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 0) {
-                            ForEach([RearLens.ultraWide, .wide], id: \.self) { lens in
-                                let selected = model.plan.lens == lens
-                                Button { model.switchLens(lens) } label: {
-                                    Text(lens == .wide ? "1×" : "0.5×")
-                                        .font(.subheadline.weight(.semibold)).monospacedDigit()
-                                        .foregroundStyle(selected ? Color.cameraYellow : Color.white)
-                                        .frame(width: 60, height: 38)
-                                        .background(.white.opacity(selected ? 0.16 : 0), in: Capsule())
-                                }.accessibilityLabel(lens.title)
-                            }
-                        }
-                        .padding(3).glassEffect()
+                        lenses(vertical: false)
                     }
                 }
             }
@@ -168,50 +281,12 @@ struct CameraView: View {
             ControlStrip(model: model).disabled(model.locked)
             ZStack {
                 HStack {
-                    Button { model.panel = .review } label: {
-                        Group {
-                            if let thumb = model.thumbnail {
-                                Image(uiImage: thumb).resizable().scaledToFill()
-                            } else {
-                                Image(systemName: "photo.on.rectangle").font(.title3)
-                            }
-                        }
-                        .frame(width: 52, height: 52)
-                        .background(.white.opacity(0.1))
-                        .clipShape(.rect(cornerRadius: 15))
-                        .overlay(RoundedRectangle(cornerRadius: 15).stroke(.white.opacity(0.28), lineWidth: 0.8))
-                    }
-                    .accessibilityLabel("Review LumenRaw album")
+                    thumbnail
                     Spacer()
-                    Menu {
-                        ForEach([0, 3, 5, 10], id: \.self) { delay in
-                            Button(delay == 0 ? "Off" : "\(delay) seconds") { model.timer = delay }
-                        }
-                    } label: {
-                        VStack(spacing: 1) {
-                            Image(systemName: "timer").font(.title2)
-                            if model.timer > 0 { Text("\(model.timer)s").font(.caption.bold()) }
-                        }
-                        .foregroundStyle(model.timer == 0 ? Color.white : .cameraYellow)
-                        .frame(width: 52, height: 52).glassEffect()
-                    }.accessibilityLabel("Self-timer")
+                    timerMenu
                 }
                 .disabled(model.locked)
-                Button(action: model.shutter) {
-                    ZStack {
-                        Circle().stroke(.white, lineWidth: 3).frame(width: 76, height: 76)
-                        if model.busy {
-                            ProgressView().tint(.cameraYellow)
-                        } else if model.remaining > 0 {
-                            RoundedRectangle(cornerRadius: 7).fill(Color.cameraYellow).frame(width: 28, height: 28)
-                        } else {
-                            Circle().fill(.white).frame(width: 65, height: 65)
-                        }
-                    }
-                }
-                .accessibilityLabel(model.remaining > 0 ? "Cancel timer" : "Take photo")
-                .disabled(!model.active || model.busy)
-                .opacity(model.active ? 1 : 0.45)
+                shutter
             }
             .padding(.horizontal, 26).frame(height: 88)
         }.padding(.horizontal, 6)
@@ -255,8 +330,15 @@ private struct CameraDrawer: View {
                     }
                     GridRow {
                         tool("Zebras", "sun.max", $model.zebras)
-                        tool("Focus peaking", "viewfinder", $model.peaking)
+                        Text(model.plan.lens == .wide ? "1× · AF / MF" : "0.5× · Fixed focus").font(.caption).foregroundStyle(.secondary)
                     }
+                }
+                HStack {
+                    Label("Focus peaking", systemImage: "viewfinder")
+                    Spacer()
+                    Picker("Focus peaking", selection: $model.peaking) {
+                        ForEach(Peaking.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 180)
                 }
                 HStack {
                     Label("Histogram", systemImage: "chart.bar.fill")

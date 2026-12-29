@@ -5,6 +5,7 @@ enum StabilizationChecks {
     static func run() throws {
         try exposure()
         try raw()
+        try Phase12Checks.run()
         try logs()
         print("PASS  Phase 1.1 exposure transitions, sample alignment, DNG color and persistent log recovery")
     }
@@ -28,7 +29,7 @@ enum StabilizationChecks {
             precondition(long.seconds == 1 && long.iso == high && long.frameSeconds == 1)
             let restricted = try resolve(Controls(shutter: 1), ceiling: 0.25)
             precondition(restricted.seconds == 0.25 && restricted.frameSeconds == 0.25)
-            let back = try resolve(Controls(iso: 100), time: 1)
+            let back = try resolve(Controls(), time: 1)
             precondition(back.seconds == ExposurePlan.preview && back.frameSeconds == ExposurePlan.preview)
             for invalid in [Double.nan, .infinity, -.infinity, 0, -1] {
                 let a = try resolve(Controls(iso: 100), time: invalid)

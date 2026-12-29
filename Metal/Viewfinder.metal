@@ -22,8 +22,9 @@ inline float3 videoRGB(float y, float2 cbcr, uint sd) {
 }
 
 fragment half4 viewPixel(Vertex v [[stage_in]], texture2d<half> y [[texture(0)]],
-                         texture2d<half> uv [[texture(1)]], constant uint4& p [[buffer(0)]]) {
-    float2 t = v.uv;
+                         texture2d<half> uv [[texture(1)]], constant uint4& p [[buffer(0)]],
+                         constant float4& viewport [[buffer(1)]]) {
+    float2 t = viewport.xy + (v.uv - 0.5f) * viewport.zw;
     if (p.x == 1) t = float2(t.y, 1 - t.x);
     if (p.x == 2) t = 1 - t;
     if (p.x == 3) t = float2(1 - t.y, t.x);
@@ -45,7 +46,7 @@ fragment half4 viewPixel(Vertex v [[stage_in]], texture2d<half> y [[texture(0)]]
         float2 sobel = 0.25f * float2(tr + 2*right + br - tl - 2*left - bl,
                                     bl + 2*bottom + br - tl - 2*top - tr);
         float edge = smoothstep(0.045f, 0.105f, length(sobel));
-        rgb = mix(rgb, float3(0, 1, 1), edge);
+        rgb = mix(rgb, float3(1.0f, 0.16f, 0.14f), edge);
     }
     return half4(half3(rgb), 1);
 }
