@@ -368,7 +368,7 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
     threadgroup float scratch[544];
     float accum[46]={0};
     float2 level(ref.get_width(),ref.get_height());
-    float2 dim(params.xy);
+    float2 dim = float2(float(params.x), float(params.y));
     for (uint k=tid;k<4096;k+=256) {
         float2 xy=round((float2(k%64,k/64)+0.5f)*(level-4)/64.0f)+1;
         float2 uv=(xy+0.5f)/level;
