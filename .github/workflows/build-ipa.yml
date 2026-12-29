@@ -16,7 +16,18 @@ permissions:
   contents: read
 
 jobs:
+  host:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run host checks
+        run: bash Tests/run.sh
+
   build:
+    needs: host
     runs-on: xcode-27
     timeout-minutes: 25
     env:
@@ -26,10 +37,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Run host checks
-        run: |
-          bash Tests/run.sh
 
       - name: Verify the Apple toolchain
         run: |
