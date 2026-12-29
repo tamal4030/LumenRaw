@@ -131,14 +131,23 @@ actor PhotoExporter: PhotoExporting {
             guard let developer else { throw CameraFailure("RAW developer unavailable.") }
             master = try developer.develop(still)
         }
+        return try encode(shot,master: master,delivered: delivered,crop: crop,context: context,
+                          metadata: still.photo.metadata,gainMap: gainMap,makerNotes: makerNotes,to: url)
+    }
+
+    private func encode(_ shot: Shot, master: CGImage, delivered: PixelSize, crop: Crop, context: CIContext,
+                        metadata: [String:Any], gainMap: GainMap? = nil, makerNotes: Any? = nil,
+                        long: LongImage? = nil, to url: URL) throws -> PixelSize {
+        let plan = shot.plan
+        guard let space = CGColorSpace(name: CGColorSpace.displayP3) else { throw CameraFailure("No P3 space.") }
         let type: UTType
         let format: CIFormat
         var options: [String: Any] = [
             kCGImagePropertyOrientation as String: shot.orientation,
             kCGImageDestinationLossyCompressionQuality as String: 1.0
         ]
-        var tiff = (still.photo.metadata[kCGImagePropertyTIFFDictionary as String] as? [String: Any]) ?? [:]
-        tiff[kCGImagePropertyTIFFImageDescription as String] = shot.description.replacingOccurrences(of: "×", with: "x")
+        var tiff = (metadata[kCGImagePropertyTIFFDictionary as String] as? [String: Any]) ?? [:]
+        tiff[kCGImagePropertyTIFFImageDescription as String] = (long?.description ?? shot.description).replacingOccurrences(of: "×", with: "x")
         tiff[kCGImagePropertyTIFFOrientation as String] = shot.orientation
         tiff[kCGImagePropertyTIFFCompression as String] = nil
         switch plan.format {
@@ -157,10 +166,16 @@ actor PhotoExporter: PhotoExporting {
         case .raw: throw CameraFailure("DNG requires a native Bayer capture.")
         }
         options[kCGImagePropertyTIFFDictionary as String] = tiff
-        var exif = (still.photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]) ?? [:]
+        var exif = (metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]) ?? [:]
         exif[kCGImagePropertyExifPixelXDimension as String] = crop.size.width
         exif[kCGImagePropertyExifPixelYDimension as String] = crop.size.height
         exif[kCGImagePropertyExifColorSpace as String] = 65535
+        if let long {
+            exif[kCGImagePropertyExifExposureTime as String] = long.effective
+            exif[kCGImagePropertyExifISOSpeedRatings as String] = [Int(shot.reading.iso.rounded())]
+            exif[kCGImagePropertyExifUserComment as String] = long.description
+            exif[kCGImagePropertyExifExposureMode as String] = 1
+        }
         options[kCGImagePropertyExifDictionary as String] = exif
         options[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
         let bitmap: CGImage
@@ -173,6 +188,8 @@ actor PhotoExporter: PhotoExporting {
             }
             bitmap = converted
         }
+        if let long, plan.format == .heic, long.style != .motionSmooth,
+           try hdrHEIC(long,master: master,tags: options,crop: crop,url: url) { return delivered }
         guard let writer = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
             throw CameraFailure("Could not prepare the \(plan.formatLabel) encoder.")
         }
@@ -207,5 +224,79 @@ actor PhotoExporter: PhotoExporting {
         if expected != nil && !preserved {
             throw CameraFailure("The encoder did not retain the camera HDR gain map.")
         }
+    }
+}
+
+extension PhotoExporter {
+    /// Let Core Image encode the P3 pair as a Main10 base plus an ISO gain map.
+    /// Some devices drop EXIF or switch bit depth. Validate before accepting.
+    private func hdrHEIC(_ image: LongImage, master: CGImage, tags: [String:Any], crop: Crop, url: URL) throws -> Bool {
+        guard let linear = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
+              let p3 = CGColorSpace(name: CGColorSpace.displayP3),
+              let device = MTLCreateSystemDefaultDevice(), os_proc_available_memory() > 1_200_000_000 else { return false }
+        let ctx = CIContext(mtlDevice: device,options: [.workingColorSpace: linear,.cacheIntermediates: false])
+        let pixels = Data(bytesNoCopy: image.buffer.contents(),count: image.buffer.length,deallocator: .none)
+        let scene = CIImage(bitmapData: pixels,bytesPerRow: 4032*16,size: CGSize(width: 4032,height: 3024),
+                            format: .RGBAf,colorSpace: linear)
+        let rect = CGRect(x: crop.x,y: 3024-crop.y-crop.size.height,width: crop.size.width,height: crop.size.height)
+        let hdr = scene.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX,y: -rect.minY))
+        let base = CIImage(cgImage: master).settingProperties(tags)
+        do {
+            try ctx.writeHEIF10Representation(of: base,to: url,colorSpace: p3,options: [.hdrImage: hdr])
+            if let src = CGImageSourceCreateWithURL(url as CFURL,nil),
+               let info = CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [String:Any],
+               let exif = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
+               exif[kCGImagePropertyExifUserComment as String] as? String == image.description,
+               let seconds = exif[kCGImagePropertyExifExposureTime as String] as? Double,
+               abs(seconds-image.effective) < 0.001,
+               info[kCGImagePropertyDepth as String] as? Int == 10,
+               (info[kCGImagePropertyOrientation as String] as? Int ?? 1) == image.shot.orientation,
+               image.shot.location == nil || info[kCGImagePropertyGPSDictionary as String] != nil,
+               GainMap.read(src) != nil { return true }
+        } catch { LogStore.shared.warning("Long HEIC HDR | \(error.localizedDescription)") }
+        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        LogStore.shared.warning("Using verified SDR Main10 output because HDR metadata did not round-trip.")
+        return false
+    }
+
+    func saveLong(_ image: LongImage, into album: PhotoAlbum) async throws {
+        let shot = image.shot
+        let crop = shot.plan.ratio.crop(.gate)
+        let failure = CameraFailure("Cannot render the long exposure.")
+        guard let device = MTLCreateSystemDefaultDevice(), let space = CGColorSpace(name: CGColorSpace.displayP3),
+              let function = device.makeDefaultLibrary()?.makeFunction(name: "long_master"),
+              let queue = device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
+              let out = device.makeBuffer(length: crop.size.pixels*8,options: .storageModeShared),
+              let e = cmd.makeComputeCommandEncoder() else { throw failure }
+        e.setComputePipelineState(try device.makeComputePipelineState(function: function))
+        e.setBuffer(image.buffer,offset: 0,index: 0)
+        e.setBuffer(out,offset: 0,index: 1)
+        var region = SIMD4(UInt32(crop.x),UInt32(crop.y),UInt32(crop.size.width),UInt32(4032))
+        e.setBytes(&region,length: 16,index: 2)
+        e.dispatchThreads(MTLSize(width: crop.size.width,height: crop.size.height,depth: 1),
+                          threadsPerThreadgroup: MTLSize(width: 16,height: 16,depth: 1))
+        e.endEncoding()
+        let complete: Bool = await withCheckedContinuation { result in
+            cmd.addCompletedHandler { result.resume(returning: $0.status == .completed) }
+            cmd.commit()
+        }
+        guard complete else { throw failure }
+        let url = try LongFiles.folder("Exports").appending(path: "\(UUID()).\(shot.plan.format.rawValue.lowercased())")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try autoreleasepool {
+            let data = Data(bytesNoCopy: out.contents(),count: out.length,deallocator: .none)
+            let alpha = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+            guard let provider = CGDataProvider(data: data as CFData),
+                  let master = CGImage(width: crop.size.width,height: crop.size.height,bitsPerComponent: 16,
+                                       bitsPerPixel: 64,bytesPerRow: crop.size.width*8,space: space,
+                                       bitmapInfo: [.byteOrder16Little,alpha],provider: provider,decode: nil,
+                                       shouldInterpolate: false,intent: .defaultIntent) else { throw failure }
+            let ctx = CIContext(mtlDevice: device,options: [.workingColorSpace: space,.cacheIntermediates: false])
+            _ = try withExtendedLifetime(out) {
+                try encode(shot,master: master,delivered: .gate,crop: crop,context: ctx,metadata: [:],long: image,to: url)
+            }
+        }
+        try await album.importFile(url,shot: shot)
+        LogStore.shared.notice("Saved \(image.description) \(shot.plan.formatLabel)")
     }
 }

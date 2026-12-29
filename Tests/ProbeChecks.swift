@@ -18,6 +18,7 @@ enum ProbeChecks {
         checkMotion()
         checkContainers()
         try CameraChecks.run()
+        try Phase2VectorTests.run()
         try StabilizationChecks.run()
         print("PASS  FourCC, dimensions, JSON, motion timing and HEIF primary item parsing")
     }

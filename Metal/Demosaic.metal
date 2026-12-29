@@ -51,17 +51,17 @@ inline float saturationMask(Mosaic raw, int2 p, constant Calibration& c) {
 
 // Compress luminance, then fit the entire chroma vector into the available
 // P3 gamut with a single scale. This keeps the neutral axis and hue intact.
-inline float3 shoulder(float3 linear, float clipped, bool natural) {
+inline float3 shoulder(float3 linear, float clipped, bool natural, float toe) {
     float y = dot(linear, float3(0.2289746f, 0.6917385f, 0.0792869f));
     float light = max(0.0f, y);
     // Global, black-anchored toe. The shoulder has unit slope at the join.
-    float lifted = natural ? light * (1.0f + 0.24f * exp(-light / 0.075f)) : light;
-    float knee = natural ? 0.58f : 0.75f;
-    float head = 1.0f - knee;
-    float mapped = lifted > knee ? 1.0f - head * exp(-(lifted - knee) / head) : lifted;
+    float lifted = light * (1.0f + 0.86f * pow(max(0.0f, 1.0f-light), 1.18f) * light / (light + toe));
+    float mapped = natural
+        ? (lifted > 0.78f ? 1.0f - 0.22f * exp(-(lifted - 0.78f) / 0.22f) : lifted)
+        : min(1.0f, light);
     float peak = max(linear.r, max(linear.g, linear.b));
     float saturation = (peak - min(linear.r, min(linear.g, linear.b))) / max(peak, 1e-7f);
-    float vibrance = natural ? 1.0f + 0.07f * saturate(1.0f - saturation) : 1.0f;
+    float vibrance = natural ? 1.0f + 0.22f * saturate(1.0f - saturation) : 1.0f;
     float3 chroma = (linear - y) * (vibrance * mapped / max(light, 1e-7f));
     float top = max(chroma.r, max(chroma.g, chroma.b));
     float bottom = min(chroma.r, min(chroma.g, chroma.b));
@@ -130,7 +130,7 @@ kernel void developBayer(Mosaic raw [[texture(0)]], Green g [[texture(1)]],
         uint stride = (target.get_width() + 14) / 15;
         samples[(at.y / 15) * stride + at.x / 15] = float4(linear, 1);
     }
-    linear = shoulder(linear, clipped, c.geometry.w != 0u);
+    linear = shoulder(linear / c.limits.w, clipped, c.geometry.w != 0u, c.limits.z);
     // Display P3 uses the sRGB transfer curve. Encode once into RGBA16Unorm.
     float3 encoded = select(1.055f * pow(max(linear, 0.0f), float3(1.0f/2.4f)) - 0.055f,
                             12.92f * linear, linear <= 0.0031308f);

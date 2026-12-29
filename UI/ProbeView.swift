@@ -8,6 +8,14 @@ struct ProbeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 header
+                if !model.running {
+                    NavigationLink {
+                        DeviceProbeRunner()
+                    } label: {
+                        Label("Run Phase 2–4 Calibration Probes",systemImage: "camera.metering.center.weighted")
+                            .frame(maxWidth: .infinity)
+                    }.buttonStyle(.glass)
+                }
                 if let message = model.message {
                     Text(message).font(.callout).foregroundStyle(.orange)
                 }

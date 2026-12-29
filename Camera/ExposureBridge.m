@@ -42,3 +42,12 @@ NSString *LRSetExposure(AVCaptureDevice *device, BOOL automatic,
         return [NSString stringWithFormat:@"%@ | %@", exception.name, exception.reason];
     }
 }
+
+#import <mach/mach.h>
+
+uint64_t LRProcessFootprint(void) {
+    task_vm_info_data_t vm = {0};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    kern_return_t result = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n);
+    return result == KERN_SUCCESS ? vm.phys_footprint : 0;
+}

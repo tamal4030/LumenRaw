@@ -1,7 +1,10 @@
 #import <AVFoundation/AVFoundation.h>
 #import "../Diagnostics/CrashSignals.h"
+#include "../Docs/Codex/SharedABI/LumenRawABI.h"
+#include "../Processing/CheckpointCRC.h"
 
 NS_ASSUME_NONNULL_BEGIN
+uint64_t LRProcessFootprint(void);
 // A nil result means success. No exception is allowed to unwind a Swift frame.
 NSString * _Nullable LRSetExposure(AVCaptureDevice *device, BOOL automatic,
     CMTime duration, float iso, CMTime frame, float bias, BOOL setBias,

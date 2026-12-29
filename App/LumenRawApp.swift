@@ -4,6 +4,15 @@ import SwiftUI
 struct LumenRawApp: App {
     init() {
         CrashHandler.install()
+        precondition(MemoryLayout<FrameTelemetryRecord>.stride == 136 &&
+                     MemoryLayout<LrawGyroSample>.stride == 96 &&
+                     MemoryLayout<LrawCheckpointHeader>.stride == 128 &&
+                     MemoryLayout<LRLinearizeParams>.stride == 80 &&
+                     MemoryLayout<LRLightTrailParams>.stride == 80 &&
+                     MemoryLayout<LRMotionSmoothParams>.stride == 64 &&
+                     MemoryLayout<LRP2State>.stride == 32 &&
+                     MemoryLayout<LRSparseDarkEntry>.stride == 8 &&
+                     MemoryLayout<LRBulbParams>.stride == 96)
         let system = SystemSnapshot.read()
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"

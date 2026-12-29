@@ -1,0 +1,485 @@
+#include "../Docs/Codex/SharedABI/LumenRawABI.h"
+using FRead = texture2d<float, access::read>;
+using FWrite = texture2d<float, access::write>;
+using FRW = texture2d<float, access::read_write>;
+using URead = texture2d<uint, access::read>;
+
+inline uint2 clampU2(int2 p, uint2 size) {
+    return uint2(clamp(p, int2(0), int2(size)-1));
+}
+inline float4 readBilinearRGBA32F(FRead t, float2 xy) {
+    uint2 dim(t.get_width(), t.get_height());
+    int2 p = int2(floor(xy));
+    float2 f = fract(xy);
+    return mix(mix(t.read(clampU2(p, dim)), t.read(clampU2(p+int2(1,0),dim)), f.x),
+               mix(t.read(clampU2(p+int2(0,1),dim)), t.read(clampU2(p+1,dim)), f.x), f.y);
+}
+inline float readBilinearR32F(FRead t, float2 xy) { return readBilinearRGBA32F(t,xy).r; }
+inline float2 neumaierAdd(float2 acc, float x) {
+    float s = acc.x, t = s+x;
+    float c = acc.y + (fabs(s) >= fabs(x) ? ((s-t)+x) : ((x-t)+s));
+    return float2(t,c);
+}
+constant float3 p3Y = float3(0.2289746f,0.6917385f,0.0792869f);
+inline float peak(float3 c) { return max(c.x,max(c.y,c.z)); }
+inline float minimumColor(float3 c) { return min(c.x,min(c.y,c.z)); }
+
+kernel void linearize_raw_bayer(URead rawIn [[texture(0)]], FWrite linOut [[texture(1)]],
+    constant LRLinearizeParams& p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    float4 black(p.blackLevel0,p.blackLevel1,p.blackLevel2,p.blackLevel3);
+    float b = black[(gid.x&1u) + 2*(gid.y&1u)];
+    float code = float((rawIn.read(gid).x >> p.rawShift) & p.rawMask) * p.dngScaleFactor;
+    float span = 1.0f/p.invWhiteSpan + p.blackLevel0 - b;
+    linOut.write(float4((code-b)*p.exposureScale/span),gid);
+}
+
+inline float3 unpack(URead t, int2 q, uint ten) {
+    uint3 value = t.read(clampU2(q,uint2(t.get_width(),t.get_height()))).rgb;
+    return float3(ten ? ((value >> 6u) & 1023u) : value);
+}
+inline float3 codeAt(URead t, float2 xy, uint ten) {
+    int2 p = int2(floor(xy));
+    float2 f = fract(xy);
+    return mix(mix(unpack(t,p,ten),unpack(t,p+int2(1,0),ten),f.x),
+               mix(unpack(t,p+int2(0,1),ten),unpack(t,p+1,ten),f.x),f.y);
+}
+inline float3 videoP3(float y, float2 c, constant LRLinearizeParams& p) {
+    if (p.is10Bit) {
+        y = p.isFullRange ? y/1023.0f : (y-64.0f)/876.0f;
+        c = (c-512.0f)/(p.isFullRange ? 1023.0f : 896.0f);
+    } else {
+        y = p.isFullRange ? y/255.0f : (y-16.0f)/219.0f;
+        c = (c-128.0f)/(p.isFullRange ? 255.0f : 224.0f);
+    }
+    float3 rgb = y + (p.ycbcrMatrixID == 2 ?
+        float3(1.4746f*c.y, -0.164553f*c.x-0.571353f*c.y, 1.8814f*c.x) :
+        (p.ycbcrMatrixID == 0 ? float3(1.402f*c.y,-0.344136f*c.x-0.714136f*c.y,1.772f*c.x) :
+        float3(1.5748f*c.y,-0.187324f*c.x-0.468124f*c.y,1.8556f*c.x)));
+    if (p.transferID == 3) {
+        rgb = select((exp((rgb-0.55991073f)/0.17883277f)+0.28466892f)/12.0f,
+                     rgb*abs(rgb)/3.0f,rgb<=0.5f)*p.hlgWhiteScale;
+    } else if (p.transferID == 2) {
+        rgb = select(pow(max((rgb+0.099f)/1.099f,0.0f),float3(1.0f/0.45f)),rgb/4.5f,rgb<0.081f);
+    } else if (p.transferID == 1) {
+        rgb = select(pow(max((rgb+0.055f)/1.055f,0.0f),float3(2.4f)),rgb/12.92f,rgb<=0.04045f);
+    }
+    if (p.gamutID == 1) {
+        rgb = float3x3(float3(1.343578f,-0.065298f,0.002822f),
+                       float3(-0.282180f,1.075788f,-0.019598f),
+                       float3(-0.061398f,-0.010490f,1.016776f))*rgb;
+    } else if (p.gamutID == 2) {
+        rgb = float3x3(float3(0.822462f,0.033194f,0.017083f),
+                       float3(0.177538f,0.966806f,0.072397f),
+                       float3(0,0,0.910520f))*rgb;
+    }
+    return rgb*p.exposureScale;
+}
+kernel void linearize_video_yuv_to_p3(URead yPlane [[texture(0)]], URead cbcr [[texture(1)]],
+    FWrite p3Out [[texture(2)]], constant LRLinearizeParams& p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    float y = unpack(yPlane,int2(gid),p.is10Bit).x;
+    float2 c = codeAt(cbcr,float2(gid)*0.5f+float2(p.chromaOffsetX,-0.25f),p.is10Bit).xy;
+    p3Out.write(float4(videoP3(y,c,p),1),gid);
+}
+
+// All warps are inverse gathers in unrotated sensor coordinates. The solver
+// composes its correction in [-1,1] before applying the per-row gyro seed.
+struct WarpState { float3x3 correction; float error; uint drop; };
+inline float2 project(float3 v) { return v.xy/v.z; }
+inline float2 warpPoint(float2 uv, device const float* rows, device const WarpState& warp, float2 dim) {
+    float2 q = (project(warp.correction*float3(uv*2-1,1))+1)*0.5f*dim-0.5f;
+    device const float* a = rows + 9*int(clamp(q.y,0.0f,dim.y-1));
+    float3 v(q,1);
+    return project(float3(dot(float3(a[0],a[1],a[2]),v),dot(float3(a[3],a[4],a[5]),v),
+                          dot(float3(a[6],a[7],a[8]),v)));
+}
+kernel void linearize_registered(URead luma [[texture(0)]], URead uv [[texture(1)]], FWrite out [[texture(2)]],
+    constant LRLinearizeParams& p [[buffer(0)]], device const float* rows [[buffer(1)]],
+    device const WarpState& warp [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    float2 dim(luma.get_width(),luma.get_height());
+    float2 q = warpPoint((float2(g)+0.5f)/dim,rows,warp,dim);
+    if (warp.drop || !all(isfinite(q)) || any(q<0) || any(q>dim-1)) {
+        out.write(float4(0),g);
+        return;
+    }
+    float y = codeAt(luma,q,p.is10Bit).x;
+    float2 c = codeAt(uv,q*0.5f+float2(p.chromaOffsetX,-0.25f),p.is10Bit).xy;
+    out.write(float4(videoP3(y,c,p),1),g);
+}
+
+inline float3 skirt(FRead frame, uint2 g, float3 value, float guardLevel) {
+    if (peak(value)<guardLevel || minimumColor(value)>=guardLevel) return value;
+    float3 total(0);
+    float w = 0;
+    for (int j=-4; j<=4; ++j) for (int i=-4; i<=4; ++i) {
+        int r2 = i*i+j*j;
+        if (r2<4 || r2>16) continue;
+        float4 q = frame.read(clampU2(int2(g)+int2(i,j),uint2(frame.get_width(),frame.get_height())));
+        float y = dot(q.rgb,p3Y);
+        if (q.a==0 || peak(q.rgb)>=guardLevel || y<=0.0001f) continue;
+        float k = (peak(q.rgb)-minimumColor(q.rgb)+0.02f)*y;
+        total += k*q.rgb/y;
+        w += k;
+    }
+    if (w<=0) return value;
+    return mix(value,total*(dot(value,p3Y)/w),smoothstep(0.85f*guardLevel,guardLevel,peak(value)));
+}
+
+kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [[texture(1)]],
+    FRW bgStats [[texture(2)]], FRW trailSum [[texture(3)]], FRW trailMeta [[texture(4)]],
+    constant LRLightTrailParams& p [[buffer(0)]], constant float* rowH [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    (void)rowH; // Fused YUV + rolling shutter gather already wrote validMask to alpha.
+    float4 input = frameIn.read(gid);
+    float3 bg = p.frameIndex ? bgMean.read(gid).rgb : float3(0);
+    float2 stats = p.frameIndex ? bgStats.read(gid).rg : float2(0);
+    float4 t = p.frameIndex ? trailSum.read(gid) : float4(0);
+    float2 meta = p.frameIndex ? trailMeta.read(gid).rg : float2(0);
+    float sigma = sqrt(max(stats.y/max(stats.x-1,1.0f),p.sigmaFloor*p.sigmaFloor));
+    float tau = max(p.tauTrailAbs,p.kTrail*sigma);
+    if (p.decayGamma<1 && t.a>0) {
+        t *= p.decayGamma;
+        meta.y *= p.decayGamma;
+        meta.x += log(p.decayGamma);
+        if (t.a<1e-6f || meta.y<0.25f*tau) { t=float4(0); meta=float2(0); }
+    }
+    if (input.a>0) {
+        float dy = dot(input.rgb-bg,p3Y);
+        bool warm = stats.x<float(p.warmupFrames);
+        if (warm || (dy<=max(p.tauBgAbs,p.kBg*sigma) && abs(dy)<=p.kDark*sigma)) {
+            if (stats.x>=float(p.nBgCap)) stats.y *= (stats.x-2)/(stats.x-1);
+            stats.x = min(stats.x+1,float(p.nBgCap));
+            bg += (input.rgb-bg)/stats.x;
+            stats.y += dy*dot(input.rgb-bg,p3Y);
+        }
+        if (!warm && dy>tau) {
+            float4 hit(skirt(frameIn,gid,input.rgb,p.cGuard),1);
+            float z = p.beta*dy;
+            if (t.a==0) { t=hit; meta.x=z; }
+            else if (z>meta.x) { t=t*exp(meta.x-z)+hit; meta.x=z; }
+            else t += exp(z-meta.x)*hit;
+            meta.y = max(meta.y,dy);
+        }
+    }
+    bgMean.write(float4(bg,tau),gid);
+    bgStats.write(float4(stats,0,0),gid);
+    trailSum.write(t,gid);
+    trailMeta.write(float4(meta,0,0),gid);
+}
+
+kernel void longexp_motion_smooth_step(FRead frameIn [[texture(0)]], FRW meanTex [[texture(1)]],
+    FRW varMeta [[texture(2)]], device LRP2State* p2Half [[buffer(0)]],
+    constant LRMotionSmoothParams& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    (void)p2Half;
+    float4 input = frameIn.read(gid);
+    float4 mu = p.frameIndex ? meanTex.read(gid) : float4(0);
+    float4 s = p.frameIndex ? varMeta.read(gid) : float4(0);
+    if (input.a>0) {
+        float dy = dot(input.rgb-mu.rgb,p3Y);
+        float sigma = sqrt(max(p.readNoiseB,s.y/max(s.x-s.w/max(s.x,1.0f),1.0f)));
+        float u = abs(dy)/(sigma*p.motionScale);
+        float w = 1;
+        if (mu.w>=float(p.warmupFrames)) {
+            float f = saturate(1-u*u/(p.tukeyC*p.tukeyC));
+            w = p.estimator ? f*f : min(1.0f,p.huberK/max(u,1e-6f));
+        }
+        s.z = w<1 ? s.z+1 : 0;
+        if (s.z>float(p.rejectRunLimit)) { mu=float4(0); s=float4(0); w=1; }
+        s.x += w;
+        s.w += w*w;
+        mu.rgb += (input.rgb-mu.rgb)*(w/s.x);
+        mu.w += 1;
+        s.y += w*dy*dot(input.rgb-mu.rgb,p3Y);
+    }
+    meanTex.write(mu,gid);
+    varMeta.write(s,gid);
+}
+
+inline float median9(thread float* a) {
+    for (int i=1;i<9;i++) {
+        float t=a[i]; int j=i;
+        while (j>0 && a[j-1]>t) { a[j]=a[j-1]; --j; }
+        a[j]=t;
+    }
+    return a[4];
+}
+inline float localMedian(FRead t, uint2 g, int step) {
+    float a[9];
+    int k=0;
+    for (int j=-1;j<=1;j++) for (int i=-1;i<=1;i++) {
+        int2 q=int2(g)+step*int2(i,j);
+        a[k++]=t.read(any(q<0) || any(q>=int2(t.get_width(),t.get_height())) ? g : uint2(q)).r;
+    }
+    return median9(a);
+}
+kernel void longexp_bulb_accumulate_ds(FRead rawLin [[texture(0)]], FRead darkSm [[texture(1)]],
+    device const LRSparseDarkEntry* dSparse [[buffer(0)]], FRW sumHi [[texture(2)]], FRW sumLo [[texture(3)]],
+    FRW wValid [[texture(4)]], constant LRBulbParams& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    float2 acc = p.frameIndex ? float2(sumHi.read(gid).x,sumLo.read(gid).x) : float2(0);
+    float n = p.frameIndex ? wValid.read(gid).x : 0;
+    float2 uv = (float2(gid)+0.5f)/float2(p.width,p.height);
+    float dark = readBilinearR32F(darkSm,uv*float2(64,48)-0.5f);
+    uint index = gid.y*p.width+gid.x;
+    uint begin=0, end=dSparse[0].linearIdx;
+    while (begin<end) {
+        uint mid=(begin+end)/2;
+        if (dSparse[mid+1].linearIdx<index) begin=mid+1;
+        else end=mid;
+    }
+    bool hot = begin<dSparse[0].linearIdx && dSparse[begin+1].linearIdx==index;
+    float sampleValue = rawLin.read(gid).x;
+    float med = localMedian(rawLin,gid,2);
+    float sigma = sqrt(p.sigmaReadLin*p.sigmaReadLin+p.shotNoiseA*max(med,0.0f));
+    if (hot) sampleValue -= dSparse[begin+1].darkRate*p.frameShutterSec*p.kappaDark;
+    if ((hot && abs(sampleValue-med)>3*sigma) ||
+        (p.kTempReject>0 && sampleValue>med+p.kTempReject*sigma &&
+         (n<2 || sampleValue>(acc.x+acc.y)/n+dark+p.kTempReject*sigma))) sampleValue=med;
+    float x = max((sampleValue-dark*p.kappaDark)*p.exposureScale,-p.kNegGuard*p.sigmaReadLin);
+    acc=neumaierAdd(acc,x);
+    sumHi.write(float4(acc.x),gid);
+    sumLo.write(float4(acc.y),gid);
+    wValid.write(float4(n+1),gid);
+}
+
+// The stream is already demosaiced. Keep three independent signed DS pairs.
+kernel void bulb_video(FRead frame [[texture(0)]], FRW hi [[texture(1)]], FRW lo [[texture(2)]],
+    FRead dark [[texture(3)]], constant LRBulbParams& p [[buffer(0)]],
+    device const LRSparseDarkEntry* entries [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {
+    float4 sampleValue=frame.read(g);
+    float4 a=p.frameIndex ? hi.read(g) : float4(0);
+    float4 b=p.frameIndex ? lo.read(g) : float4(0);
+    if (sampleValue.a>0) {
+        float offset=readBilinearR32F(dark,(float2(g)+0.5f)/float2(p.width,p.height)*float2(64,48)-0.5f);
+        uint index=g.y*p.width+g.x;
+        uint begin=0,end=entries[0].linearIdx;
+        while(begin<end) {
+            uint mid=(begin+end)/2;
+            if(entries[mid+1].linearIdx<index) begin=mid+1;
+            else end=mid;
+        }
+        if(begin<entries[0].linearIdx && entries[begin+1].linearIdx==index) {
+            for(uint k=0;k<3;k++) {
+                float values[9]; int n=0;
+                for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++) {
+                    uint2 q=clampU2(int2(g)+int2(i,j),uint2(p.width,p.height));
+                    values[n++]=frame.read(q)[k];
+                }
+                sampleValue[k]=median9(values);
+            }
+        }
+        float3 x=max(sampleValue.rgb-offset*p.kappaDark,-p.kNegGuard*p.sigmaReadLin);
+        float y=dot(x,p3Y);
+        float mean=dot(a.rgb+b.rgb,p3Y)/max(a.w,1.0f);
+        float sigma=sqrt(p.sigmaReadLin*p.sigmaReadLin+p.shotNoiseA*max(mean,0.0f));
+        if (a.w<5 || p.kTempReject==0 || y-mean<=p.kTempReject*sigma) {
+            for (int i=0;i<3;i++) {
+                float2 sum=neumaierAdd(float2(a[i],b[i]),x[i]); a[i]=sum.x; b[i]=sum.y;
+            }
+            a.w+=1;
+        }
+    }
+    hi.write(a,g); lo.write(b,g);
+}
+
+struct ResolveParams {
+    uint4 flags; // style, RAW, rotation, red site
+    float4 gains;
+    float3x3 matrix;
+};
+
+inline float mosaic(FRead hi, FRead lo, int2 q, uint2 dim) {
+    int2 last=int2(dim)-1;
+    uint2 p=uint2(last-int2(abs(last-int2(abs(q)))));
+    return max(hi.read(p).x+lo.read(p).x,0.0f);
+}
+inline float3 resolve(FRead a, FRead b, FRead c, FRead d, uint2 g, constant ResolveParams& p) {
+    float4 base=a.read(g);
+    if (p.flags.x==0) {
+        float4 t=c.read(g);
+        float dy=d.read(g).y;
+        if (t.w<=0 || dy<=base.a) return base.rgb;
+        float3 hue=t.rgb/max(t.w,1e-6f);
+        float3 streak=hue*((dot(base.rgb,p3Y)+dy)/max(dot(hue,p3Y),1e-4f));
+        return min(mix(base.rgb,streak,smoothstep(base.a,2.5f*base.a,dy)),float3(8.0f));
+    }
+    if (p.flags.x==1) return base.rgb;
+    if (!p.flags.y) return max(base.rgb+b.read(g).rgb,0.0f);
+    int2 q=int2(g), x(1,0), y(0,1);
+    uint2 size(a.get_width(),a.get_height());
+    float own=mosaic(a,b,q,size);
+    float h=0.5f*(mosaic(a,b,q-x,size)+mosaic(a,b,q+x,size));
+    float v=0.5f*(mosaic(a,b,q-y,size)+mosaic(a,b,q+y,size));
+    float diag=0.25f*(mosaic(a,b,q-x-y,size)+mosaic(a,b,q+x+y,size)+
+                      mosaic(a,b,q-x+y,size)+mosaic(a,b,q+x-y,size));
+    uint channel=((g.x&1u)+2u*(g.y&1u))^p.flags.w;
+    float3 rgb=channel==0 ? float3(own,(h+v)*0.5f,diag) :
+              (channel==3 ? float3(diag,(h+v)*0.5f,own) :
+              (channel==1 ? float3(h,own,v) : float3(v,own,h)));
+    return max(p.matrix*(rgb*p.gains.xyz),0.0f);
+}
+kernel void resolve_snapshot(FRead a [[texture(0)]], FRead b [[texture(1)]], FRead c [[texture(2)]],
+    FRead d [[texture(3)]], device float4* out [[buffer(0)]], constant ResolveParams& p [[buffer(1)]],
+    uint2 g [[thread_position_in_grid]]) {
+    out[g.y*a.get_width()+g.x]=float4(resolve(a,b,c,d,g,p),1);
+}
+inline float3 displayRGB(float3 rgb) {
+    float m=peak(rgb);
+    if (m>0.78f) rgb *= (1-0.22f*exp(-(m-0.78f)/0.22f))/m;
+    return saturate(rgb);
+}
+struct LongVertex { float4 position [[position]]; float2 uv; };
+fragment half4 developing(LongVertex v [[stage_in]], FRead a [[texture(0)]], FRead b [[texture(1)]],
+    FRead c [[texture(2)]], FRead d [[texture(3)]], constant ResolveParams& p [[buffer(0)]]) {
+    float2 t=v.uv;
+    if (p.flags.z==1) t=float2(t.y,1-t.x);
+    if (p.flags.z==2) t=1-t;
+    if (p.flags.z==3) t=float2(1-t.y,t.x);
+    uint2 dim(a.get_width(),a.get_height());
+    uint2 g=min(uint2(t*float2(dim)),dim-1);
+    float3 rgb=displayRGB(resolve(a,b,c,d,g,p));
+    float3 s=float3x3(float3(1.22494f,-0.042057f,-0.019638f),
+                      float3(-0.22494f,1.042057f,-0.078636f),float3(0,0,1.098274f))*rgb;
+    return half4(half3(select(1.055f*pow(max(s,0.0f),float3(1.0f/2.4f))-0.055f,12.92f*s,s<=0.0031308f)),1);
+}
+kernel void long_master(device const float4* src [[buffer(0)]], device ushort4* pixels [[buffer(1)]],
+    constant uint4& crop [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    float3 rgb=displayRGB(src[(g.y+crop.y)*crop.w+g.x+crop.x].rgb);
+    float3 encoded=select(1.055f*pow(rgb,float3(1.0f/2.4f))-0.055f,12.92f*rgb,rgb<=0.0031308f);
+    pixels[g.y*crop.z+g.x]=ushort4(ushort3(round(saturate(encoded)*65535.0f)),65535);
+}
+
+kernel void gyro_luma(URead y [[texture(0)]], FWrite dst [[texture(1)]],
+    constant uint& ten [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+    int2 q=int2(g)*2;
+    float f=unpack(y,q,ten).r+unpack(y,q+1,ten).r+
+            unpack(y,q+int2(0,1),ten).r+unpack(y,q+int2(1,0),ten).r;
+    dst.write(float4(f/(ten ? 4092.0f : 1020.0f)),g);
+}
+kernel void gyro_down(FRead src [[texture(0)]], FWrite dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
+    dst.write(float4(readBilinearR32F(src,float2(g)*2+0.5f)),g);
+}
+
+// A single 8-SIMD-group solve per iteration. Pack 36 upper-triangle Hessian
+// terms, 8 normal-equation terms, SSE and count. All reductions use FP32.
+kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
+    device const float* rows [[buffer(0)]], device WarpState& state [[buffer(1)]],
+    constant uint4& params [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[544];
+    float accum[46]={0};
+    float2 level(ref.get_width(),ref.get_height());
+    float2 dim(params.xy);
+    for (uint k=tid;k<4096;k+=256) {
+        float2 xy=round((float2(k%64,k/64)+0.5f)*(level-4)/64.0f)+1;
+        float2 uv=(xy+0.5f)/level;
+        float2 q=(warpPoint(uv,rows,state,dim)+0.5f)*level/dim-0.5f;
+        if (!all(isfinite(q)) || any(q<1) || any(q>level-2)) continue;
+        uint2 at=uint2(xy);
+        float err=readBilinearR32F(cur,q)-ref.read(at).r;
+        float dx=(ref.read(at+uint2(1,0)).r-ref.read(at-uint2(1,0)).r)*level.x*0.25f;
+        float dy=(ref.read(at+uint2(0,1)).r-ref.read(at-uint2(0,1)).r)*level.y*0.25f;
+        float2 u=uv*2-1;
+        float r=dx*u.x+dy*u.y;
+        float J[8]={dx,dy,dx*u.y,dy*u.x,dx*u.x+r,dy*u.y+r,-r*u.x,-r*u.y};
+        float w=min(1.0f,0.06f/max(abs(err),1e-6f));
+        int n=0;
+        for(int i=0;i<8;i++) {
+            for(int j=i;j<8;j++) accum[n++]+=w*J[i]*J[j];
+            accum[36+i]+=w*J[i]*err;
+        }
+        accum[44]+=w*err*err; accum[45]+=w;
+    }
+    for(int i=0;i<46;i++) {
+        float sum=simd_sum(accum[i]);
+        if(lane==0) scratch[46*group+i]=sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid!=0) return;
+    for(int i=0;i<46;i++) for(int j=1;j<8;j++) scratch[i]+=scratch[j*46+i];
+    float3x3 identity(1.0f);
+    float error=scratch[44]/max(scratch[45],1.0f);
+    if (scratch[45]<128 || (params.z!=0 && error>state.error*1.001f)) {
+        state.correction=identity; state.error=1e10f; return;
+    }
+    state.error=error;
+    if(params.z==3) return; // fourth evaluation verifies the last update
+    float h[8][8], rhs[8], diag[8];
+    int n=0;
+    for(int i=0;i<8;i++) {
+        rhs[i]=scratch[36+i];
+        for(int j=i;j<8;j++) {
+            float v=scratch[n++];
+            h[i][j]=v; h[j][i]=v;
+        }
+    }
+    float det=1;
+    for(int i=0;i<8;i++) {
+        for(int j=0;j<i;j++) {
+            for(int k=0;k<j;k++) h[i][j]-=h[i][k]*h[j][k]*diag[k];
+            h[i][j]/=diag[j];
+            rhs[i]-=h[i][j]*rhs[j];
+        }
+        float v=h[i][i];
+        for(int k=0;k<i;k++) v-=h[i][k]*h[i][k]*diag[k];
+        det*=max(v,0.0f);
+        diag[i]=max(v,0.0f)+1e-3f;
+    }
+    if(det<1e-6f) { state.correction=identity; return; }
+    for(int i=7;i>=0;i--) {
+        rhs[i]/=diag[i];
+        for(int k=i+1;k<8;k++) rhs[i]-=h[k][i]*rhs[k];
+    }
+    float3x3 inc(float3(1+rhs[4],rhs[3],rhs[6]),float3(rhs[2],1+rhs[5],rhs[7]),
+                 float3(rhs[0],rhs[1],1-rhs[4]-rhs[5]));
+    // Adjugate is the inverse up to a projective scale.
+    float3x3 inv=transpose(float3x3(cross(inc[1],inc[2]),cross(inc[2],inc[0]),cross(inc[0],inc[1])));
+    float3x3 update=state.correction*inv;
+    float scale=determinant(update);
+    if (!(scale>1e-6f)) { state.correction=identity; return; }
+    update=update*pow(scale,-1.0f/3.0f);
+    if(length(project(update[2])*dim*0.5f)>16.0f) {
+        state.correction=identity; state.drop=1; return;
+    }
+    state.correction=update;
+}
+
+kernel void dark_copy(FRead src [[texture(0)]], device float* stack [[buffer(0)]],
+                      constant uint& frame [[buffer(1)]], constant uint& raw [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    float3 value=src.read(g).rgb;
+    stack[(frame*src.get_height()+g.y)*src.get_width()+g.x]=raw ? value.r : dot(value,p3Y);
+}
+kernel void dark_median(device const float* stack [[buffer(0)]], FWrite master [[texture(0)]],
+                        uint2 g [[thread_position_in_grid]]) {
+    uint pixels=master.get_width()*master.get_height();
+    uint i=g.y*master.get_width()+g.x;
+    float a[5];
+    for(int k=0;k<5;k++) {
+        float v=stack[i+k*pixels]; int j=k;
+        while(j>0 && a[j-1]>v) { a[j]=a[j-1]; --j; }
+        a[j]=v;
+    }
+    master.write(float4(a[2]),g);
+}
+kernel void dark_cells(FRead master [[texture(0)]], device float* smooth [[buffer(0)]],
+    device float* sparse [[buffer(1)]], constant float& noise [[buffer(2)]],
+    uint2 g [[thread_position_in_grid]]) {
+    // 4032/64 and 3024/48 are both exactly 63. Each thread owns one cell.
+    float sum=0, count=0;
+    for(uint j=0;j<63;j++) for(uint i=0;i<63;i++) {
+        uint2 at=g*63+uint2(i,j);
+        float v=master.read(at).r;
+        float a[9];
+        int n=0;
+        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+            int2 p=int2(at)+2*int2(x,y);
+            a[n++]=any(p<0) || any(p>=int2(4032,3024)) ? v : master.read(uint2(p)).r;
+        }
+        float m=median9(a);
+        for(int k=0;k<9;k++) a[k]=abs(a[k]-m);
+        bool hot=abs(v-m)>6*max(noise,1.4826f*median9(a));
+        sparse[at.y*4032+at.x]=hot ? v-m : 0;
+        sum+=hot ? m : v;
+        count+=1;
+    }
+    smooth[g.y*64+g.x]=sum/count;
+}

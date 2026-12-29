@@ -158,6 +158,19 @@ struct NativeDNG {
         return try Self.values(data, entry, little)
     }
 
+    func opcodeBytes(_ key: Int) throws -> Data {
+        let sensor = try Self.directory(data,raw,little)
+        let main = try Self.directory(data,root,little)
+        guard let entry = sensor.entries[key] ?? main.entries[key] else { return Data() }
+        let kind = try Self.number(entry,2,2,little)
+        let n = try Self.number(entry,4,4,little)
+        guard [1,7].contains(kind), n <= 16*1024*1024 else { throw Self.invalid }
+        if n <= 4 { return entry.subdata(in: 8..<(8+n)) }
+        let pos = try Self.number(entry,8,4,little)
+        guard pos+n <= data.count else { throw Self.invalid }
+        return data.subdata(in: pos..<(pos+n))
+    }
+
     func storageLayout() throws -> String {
         let entries = try Self.directory(data, raw, little).entries
         let tile = entries[324] != nil

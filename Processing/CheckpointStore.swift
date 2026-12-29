@@ -1,0 +1,165 @@
+import Darwin
+import Foundation
+import Metal
+
+struct LongImage: @unchecked Sendable {
+    // Only immutable once the resolve command's completion has fired.
+    let buffer: MTLBuffer
+    let shot: Shot
+    let style: LongExpStyle
+    let frames: Int
+    let elapsed: Double
+    let start: Double
+    let shutter: Double
+    let dark: Bool
+
+    var effective: Double { Double(frames) * shutter }
+    var description: String {
+        "LONG EXP \(style.title) | \(frames) frames | \(effective)s integrated | \(elapsed)s elapsed | dark=\(dark)"
+    }
+}
+
+enum LongFiles {
+    static func folder(_ name: String) throws -> URL {
+        var url = URL.applicationSupportDirectory.appending(path: "LumenRaw").appending(path: name)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+        return url
+    }
+}
+
+/// Each immutable snapshot already includes the entire prefix of the run,
+/// including nonlinear gates and DS corrections. Eager compaction needs only
+/// the current and previous generations plus one atomic write in progress.
+actor CheckpointStore {
+    static let shared = CheckpointStore()
+    private let executor = DispatchSerialQueue(label: "com.lumenraw.inflight", qos: .utility)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+
+    private struct Manifest: Codable {
+        var index: Int
+        var orientation: Int
+        var ratio: String
+        var format: String
+        var date: Date
+    }
+    private func segment(_ root: URL, _ index: Int) -> URL {
+        root.appending(path: String(format: "seg_%04d.lrawchk", index))
+    }
+    private func manifest(_ root: URL) -> Manifest? {
+        guard let data = try? Data(contentsOf: root.appending(path: "manifest.json")) else { return nil }
+        return try? JSONDecoder().decode(Manifest.self, from: data)
+    }
+    func available() -> Bool {
+        guard let root = try? LongFiles.folder("InFlight") else { return false }
+        return (0...1).contains { FileManager.default.fileExists(atPath: segment(root,$0).path) }
+    }
+    func clear() {
+        guard let root = try? LongFiles.folder("InFlight") else { return }
+        for url in [segment(root,0),segment(root,1),root.appending(path: "manifest.json"),root.appending(path: "pending")] {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private func transfer(_ fd: Int32, _ address: UnsafeMutableRawPointer, _ length: Int,
+                          _ offset: Int, write: Bool) throws {
+        var done = 0
+        while done < length {
+            let count = min(length-done, 4 * 1024 * 1024)
+            let pos = off_t(offset+done)
+            let n = write ? pwrite(fd,address.advanced(by: done),count,pos)
+                          : pread(fd,address.advanced(by: done),count,pos)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw CameraFailure("Checkpoint I/O failed. Check free storage.") }
+            done += n
+        }
+    }
+
+    func save(_ image: LongImage) throws {
+        let root = try LongFiles.folder("InFlight")
+        let index = manifest(root)?.index == 0 ? 1 : 0
+        let pending = root.appending(path: "pending")
+        let fd = open(pending.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        guard fd >= 0 else { throw CameraFailure("Cannot open checkpoint file.") }
+        defer { close(fd) }
+        _ = fcntl(fd, F_NOCACHE, 1)
+        var h = LrawCheckpointHeader()
+        h.modeID = UInt32(image.style.rawValue)
+        h.width = 4032
+        h.height = 3024
+        h.totalFrames = UInt64(image.frames)
+        h.framesInChunk = UInt32(clamping: image.frames)
+        h.chunkIndex = UInt32(index)
+        h.elapsedSec = image.elapsed
+        h.startHostSec = image.start
+        h.iso = Float(image.shot.reading.iso)
+        h.frameShutterSec = Float(image.shutter)
+        h.exposureScale = 1
+        h.kappaDark = image.dark ? 1 : 0
+        h.cfaPattern = image.shot.plan.lens == .wide ? 0 : 1
+        h.appliedFlags = 1 << 2 // LR_APPLIED_WB
+        h.payloadPlanes = 1
+        h.payloadByteCount = UInt64(image.buffer.length)
+        let ptr = image.buffer.contents()
+        var bytes = LongCodec.header(h, crc: LRCRC32C(0,ptr,image.buffer.length))
+        try bytes.withUnsafeMutableBytes { try transfer(fd,$0.baseAddress!,128,0,write:true) }
+        try transfer(fd,ptr,image.buffer.length,128,write:true)
+        guard fsync(fd) == 0, rename(pending.path,segment(root,index).path) == 0 else {
+            throw CameraFailure("Checkpoint sync failed.")
+        }
+        let plan = image.shot.plan
+        let meta = Manifest(index: index, orientation: image.shot.orientation, ratio: plan.ratio.rawValue,
+                            format: plan.format.rawValue, date: image.shot.date)
+        let data = try JSONEncoder().encode(meta)
+        let url = root.appending(path: "manifest.json")
+        try data.write(to: pending, options: .completeFileProtectionUntilFirstUserAuthentication)
+        let file = try FileHandle(forWritingTo: pending)
+        try file.synchronize()
+        try file.close()
+        guard rename(pending.path,url.path) == 0 else { throw CameraFailure("Checkpoint manifest failed.") }
+    }
+
+    func recover() throws -> LongImage {
+        let root = try LongFiles.folder("InFlight")
+        let meta = manifest(root)
+        let order = [0,1].sorted {
+            let a = try? segment(root,$0).resourceValues(forKeys: [.contentModificationDateKey])
+            let b = try? segment(root,$1).resourceValues(forKeys: [.contentModificationDateKey])
+            return (a?.contentModificationDate ?? .distantPast) > (b?.contentModificationDate ?? .distantPast)
+        }
+        try WorkBudget.check(.gate)
+        guard let buffer = MTLCreateSystemDefaultDevice()?.makeBuffer(length: PixelSize.gate.pixels * 16,
+                                                                      options: .storageModeShared) else {
+            throw CameraFailure("Not enough memory to restore the exposure.")
+        }
+        for index in order {
+            let fd = open(segment(root,index).path,O_RDONLY)
+            guard fd >= 0 else { continue }
+            defer { close(fd) }
+            _ = fcntl(fd,F_NOCACHE,1)
+            var bytes = Data(count: 128)
+            do {
+                try bytes.withUnsafeMutableBytes { try transfer(fd,$0.baseAddress!,128,0,write:false) }
+                let h = try LongCodec.decode(bytes)
+                guard h.payloadByteCount == buffer.length, h.totalFrames <= Int.max,
+                      lseek(fd,0,SEEK_END) == off_t(buffer.length+128),
+                      let style = LongExpStyle(rawValue: Int(h.modeID)) else { continue }
+                try transfer(fd,buffer.contents(),buffer.length,128,write:false)
+                guard LRCRC32C(0,buffer.contents(),buffer.length) == h.payloadCRC32C else { continue }
+                var plan = CapturePlan()
+                plan.lens = h.cfaPattern == 0 ? .wide : .ultraWide
+                plan.format = OutputKind(rawValue: meta?.format ?? "") ?? .heic
+                plan.ratio = FrameRatio(rawValue: meta?.ratio ?? "") ?? .gate
+                let reading = Reading(iso: Double(h.iso),seconds: Double(h.frameShutterSec))
+                let shot = Shot(plan: plan,orientation: meta?.orientation ?? 6,reading: reading,
+                                location: nil,date: meta?.date ?? Date())
+                return LongImage(buffer: buffer,shot: shot,style: style,frames: Int(h.totalFrames),
+                                 elapsed: h.elapsedSec,start: h.startHostSec,shutter: reading.seconds,dark: h.kappaDark>0)
+            } catch { LogStore.shared.warning("Checkpoint \(index) | \(error.localizedDescription)") }
+        }
+        throw CameraFailure("No complete checkpoint passed CRC32C validation.")
+    }
+}

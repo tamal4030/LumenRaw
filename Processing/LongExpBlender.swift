@@ -1,0 +1,474 @@
+import AVFoundation
+import MetalKit
+import simd
+
+private struct ResolveParams {
+    var flags: SIMD4<UInt32>
+    var gains = SIMD4<Float>(repeating: 1)
+    var matrix = matrix_identity_float3x3
+}
+
+private final class OwnedMTLTexture: @unchecked Sendable {
+    let frame: StreamFrame
+    private let views: [CVMetalTexture]
+    let luma: MTLTexture
+    let chroma: MTLTexture
+
+    init(_ input: StreamFrame, cache: CVMetalTextureCache, ten: Bool, device: MTLDevice) throws {
+        frame = input
+        let buffer = input.pixels
+        guard CVPixelBufferGetWidth(buffer) == 4032, CVPixelBufferGetHeight(buffer) == 3024,
+              CVPixelBufferGetPlaneCount(buffer) == 2 else {
+            throw CameraFailure("Long exposure requires the full Format 54 gate.")
+        }
+        var retained = [CVMetalTexture]()
+        func plane(_ i: Int, _ format: MTLPixelFormat) throws -> MTLTexture {
+            var value: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(nil,cache,buffer,nil,format,
+                CVPixelBufferGetWidthOfPlane(buffer,i),CVPixelBufferGetHeightOfPlane(buffer,i),i,&value)
+            if status == kCVReturnSuccess, let value, let texture = CVMetalTextureGetTexture(value) {
+                retained.append(value)
+                return texture
+            }
+            // Some CV pools expose only normalized views. Preserve the packed
+            // bits exactly by copying that plane, including its actual stride.
+            let width = CVPixelBufferGetWidthOfPlane(buffer,i)
+            let height = CVPixelBufferGetHeightOfPlane(buffer,i)
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,width: width,height: height,mipmapped: false)
+            desc.usage = .shaderRead
+            desc.storageMode = .shared
+            guard let copy = device.makeTexture(descriptor: desc),
+                  CVPixelBufferLockBaseAddress(buffer,.readOnly) == kCVReturnSuccess else {
+                throw CameraFailure("Cannot map YUV plane \(i) to Metal.")
+            }
+            defer { CVPixelBufferUnlockBaseAddress(buffer,.readOnly) }
+            guard let pixels = CVPixelBufferGetBaseAddressOfPlane(buffer,i) else { throw CameraFailure("Missing YUV plane.") }
+            copy.replace(region: MTLRegionMake2D(0,0,width,height),mipmapLevel: 0,withBytes: pixels,
+                         bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(buffer,i))
+            return copy
+        }
+        luma = try plane(0,ten ? .r16Uint : .r8Uint)
+        chroma = try plane(1,ten ? .rg16Uint : .rg8Uint)
+        views = retained
+    }
+}
+
+private struct Submission: @unchecked Sendable {
+    let cmd: MTLCommandBuffer
+    let input: OwnedMTLTexture?
+    let warp: MTLBuffer?
+    func complete() async throws -> Bool {
+        try await withCheckedThrowingContinuation { result in
+            cmd.addCompletedHandler { [self] command in
+                withExtendedLifetime(input) {
+                    if command.status == .completed {
+                        let dropped = warp?.contents().load(fromByteOffset: 52,as: UInt32.self) ?? 0
+                        result.resume(returning: dropped == 0)
+                    } else {
+                        result.resume(throwing: CameraFailure(command.error?.localizedDescription ?? "GPU capture failed."))
+                    }
+                }
+            }
+            cmd.commit()
+        }
+    }
+}
+
+private func setUniform<T>(_ value: T, _ encoder: MTLComputeCommandEncoder, _ index: Int) {
+    withUnsafeBytes(of: value) { encoder.setBytes($0.baseAddress!, length: $0.count, index: index) }
+}
+
+/// All allocations have a run-bounded lifetime. The worst case is Trails
+/// (48 B/px state, 16 input, 16 immutable resolve) plus two half pyramids,
+/// three retained YUV surfaces and the app baseline. No duration-sized arrays.
+actor MetalComputeEngine {
+    private let executor = DispatchSerialQueue(label: "com.lumenraw.blend",qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+    private let run: LongRun
+    private let queue: MTLCommandQueue
+    private let cache: CVMetalTextureCache
+    private let psos: [String: MTLComputePipelineState]
+    private let preview: MTLRenderPipelineState
+    private let frame: MTLTexture
+    private let sensor: MTLTexture?
+    private let states: [MTLTexture]
+    private let pyr: [[MTLTexture]]
+    private let rows: MTLBuffer
+    private let warp: MTLBuffer
+    private let dark: MTLTexture
+    private let sparse: MTLBuffer
+    private let training: MTLBuffer?
+    private let hasDark: Bool
+    private let snapshot: MTLBuffer?
+    private var pending: Task<Void,Error>?
+    private var gyro = GyroAligner()
+    private var resolve: ResolveParams
+    private var count = 0
+    private var lastPreview = 0.0
+    private var lastCheck = 0
+    private var start = 0.0
+    private var referenceReady = false
+
+    init(_ run: LongRun) throws {
+        let failure = CameraFailure("Insufficient resources for LONG EXP.")
+        var textureCache: CVMetalTextureCache?
+        guard let device = MTLCreateSystemDefaultDevice(), device.supportsFamily(.apple8),
+              let queue = device.makeCommandQueue(maxCommandBufferCount: 2),
+              let library = device.makeDefaultLibrary(),
+              CVMetalTextureCacheCreate(nil,nil,device,nil,&textureCache) == kCVReturnSuccess,
+              let textureCache else { throw failure }
+        self.queue = queue
+        self.run = run
+        cache = textureCache
+        let opt = run.options
+        var pipelines = [String: MTLComputePipelineState]()
+        for name in ["linearize_raw_bayer","linearize_video_yuv_to_p3","linearize_registered","gyro_luma",
+                     "gyro_down","iclk","longexp_light_trails_step","longexp_motion_smooth_step",
+                     "longexp_bulb_accumulate_ds","bulb_video","resolve_snapshot","dark_copy","dark_median","dark_cells"] {
+            guard let function = library.makeFunction(name: name) else { throw CameraFailure("Missing \(name)") }
+            pipelines[name] = try device.makeComputePipelineState(function: function)
+        }
+        psos = pipelines
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "viewVertex")
+        descriptor.fragmentFunction = library.makeFunction(name: "developing")
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        preview = try device.makeRenderPipelineState(descriptor: descriptor)
+        func texture(_ format: MTLPixelFormat,_ w: Int = 4032,_ h: Int = 3024, shared: Bool = false) throws -> MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,width: w,height: h,mipmapped: false)
+            d.usage = [.shaderRead,.shaderWrite]
+            d.storageMode = shared ? .shared : .private
+            guard let texture = device.makeTexture(descriptor: d) else { throw failure }
+            return texture
+        }
+        func buffer(_ size: Int) throws -> MTLBuffer {
+            guard let b = device.makeBuffer(length: size,options: .storageModeShared) else { throw failure }
+            return b
+        }
+        let bulb = opt.style == .lowLightBulb
+        let file = try run.darkURL
+        let match = bulb && !opt.calibration && opt.useDark && FileManager.default.fileExists(atPath: file.path)
+        if bulb && opt.useDark && !opt.calibration && !match {
+            throw DarkNeeded(key: run.key,reading: run.shot.reading)
+        }
+        hasDark = match
+        if match, (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) > 1_613_000 {
+            throw CameraFailure("Oversized dark master. Recalibrate with the lens covered.")
+        }
+        let master = match ? try Data(contentsOf: file) : Data(count: 64*48*4+8)
+        let size = 64*48*4
+        guard master.count >= size+8, master.count <= size+8*200_001,
+              master.count == size+8+Int(master.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: size,as: UInt32.self) })*8
+            else { throw CameraFailure("Invalid dark master. Recalibrate with the lens covered.") }
+        let smooth = try texture(.r32Float,64,48,shared: true)
+        let entries = try buffer(master.count-size)
+        master.withUnsafeBytes { data in
+            smooth.replace(region: MTLRegionMake2D(0,0,64,48),mipmapLevel: 0,withBytes: data.baseAddress!,bytesPerRow: 256)
+            entries.contents().copyMemory(from: data.baseAddress!.advanced(by: size),byteCount: master.count-size)
+        }
+        dark = smooth
+        sparse = entries
+        let pixels = PixelSize.gate.pixels
+        frame = try texture(opt.raw ? .r32Float : .rgba32Float)
+        sensor = try opt.raw ? texture(.r16Uint,shared: true) : nil
+        var formats: [MTLPixelFormat] = []
+        if !opt.calibration {
+            switch opt.style {
+            case .lightTrails: formats = [.rgba32Float,.rg32Float,.rgba32Float,.rg32Float]
+            case .motionSmooth: formats = [.rgba32Float,.rgba32Float]
+            case .lowLightBulb: formats = opt.raw ? [.r32Float,.r32Float,.r32Float] : [.rgba32Float,.rgba32Float]
+            }
+        }
+        states = try formats.map { try texture($0) }
+        training = try opt.calibration ? buffer(pixels*20) : nil
+        let reserved = try opt.calibration ? nil : buffer(pixels*16)
+        snapshot = reserved
+        // Touch the reserved resolve buffer before shooting. A critical flush
+        // then needs no full-frame allocation under pressure.
+        if let reserved { _ = reserved.contents().initializeMemory(as: UInt8.self,repeating: 0,count: reserved.length) }
+        rows = try buffer(3024*9*4)
+        warp = try buffer(64)
+        var levels = [[MTLTexture]]()
+        if !opt.tripod && !opt.calibration {
+            for _ in 0..<2 {
+                levels.append(try (1...5).map { i in
+                    let div = 1<<i
+                    return try texture(.r16Float,4032/div,(3024+div-1)/div)
+                })
+            }
+        }
+        pyr = levels
+        resolve = ResolveParams(flags: SIMD4(UInt32(opt.style.rawValue),opt.raw ? 1 : 0,0,0))
+    }
+
+    private func encode(_ command: MTLCommandBuffer, _ name: String, _ textures: [MTLTexture],
+                        _ width: Int = 4032, _ height: Int = 3024,
+                        _ bind: (MTLComputeCommandEncoder) -> Void) throws {
+        guard let encoder = command.makeComputeCommandEncoder(), let pso = psos[name] else {
+            throw CameraFailure("Cannot encode \(name).")
+        }
+        encoder.setComputePipelineState(pso)
+        for (i,t) in textures.enumerated() { encoder.setTexture(t,index: i) }
+        bind(encoder)
+        let tg = name == "iclk" ? MTLSize(width: 256,height: 1,depth: 1) : MTLSize(width: 16,height: 16,depth: 1)
+        encoder.dispatchThreads(MTLSize(width: width,height: height,depth: 1),threadsPerThreadgroup: tg)
+        encoder.endEncoding()
+    }
+
+    private func registration(_ cmd: MTLCommandBuffer, _ y: MTLTexture, _ sample: StreamFrame, _ ten: UInt32) throws -> Bool {
+        guard !pyr.isEmpty else { return false }
+        let align = gyro.table(run.ring.drain(),pts: sample.pts,shutter: run.shot.reading.seconds,
+                              lens: run.shot.plan.lens,intrinsics: sample.k,destination: rows,first: !referenceReady)
+        if !align && referenceReady { return false }
+        let levels = pyr[referenceReady ? 1 : 0]
+        for (i,level) in levels.enumerated() {
+            try encode(cmd,i == 0 ? "gyro_luma" : "gyro_down",[i == 0 ? y : levels[i-1],level],
+                       level.width,level.height) { e in
+                if i == 0 { setUniform(ten,e,0) }
+            }
+        }
+        guard referenceReady else { referenceReady = true; return false }
+        warp.contents().storeBytes(of: matrix_identity_float3x3,as: simd_float3x3.self)
+        warp.contents().storeBytes(of: Float(1e10),toByteOffset: 48,as: Float.self)
+        warp.contents().storeBytes(of: UInt32(0),toByteOffset: 52,as: UInt32.self)
+        for i in levels.indices.reversed() {
+            for j in 0..<4 {
+                try encode(cmd,"iclk",[pyr[0][i],levels[i]],256,1) { e in
+                    e.setBuffer(rows,offset: 0,index: 0)
+                    e.setBuffer(warp,offset: 0,index: 1)
+                    setUniform(SIMD4<UInt32>(4032,3024,UInt32(j),0),e,2)
+                }
+            }
+        }
+        return true
+    }
+
+    private func video(_ cmd: MTLCommandBuffer, _ input: StreamFrame) throws -> (OwnedMTLTexture,Bool) {
+        let code = CVPixelBufferGetPixelFormatType(input.pixels)
+        guard code == run.code else { throw CameraFailure("Stream format changed during exposure.") }
+        let owned = try OwnedMTLTexture(input,cache: cache,ten: code != StreamCode.full,device: queue.device)
+        let y = owned.luma, c = owned.chroma
+        func attachment(_ key: CFString) -> String? { CVBufferCopyAttachment(input.pixels,key,nil) as? String }
+        let transfer = attachment(kCVImageBufferTransferFunctionKey)
+        let matrix = attachment(kCVImageBufferYCbCrMatrixKey)
+        let primaries = attachment(kCVImageBufferColorPrimariesKey)
+        let hlg = transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String
+        let rec2020 = primaries == kCVImageBufferColorPrimaries_ITU_R_2020 as String || hlg
+        var p = LRLinearizeParams()
+        p.is10Bit = code == StreamCode.full ? 0 : 1
+        p.isFullRange = code == StreamCode.x420 ? 0 : 1
+        p.hlgWhiteScale = 3.774
+        p.exposureScale = 1
+        p.chromaOffsetX = attachment(kCVImageBufferChromaLocationTopFieldKey) == kCVImageBufferChromaLocation_Left as String ? 0 : -0.25
+        p.transferID = hlg ? 3 : (transfer == kCVImageBufferTransferFunction_ITU_R_709_2 as String ? 2 : 1)
+        p.gamutID = rec2020 ? 1 : (primaries == kCVImageBufferColorPrimaries_P3_D65 as String ? 0 : 2)
+        p.ycbcrMatrixID = rec2020 ? 2 : (matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String ? 0 : 1)
+        let aligned = try registration(cmd,y,input,p.is10Bit)
+        try encode(cmd,aligned ? "linearize_registered" : "linearize_video_yuv_to_p3",[y,c,frame]) { e in
+            setUniform(p,e,0)
+            if aligned {
+                e.setBuffer(rows,offset: 0,index: 1)
+                e.setBuffer(warp,offset: 0,index: 2)
+            }
+        }
+        return (owned,aligned)
+    }
+
+    private func raw(_ cmd: MTLCommandBuffer, _ still: CapturedStill) throws {
+        guard let sensor, let buffer = still.photo.pixelBuffer, let bytes = still.photo.fileDataRepresentation() else {
+            throw CameraFailure("Missing RAW Bulb frame.")
+        }
+        let c = try inspect(buffer,dng: NativeDNG(bytes),shot: still.shot,raw: sensor)
+        resolve.gains = c.gains
+        resolve.matrix = c.transform
+        resolve.flags.w = c.geometry.z
+        var p = LRLinearizeParams()
+        p.blackLevel0 = c.black.x; p.blackLevel1 = c.black.y
+        p.blackLevel2 = c.black.z; p.blackLevel3 = c.black.w
+        p.invWhiteSpan = c.reciprocalRange.x
+        p.exposureScale = 1
+        p.physClipPostBL = c.limits.y
+        p.rawShift = c.gains.w == 0.0625 ? 2 : 0
+        p.rawMask = c.gains.w == 1 ? 0xfff : 0x3fff
+        p.dngScaleFactor = c.gains.w * Float(1 << p.rawShift)
+        try encode(cmd,"linearize_raw_bayer",[sensor,frame]) { setUniform(p,$0,0) }
+    }
+
+    private func blend(_ cmd: MTLCommandBuffer) throws {
+        let opt = run.options
+        let i = UInt32(clamping: count)
+        if let training {
+            try encode(cmd,"dark_copy",[frame]) { e in
+                e.setBuffer(training,offset: 0,index: 0)
+                setUniform(i,e,1)
+                setUniform(UInt32(opt.raw ? 1 : 0),e,2)
+            }
+            return
+        }
+        switch opt.style {
+        case .lightTrails:
+            var p = LRLightTrailParams()
+            p.lumaW0 = 0.2289746; p.lumaW1 = 0.6917385; p.lumaW2 = 0.0792869
+            p.beta = 12; p.tauBgAbs = 0.025; p.kBg = 3.5; p.kDark = 4.5
+            p.tauTrailAbs = run.shot.plan.lens == .wide ? 0.04 : 0.035
+            p.kTrail = 5; p.sigmaFloor = 0.004; p.cGuard = 0.92
+            p.decayGamma = opt.comet ? exp2(-1 / (Float(run.fps)*4)) : 1
+            p.hdrCap = 8; p.frameIndex = i; p.warmupFrames = 15; p.nBgCap = 1800
+            try encode(cmd,"longexp_light_trails_step",[frame]+states) { e in
+                setUniform(p,e,0)
+                setUniform(Float(0),e,1)
+            }
+        case .motionSmooth:
+            var p = LRMotionSmoothParams()
+            p.lumaW0 = 0.2289746; p.lumaW1 = 0.6917385; p.lumaW2 = 0.0792869
+            p.motionScale = opt.water ? 2 : 1; p.huberK = opt.water ? 2 : 1.345
+            p.readNoiseB = 0.004*0.004; p.tukeyC = 4.685; p.estimator = opt.tukey ? 1 : 0
+            p.frameIndex = i; p.warmupFrames = 12; p.rejectRunLimit = 60
+            try encode(cmd,"longexp_motion_smooth_step",[frame]+states) { e in
+                e.setBuffer(rows,offset: 0,index: 0)
+                setUniform(p,e,1)
+            }
+        case .lowLightBulb:
+            var p = LRBulbParams()
+            p.sigmaReadLin = BayerCalibration.readNoise(run.shot.reading.iso)
+            p.shotNoiseA = Float(run.shot.reading.iso/100/3567)
+            p.kNegGuard = 6; p.kTempReject = opt.meteors ? 0 : 5.5
+            p.frameShutterSec = Float(run.shot.reading.seconds)
+            p.kappaDark = hasDark ? 1 : 0
+            p.exposureScale = 1; p.frameIndex = i; p.width = 4032; p.height = 3024
+            if opt.raw {
+                try encode(cmd,"longexp_bulb_accumulate_ds",[frame,dark]+states) { e in
+                    e.setBuffer(sparse,offset: 0,index: 0)
+                    setUniform(p,e,1)
+                }
+            } else {
+                try encode(cmd,"bulb_video",[frame]+states+[dark]) { e in
+                    setUniform(p,e,0)
+                    e.setBuffer(sparse,offset: 0,index: 1)
+                }
+            }
+        }
+    }
+
+    private var inputs: [MTLTexture] {
+        states + Array(repeating: states[0],count: 4-states.count)
+    }
+
+    private func present(_ cmd: MTLCommandBuffer, _ pressure: CapturePressure) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard training == nil, pressure != .critical,
+              now-lastPreview >= 0.95/min(run.options.hudHz,pressure.hz) else { return }
+        let view = run.surface.snapshot()
+        guard let target = view.layer?.nextDrawable() else { return }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target.texture
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let e = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        resolve.flags.z = view.flags.rotation
+        e.setRenderPipelineState(preview)
+        for (i,t) in inputs.enumerated() { e.setFragmentTexture(t,index: i) }
+        e.setFragmentBytes(&resolve,length: MemoryLayout<ResolveParams>.stride,index: 0)
+        e.drawPrimitives(type: .triangle,vertexStart: 0,vertexCount: 3)
+        e.endEncoding()
+        cmd.present(target)
+        lastPreview = now
+    }
+
+    func consume(video: StreamFrame? = nil, still: CapturedStill? = nil) async throws {
+        let pressure = CapturePressure.current
+        if pressure == .critical { run.control.end(.interrupted); return }
+        if pressure == .serious { CVMetalTextureCacheFlush(cache,0) }
+        if count == 0 { start = ProcessInfo.processInfo.systemUptime }
+        let submission = try autoreleasepool { () throws -> Submission in
+            guard let cmd = queue.makeCommandBuffer() else { throw CameraFailure("Cannot schedule capture.") }
+            var owner: OwnedMTLTexture?
+            var registered = false
+            if let video { (owner,registered) = try self.video(cmd,video) }
+            else if let still { try raw(cmd,still) }
+            else { throw CameraFailure("Missing exposure frame.") }
+            try blend(cmd)
+            present(cmd,pressure)
+            return Submission(cmd: cmd,input: owner,warp: registered ? warp : nil)
+        }
+        guard try await submission.complete() else { return }
+        count += 1
+        run.control.frame(count,gyro.rms)
+        if training != nil {
+            if count == 5 { run.control.end(.stop) }
+            return
+        }
+        let period = run.options.raw ? 20 : (run.fps <= 2 ? 60 : 150)
+        if run.options.seconds != 3 && run.options.seconds != 5 && count-lastCheck >= period {
+            if let pending {
+                do { try await pending.value } catch { LogStore.shared.error("Checkpoint | \(error.localizedDescription)") }
+                self.pending = nil
+            }
+            let image = try await resolved()
+            pending = Task { try await CheckpointStore.shared.save(image) }
+            lastCheck = count
+        }
+    }
+
+    private func resolved() async throws -> LongImage {
+        guard let cmd = queue.makeCommandBuffer(), let snapshot else { throw CameraFailure("Cannot resolve exposure.") }
+        try encode(cmd,"resolve_snapshot",inputs) { e in
+            e.setBuffer(snapshot,offset: 0,index: 0)
+            setUniform(resolve,e,1)
+        }
+        _ = try await Submission(cmd: cmd,input: nil,warp: nil).complete()
+        return LongImage(buffer: snapshot,shot: run.shot,style: run.options.style,frames: count,
+                         elapsed: run.control.progress.elapsed,start: start,shutter: run.shot.reading.seconds,dark: hasDark)
+    }
+
+    private func buildMaster(_ training: MTLBuffer) async throws {
+        guard count == 5, let cmd = queue.makeCommandBuffer(),
+              let hot = queue.device.makeBuffer(length: PixelSize.gate.pixels*4,options: .storageModeShared),
+              let cells = queue.device.makeBuffer(length: 64*48*4,options: .storageModeShared) else {
+            throw CameraFailure("Dark calibration needs five complete frames.")
+        }
+        try encode(cmd,"dark_median",[frame]) { $0.setBuffer(training,offset: 0,index: 0) }
+        let noise = BayerCalibration.readNoise(run.shot.reading.iso)
+        try encode(cmd,"dark_cells",[frame],64,48) { e in
+            e.setBuffer(cells,offset: 0,index: 0)
+            e.setBuffer(hot,offset: 0,index: 1)
+            setUniform(noise,e,2)
+        }
+        _ = try await Submission(cmd: cmd,input: nil,warp: nil).complete()
+        let smooth = cells.contents().assumingMemoryBound(to: Float.self)
+        let offset = (0..<(64*48)).reduce(Float(0)) { $0+abs(smooth[$1]) } / Float(64*48)
+        guard offset.isFinite, offset < 0.025 else { throw CameraFailure("Cover the lens completely and recalibrate.") }
+        var entries = [LRSparseDarkEntry()]
+        let raw = hot.contents().assumingMemoryBound(to: Float.self)
+        for i in 0..<PixelSize.gate.pixels where raw[i] != 0 {
+            guard entries.count <= 200_000 else { throw CameraFailure("Too many hot pixels. Cover the lens and retry.") }
+            entries.append(LRSparseDarkEntry(linearIdx: UInt32(i), darkRate: raw[i]/Float(run.shot.reading.seconds)))
+        }
+        entries[0].linearIdx = UInt32(entries.count-1)
+        var data = Data(bytes: cells.contents(),count: 64*48*4)
+        entries.withUnsafeBytes { data.append(contentsOf: $0) }
+        try data.write(to: run.darkURL,options: [.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+        LogStore.shared.notice("Dark \(run.key) cells=3072 hot=\(entries.count-1) mean=\(offset)")
+    }
+
+    func finish() async throws -> LongImage? {
+        defer { CVMetalTextureCacheFlush(cache,0) }
+        if let pending {
+            do { try await pending.value } catch { LogStore.shared.error(error.localizedDescription) }
+            self.pending = nil
+        }
+        if run.control.exit == .discard { await CheckpointStore.shared.clear(); return nil }
+        if let training {
+            if run.control.exit == .interrupted { throw CameraFailure("Dark calibration interrupted.") }
+            try await buildMaster(training)
+            return nil
+        }
+        guard count > 0 else { throw CameraFailure("Stopped before the first complete frame.") }
+        let result = try await resolved()
+        if run.control.exit == .interrupted {
+            try await CheckpointStore.shared.save(result)
+            return nil
+        }
+        return result
+    }
+}

@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import Observation
 import Photos
 import SwiftUI
@@ -21,6 +22,25 @@ final class CameraModel {
     private var tuneTask: Task<Void, Never>?
     private let tick = UISelectionFeedbackGenerator()
 
+    var longMode = false
+    var long = LongSettings() {
+        didSet {
+            if oldValue.style != long.style || oldValue.raw != long.raw { calibratedReading = nil }
+        }
+    }
+    private var alternatePlan = CapturePlan(format: .heic)
+    private var alternateControls = Controls()
+    private var exposure: ExposureControl?
+    var recording: Bool { exposure != nil }
+    var calibrating = false
+    var elapsed = 0.0
+    var frameCount = 0
+    var motionRMS = 0.0
+    var needsDark = false
+    var recovery = false
+    private var calibratedReading: Reading?
+    private var backgroundID = UIBackgroundTaskIdentifier.invalid
+    private let power = ExposurePower()
     var plan = CapturePlan()
     var lookCaption: String {
         if plan.high { return "48 MP uses the camera’s processed image." }
@@ -73,6 +93,7 @@ final class CameraModel {
         cancelTimer()
         sensors.track(false)
         if !enabled {
+            interrupt()
             tuneTask?.cancel()
             reticleTask?.cancel()
             await engine.stop()
@@ -91,6 +112,7 @@ final class CameraModel {
             try await engine.start(plan.lens, controls: controls, surface: surface)
             guard !Task.isCancelled else { return }
             active = true
+            if !busy { recovery = await CheckpointStore.shared.available() }
             sensors.track(geotag)
             Task { await refresh() }
             var misses = 0
@@ -133,6 +155,7 @@ final class CameraModel {
         dial = nil
         reticle = nil
         focusPoint = CGPoint(x: 0.5, y: 0.5)
+        calibratedReading = nil
         plan.lens = lens
         plan.constrain()
         controls.constrain(lens)
@@ -151,6 +174,7 @@ final class CameraModel {
             lockConfirmed = false
             next.hold = false
         }
+        calibratedReading = nil
         controls = next
         tick.selectionChanged()
         tuneTask?.cancel()
@@ -186,6 +210,7 @@ final class CameraModel {
         if remaining > 0 { cancelTimer(); return }
         guard active, !locked, !hold || plan.lens == .wide else { return }
         let sensor = FinderGeometry.sensor(point, rotation: rotation)
+        calibratedReading = nil
         focusPoint = sensor
         reticle = sensor
         tuneTask?.cancel()
@@ -232,6 +257,11 @@ final class CameraModel {
     }
 
     func shutter() {
+        if recording {
+            backgroundSave()
+            exposure?.end(.stop)
+            return
+        }
         if remaining > 0 { cancelTimer(); return }
         guard active, !busy, panel == nil else { return }
         drawer = false
@@ -249,6 +279,7 @@ final class CameraModel {
             let deadline = ContinuousClock.now.advanced(by: .seconds(timer))
             while remaining > 0 {
                 tick.selectionChanged()
+                AudioServicesPlaySystemSound(1104)
                 do {
                     try await Task.sleep(until: deadline.advanced(by: .seconds(1 - remaining)), clock: .continuous)
                 } catch { return }
@@ -256,6 +287,14 @@ final class CameraModel {
             }
             guard active, !Task.isCancelled, !busy else { return }
             countdown = nil
+            if longMode {
+                busy = true
+                let incomplete = await CheckpointStore.shared.available()
+                busy = false
+                if incomplete { recovery = true; return }
+                await runLong(long)
+                return
+            }
             busy = true
             let background = UIApplication.shared.beginBackgroundTask(withName: "Save photograph")
             defer {
@@ -282,5 +321,185 @@ final class CameraModel {
                 notice = "Photo not saved. \(error.localizedDescription)"
             }
         }
+    }
+}
+
+extension CameraModel {
+    func resetLongControls() {
+        calibratedReading = nil
+        adjust { $0 = Controls() }
+        dial = nil
+    }
+
+    func selectMode(_ isLong: Bool) {
+        guard !locked, longMode != isLong else { return }
+        let lens = plan.lens
+        let previousPlan = plan
+        let previousControls = controls
+        plan = alternatePlan
+        alternatePlan = previousPlan
+        plan.lens = lens
+        plan.constrain()
+        controls = alternateControls
+        alternateControls = previousControls
+        controls.hold = false
+        controls.constrain(lens)
+        longMode = isLong
+        tick.selectionChanged()
+        calibratedReading = nil
+        dial = nil
+        endTrim(immediate: true)
+        reticleTask?.cancel()
+        reticle = nil
+        lockConfirmed = false
+        tuneTask?.cancel()
+        tuneTask = Task {
+            do { try await engine.apply(controls) } catch { notice = error.localizedDescription }
+        }
+    }
+
+    func cancelExposure() { exposure?.end(.discard) }
+
+    private func backgroundSave() {
+        if backgroundID == .invalid {
+            backgroundID = UIApplication.shared.beginBackgroundTask(withName: "Finalize long exposure") { [weak self] in
+                Task { @MainActor in self?.endBackgroundSave() }
+            }
+        }
+    }
+
+    private func endBackgroundSave() {
+        if backgroundID != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundID)
+            backgroundID = .invalid
+        }
+    }
+
+    func interrupt() {
+        guard let exposure else { return }
+        backgroundSave()
+        exposure.end(.interrupted)
+        power.restore()
+    }
+
+    func calibrate() {
+        guard !locked else { return }
+        var opt = long
+        opt.calibration = true
+        Task { await runLong(opt) }
+    }
+
+    func recover(_ save: Bool) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                if save {
+                    let image = try await CheckpointStore.shared.recover()
+                    try await exporter.saveLong(image,into: album)
+                    await refresh()
+                }
+                await CheckpointStore.shared.clear()
+            } catch { notice = error.localizedDescription }
+        }
+    }
+
+    private func runLong(_ opt: LongSettings) async {
+        guard !busy, active else { return }
+        busy = true
+        status = nil
+        let control = ExposureControl()
+        exposure = control
+        calibrating = opt.calibration
+        elapsed = 0
+        frameCount = 0
+        motionRMS = 0
+        dial = nil
+        endTrim(immediate: true)
+        power.start()
+        let hud = Task {
+            while !Task.isCancelled && control.exit == .running {
+                let progress = control.progress
+                elapsed = progress.elapsed
+                motionRMS = progress.rms
+                frameCount = progress.count
+                if elapsed >= 5 && opt.longRun && !opt.calibration { power.dim() }
+                let battery = UIDevice.current.batteryLevel
+                if opt.seconds == 0 && battery >= 0 && battery < 0.08 { control.end(.stop) }
+                do { try await Task.sleep(for: .seconds(1/min(opt.hudHz,CapturePressure.current.hz))) }
+                catch { return }
+            }
+            if control.exit == .interrupted && !Task.isCancelled { backgroundSave() }
+        }
+        defer {
+            hud.cancel()
+            power.restore()
+            exposure = nil
+            calibrating = false
+            busy = false
+            endBackgroundSave()
+        }
+        do {
+            let orientation = rotation.isMultiple(of: 2) ? FinderGeometry.exif(rotation) : sensors.orientation
+            let image = try await engine.exposeLong(plan: plan,controls: controls,orientation: orientation,
+                location: geotag ? sensors.position : nil,options: opt,control: control,fixed: calibratedReading)
+            hud.cancel()
+            exposure = nil
+            power.restore()
+            if let image {
+                backgroundSave()
+                do {
+                    try await exporter.saveLong(image,into: album)
+                    await CheckpointStore.shared.clear()
+                    await refresh()
+                } catch {
+                    try await CheckpointStore.shared.save(image)
+                    throw error
+                }
+            } else if control.exit == .interrupted {
+                recovery = await CheckpointStore.shared.available()
+            } else if opt.calibration && control.exit == .stop {
+                notice = "Dark master saved. Uncover the lens and press the shutter to begin."
+            }
+        } catch let request as DarkNeeded {
+            calibratedReading = request.reading
+            needsDark = true
+        } catch {
+            notice = error.localizedDescription
+            recovery = await CheckpointStore.shared.available()
+        }
+    }
+}
+
+@MainActor
+final class ExposurePower {
+    private var screen: UIScreen?
+    private var brightness: CGFloat?
+    private var idle = false
+    private var battery = false
+
+    func start() {
+        guard screen == nil else { return }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else { return }
+        screen = scene.screen
+        brightness = scene.screen.brightness
+        idle = UIApplication.shared.isIdleTimerDisabled
+        battery = UIDevice.current.isBatteryMonitoringEnabled
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+    func dim() { if let screen, screen.brightness > 0.05 { screen.brightness = 0.05 } }
+    @discardableResult func restore() -> Bool {
+        guard let screen, let brightness else { return false }
+        screen.brightness = brightness
+        let restored = abs(screen.brightness-brightness) < 0.01
+        LogStore.shared.notice("Brightness restore target=\(brightness) actual=\(screen.brightness) matched=\(restored)")
+        self.screen = nil
+        self.brightness = nil
+        UIApplication.shared.isIdleTimerDisabled = idle
+        UIDevice.current.isBatteryMonitoringEnabled = battery
+        return restored
     }
 }

@@ -102,7 +102,7 @@ enum Phase13Checks {
         let v = c.normalized(UInt16(stats.median), site: 0, scale: scale.factor)
         let rgb = c.transform * (SIMD3(repeating: v) * c.gains)
         precondition(rgb.min() > 0.03 && rgb.max() < 0.08 && abs(rgb.y - 0.0471) < 0.001)
-        precondition(abs(c.clip - 0.893) < 0.001)
+        precondition(c.clip == 0.87716 && c.safeClip == 0.82453)
         // Test a dark, already-trimmed buffer with extra masked samples.
         let small = PixelSize(width: 32, height: 1)
         let trimmed = try SensorLayout(buffer: small, bytesPerRow: 64, image: image, area: [0,96,1,128], gate: small)
@@ -121,13 +121,16 @@ enum Phase13Checks {
 
     private static func highlights() throws {
         let c = try profile(.bggr)
-        precondition(abs(c.clip - 0.855) < 0.001 && simd_length(c.gains - SIMD3(2.28, 1, 1.88)) < 0.0001)
+        precondition(c.clip == 0.83354 && c.safeClip == 0.78353 && simd_length(c.gains - SIMD3(2.28, 1, 1.88)) < 0.0001)
         precondition(CapturePlan().look == .natural && !CapturePlan().rendersBayer)
         let shadow = c.neutral * Float(0.05)
         precondition(c.renderPatch(.zero, look: .natural) == .zero)
-        precondition(c.renderPatch(shadow, look: .natural).min() > 0.055)
-        precondition(abs(c.renderPatch(shadow, look: .flat).y - 0.05) < 0.0001)
-        let high = c.neutral * Float(0.73)
+        precondition(c.renderPatch(shadow, look: .natural).min() > 0.09)
+        precondition(abs(c.renderPatch(shadow, look: .flat).y - 0.05 / c.clip) < 0.0001)
+        let mid = c.neutral * Float(0.18)
+        let stops = log2(c.renderPatch(mid, look: .natural).y / c.renderPatch(mid, look: .flat).y)
+        precondition(stops > 0.5 && stops < 0.8)
+        let high = c.neutral * Float(0.78)
         precondition(c.renderPatch(high, look: .natural).y < c.renderPatch(high, look: .flat).y)
         let clip = c.normalized(3578, site: 0, scale: 1)
         for look in ZeroProcessLook.allCases {

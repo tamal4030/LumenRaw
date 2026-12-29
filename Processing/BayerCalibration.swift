@@ -6,6 +6,7 @@ import simd
 struct BayerCalibration {
     let black: SIMD4<Float>
     let white: Float
+    let safeClip: Float
     let clip: Float
     let neutral: SIMD3<Float>
     let gains: SIMD3<Float>
@@ -63,13 +64,9 @@ struct BayerCalibration {
               levels.allSatisfy({ $0 >= 0 && $0 < Float(saturation) }) else { throw invalid }
         let site = (0..<4).map { levels[($0 ^ phase) % levels.count] }
         black = SIMD4(site[0], site[1], site[2], site[3])
-        // Keep DNG white for exposure. Use the conservative end of the
-        // measured clip interval for these physical cameras only. A dark
-        // frame's brightest sample is never promoted to hardware white.
-        let physical: Float = bayer == .bggr ? 3576 : 3712
-        let pedestal = black.max()
-        clip = saturation == 4095 && pedestal < physical
-            ? (physical - pedestal) / (4095 - pedestal) : 0.96
+        // Measured ceilings are already in black-subtracted linear units.
+        clip = saturation == 4095 ? (bayer == .bggr ? 0.83354 : 0.87716) : 0.96
+        safeClip = saturation == 4095 ? (bayer == .bggr ? 0.78353 : 0.82453) : 0.895
         let shot = tag(50728).map { Float($0) }
         guard shot.count == 3, shot.allSatisfy({ $0.isFinite && $0 > 0 }) else { throw invalid }
         let n = SIMD3(shot[0], shot[1], shot[2]) / shot[1]
@@ -165,28 +162,34 @@ struct BayerCalibration {
 /// CPU reference for a flat Bayer patch. Keep the transfer-independent shoulder
 /// in sync with Demosaic.metal. Input is black-subtracted sensor RGB, before WB.
 extension BayerCalibration {
-    func constants(crop: Crop, scale: Float, look: ZeroProcessLook) -> Calibration {
+    func constants(crop: Crop, scale: Float, look: ZeroProcessLook, iso: Double = 100) -> Calibration {
         Calibration(black: black, reciprocalRange: SIMD4<Float>(repeating: 1) / (SIMD4(repeating: white) - black),
                     gains: SIMD4(gains, scale), transform: transform,
                     geometry: SIMD4(UInt32(crop.x), UInt32(crop.y), UInt32(redSite), look == .natural ? 1 : 0),
-                    limits: SIMD4(clip - 0.065, clip, 0, 0))
+                    limits: SIMD4(safeClip, clip, 2.5 * Self.readNoise(iso), white == 4095 ? clip : 1))
+    }
+
+    // Conservative fallback until a measured read-noise intercept is available.
+    static func readNoise(_ iso: Double) -> Float {
+        Float(min(0.012, 0.00075 * sqrt(max(1, iso / 100))))
     }
 
     func renderPatch(_ raw: SIMD3<Float>, look: ZeroProcessLook = .flat) -> SIMD3<Float> {
-        let t = min(1, max(0, (raw.max() - (clip - 0.065)) / 0.065))
+        let t = min(1, max(0, (raw.max() - (safeClip)) / (clip - safeClip)))
         let clipped = t * t * (3 - 2 * t)
         let rgb = raw * gains
         let guarded = rgb * (1 - clipped) + SIMD3(repeating: rgb.max() * clipped)
-        let linear = transform * guarded
+        let linear = (transform * guarded) / (white == 4095 ? clip : 1)
         let y = simd_dot(linear, SIMD3(0.2289746, 0.6917385, 0.0792869))
         let light = max(0, y)
         let natural = look == .natural
-        let knee: Float = natural ? 0.58 : 0.75
-        let head = 1 - knee
-        let lifted = natural ? light * (1 + 0.24 * exp(-light / 0.075)) : light
-        let mapped = lifted > knee ? 1 - head * exp(-(lifted - knee) / head) : lifted
+        let toe = 2.5 * Self.readNoise(100)
+        let lifted = light * (1 + 0.86 * pow(max(0, 1 - light), 1.18) * light / (light + toe))
+        let mapped: Float = natural
+            ? (lifted > 0.78 ? 1 - 0.22 * exp(-(lifted - 0.78) / 0.22) : lifted)
+            : min(1, light)
         let saturation = (linear.max() - linear.min()) / max(linear.max(), 1e-7)
-        let vibrance: Float = natural ? 1 + 0.07 * max(0, 1 - saturation) : 1
+        let vibrance: Float = natural ? 1 + 0.22 * max(0, 1 - saturation) : 1
         let chroma = (linear - SIMD3(repeating: y)) * (vibrance * mapped / max(light, 1e-7))
         let scale = min(1, (1 - mapped) / max(chroma.max(), 1e-7), mapped / max(-chroma.min(), 1e-7))
         let result = SIMD3(repeating: mapped) + chroma * scale

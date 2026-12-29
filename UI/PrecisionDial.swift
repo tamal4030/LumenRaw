@@ -158,7 +158,18 @@ struct ControlStrip: View {
     var body: some View {
         let stack = vertical ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: 0))
         stack {
-            ForEach(Dial.allCases, id: \.self) { dial in
+            if model.longMode {
+                Button {
+                    model.resetLongControls()
+                } label: {
+                    Text("AUTO").font(.caption.bold())
+                        .frame(maxWidth: .infinity,minHeight: 44)
+                        .foregroundStyle(model.controls == Controls() ? Color.cameraYellow : .white)
+                        .background(.white.opacity(0.09),in: Capsule())
+                }
+                .accessibilityLabel("Automatic exposure, white balance and focus")
+            }
+            ForEach(Dial.allCases.filter { !model.longMode || $0 != .shutter }, id: \.self) { dial in
                 let fixed = dial == .focus && model.plan.lens == .ultraWide
                 let disabled = fixed || (dial == .ev && model.controls.iso != nil && model.controls.shutter != nil)
                 let value = dial.value(model.controls)

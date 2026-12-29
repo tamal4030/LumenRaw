@@ -115,7 +115,7 @@ struct FinderView: View {
                                         loupePeak: model.peaking.visible(model.plan.lens, adjusting: model.trimming),
                                         scope: model.scope, ratio: model.plan.ratio)
             ZStack {
-                MetalFinder(model: model, flags: flags, enabled: model.active && !model.busy && model.panel == nil)
+                MetalFinder(model: model, flags: flags, enabled: model.active && (!model.busy || model.recording) && model.panel == nil)
                 Guides(ratio: model.plan.ratio, grid: model.grid).allowsHitTesting(false)
                 if model.level { Horizon(sensors: model.sensors).allowsHitTesting(false) }
                 if let sensor = model.reticle {
@@ -123,6 +123,28 @@ struct FinderView: View {
                     Rectangle().stroke(Color.cameraYellow, lineWidth: 1.4)
                         .frame(width: 68, height: 68).allowsHitTesting(false)
                         .position(x: size.width * point.x, y: size.height * point.y)
+                }
+                if model.recording {
+                    VStack(spacing: 5) {
+                        HStack(spacing: 8) {
+                            Circle().fill(.red).frame(width: 7,height: 7)
+                            Text(String(format: "%.1fs",model.elapsed))
+                            if model.calibrating {
+                                Text("Dark master")
+                            } else if model.long.seconds > 0 {
+                                Text(String(format: "%.1fs left",max(0,Double(model.long.seconds)-model.elapsed)))
+                            }
+                            Text("\(model.frameCount) frames")
+                        }
+                        if !model.long.tripod && !model.calibrating {
+                            let amount = min(1,model.motionRMS/0.08)
+                            ProgressView(value: 1-amount).tint(amount < 0.4 ? .green : .orange).frame(width: 108)
+                            Text(amount < 0.4 ? "Steady" : "Hold still")
+                        }
+                    }
+                    .font(.caption.monospacedDigit().bold()).padding(.horizontal,14).padding(.vertical,9)
+                    .background(.black.opacity(0.65),in: .rect(cornerRadius: 18))
+                    .padding(.top,14).frame(maxHeight: .infinity,alignment: .top).allowsHitTesting(false)
                 }
                 if model.remaining > 0 {
                     Text("\(model.remaining)").font(.system(size: 82, weight: .semibold, design: .rounded))

@@ -7,7 +7,7 @@ protocol StillDeveloping {
     func develop(_ still: CapturedStill) throws -> CGImage
 }
 
-private func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: MTLTexture?) throws -> Calibration {
+func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: MTLTexture?) throws -> Calibration {
     let size = PixelSize.gate
     let log = LogStore.shared
     let planes = CVPixelBufferGetPlaneCount(buffer)
@@ -73,7 +73,7 @@ private func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: M
         }
         log.notice("DNG cell estimate linear P3 min/median/max \(try SensorSamples.linearStats(values))")
     }
-    return profile.constants(crop: crop, scale: scale.factor, look: shot.plan.look)
+    return profile.constants(crop: crop, scale: scale.factor, look: shot.plan.look, iso: shot.reading.iso)
 }
 
 struct RawDeveloper: StillDeveloping {

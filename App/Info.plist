@@ -27,7 +27,7 @@
     <key>NSCameraUsageDescription</key>
     <string>Use the rear cameras for the live viewfinder, manual photography and hardware diagnostics.</string>
     <key>NSMotionUsageDescription</key>
-    <string>Show the horizon level, orient photos and measure stability during diagnostics.</string>
+    <string>Stabilize handheld long exposures, show the horizon, orient photos and measure motion during diagnostics.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>Automatically save each picture to Photos.</string>
     <key>NSPhotoLibraryUsageDescription</key>
