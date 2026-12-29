@@ -21,26 +21,28 @@ final class PreviewSurface: Sendable {
     struct State: @unchecked Sendable {
         let layer: CAMetalLayer?
         let flags: OverlaySettings
-        var magnifier: CAMetalLayer?
-        var region = SIMD4<Float>(0.5, 0.5, 1, 1)
+        let magnifier: CAMetalLayer?
+        let region: SIMD4<Float>
     }
 
-    private let state = OSAllocatedUnfairLock(initialState: State(layer: nil, flags: OverlaySettings()))
+    private let state = OSAllocatedUnfairLock(initialState: State(layer: nil, flags: OverlaySettings(),
+                                                         magnifier: nil, region: .zero))
     private let frames = OSAllocatedUnfairLock(initialState: UInt64(0))
     func receivedFrame() { frames.withLock { $0 &+= 1 } }
     var frameNumber: UInt64 { frames.withLock { $0 } }
 
     private let bins = OSAllocatedUnfairLock(initialState: [UInt32]())
-    func attach(_ layer: CAMetalLayer?, flags: OverlaySettings) {
-        state.withLock {
-            $0 = State(layer: layer, flags: flags, magnifier: $0.magnifier, region: $0.region)
-        }
+    // The main actor is the only writer. Assemble the immutable snapshot
+    // there, so the lock's Sendable closure never captures a UIKit layer.
+    @MainActor func attach(_ layer: CAMetalLayer?, flags: OverlaySettings) {
+        let old = snapshot()
+        let next = State(layer: layer, flags: flags, magnifier: old.magnifier, region: old.region)
+        state.withLock { $0 = next }
     }
-    func magnify(_ layer: CAMetalLayer?, region: SIMD4<Float>) {
-        state.withLock {
-            $0.magnifier = layer
-            $0.region = region
-        }
+    @MainActor func magnify(_ layer: CAMetalLayer?, region: SIMD4<Float>) {
+        let old = snapshot()
+        let next = State(layer: old.layer, flags: old.flags, magnifier: layer, region: region)
+        state.withLock { $0 = next }
     }
     func snapshot() -> State { state.withLock { $0 } }
     func publish(_ data: [UInt32]) { bins.withLock { $0 = data } }
