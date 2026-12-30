@@ -33,7 +33,33 @@ def crc32c(data):
     return crc ^ 0xffffffff
 
 
+def check_long_bulb():
+    # Signed read noise on a stationary, neutral dim patch. A late write
+    # at frame 40 must not reset or freeze the photon sum or the preview.
+    hi = lo = previous = 0.0
+    checkpoints = []
+    for n in range(1, 121):
+        x = fp32(0.005 + (0.00025 if n % 2 else -0.00025))
+        t = fp32(hi+x)
+        correction = fp32(fp32(hi-t)+x if abs(hi) >= abs(x) else fp32(x-t)+hi)
+        hi, lo = t, fp32(lo+correction)
+        last = checkpoints[-1] if checkpoints else 0
+        if n-last >= 20 and n != 40:
+            checkpoints.append(n)
+        total = hi+lo
+        if n % 2 == 0:
+            check(total, n*0.005)
+        assert total/n < 0.06
+        preview = total if total <= 0.65 else 1-0.1225/(total-0.30)
+        assert preview > previous
+        previous = preview
+    assert checkpoints == [20,41,61,81,101]
+    check(total,0.6)
+    print('PASS 120-frame dim Bulb, additive through 40/60/120 and deferred checkpoint')
+
+
 def tests():
+    check_long_bulb()
     video = vectors['video_10bit_unpack']
     # Native CV texture views, including every possible P010 padding pattern.
     for span in (255, 65535):

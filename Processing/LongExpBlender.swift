@@ -16,7 +16,7 @@ private final class OwnedMTLTexture: @unchecked Sendable {
     let luma: MTLTexture
     let chroma: MTLTexture
 
-    init(_ input: StreamFrame, cache: CVMetalTextureCache, ten: Bool) throws {
+    init(_ input: StreamFrame, cache: CVMetalTextureCache, ten: Bool, staging: [MTLTexture]?) throws {
         let buffer = input.pixels
         guard CVPixelBufferGetWidth(buffer) == 4032, CVPixelBufferGetHeight(buffer) == 3024,
               CVPixelBufferGetPlaneCount(buffer) == 2,
@@ -25,6 +25,25 @@ private final class OwnedMTLTexture: @unchecked Sendable {
               CVPixelBufferGetBytesPerRowOfPlane(buffer,0) >= (ten ? 8064 : 4032),
               CVPixelBufferGetBytesPerRowOfPlane(buffer,1) >= (ten ? 8064 : 4032) else {
             throw CameraFailure("Long exposure requires the full Format 54 gate.")
+        }
+        // Never hold camera surfaces while waiting for the rest of a batch.
+        // Staged planes retain the native codes and honor padded row strides.
+        if let staging {
+            guard !ten, CVPixelBufferLockBaseAddress(buffer,.readOnly) == kCVReturnSuccess else {
+                throw CameraFailure("Cannot stage a video frame.")
+            }
+            defer { CVPixelBufferUnlockBaseAddress(buffer,.readOnly) }
+            for (i,plane) in staging.enumerated() {
+                guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer,i) else {
+                    throw CameraFailure("Missing video plane.")
+                }
+                plane.replace(region: MTLRegionMake2D(0,0,plane.width,plane.height),mipmapLevel: 0,
+                              withBytes: base,bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(buffer,i))
+            }
+            luma = staging[0]
+            chroma = staging[1]
+            views = []
+            return
         }
         var retained = [CVMetalTexture]()
         func plane(_ i: Int, _ format: MTLPixelFormat) throws -> MTLTexture {
@@ -60,9 +79,18 @@ private struct Submission: @unchecked Sendable {
 
 // Each in-flight command owns distinct CPU-written registration data. The
 // full-resolution state and pyramids are GPU-only, tracked on one Metal queue.
-private struct RegistrationSlot: @unchecked Sendable {
+struct RegistrationSlot: @unchecked Sendable {
     let rows: MTLBuffer
     let warp: MTLBuffer
+    let staging: [[MTLTexture]]
+    static let rowBytes = 3024*9*4
+}
+
+private struct Observation: @unchecked Sendable {
+    let planes: OwnedMTLTexture
+    let color: LRLinearizeParams
+    let aligned: Bool
+    let rms: Double
 }
 
 private func setUniform<T>(_ value: T, _ encoder: MTLComputeCommandEncoder, _ index: Int) {
@@ -83,6 +111,9 @@ final class MetalComputeEngine: @unchecked Sendable {
     private let cache: CVMetalTextureCache
     private let psos: [String: MTLComputePipelineState]
     private let preview: MTLRenderPipelineState
+    private var building: RegistrationSlot?
+    private var batch = [Observation]()
+    private var firstPTS: Double?
     private let frame: MTLTexture
     private let sensor: MTLTexture?
     private let states: [MTLTexture]
@@ -92,7 +123,6 @@ final class MetalComputeEngine: @unchecked Sendable {
     private let training: MTLBuffer?
     private let hasDark: Bool
     private let snapshot: MTLBuffer?
-    private var pending: Task<Void,Error>?
     private var gyro = GyroAligner()
     private var resolve: ResolveParams
     private var count = 0
@@ -151,7 +181,9 @@ final class MetalComputeEngine: @unchecked Sendable {
         dark = smooth
         sparse = entries
         let pixels = PixelSize.gate.pixels
-        frame = try texture(opt.raw ? .r32Float : .rgba32Float)
+        // Only Bayer needs a linear input plane. The tiny placeholder for
+        // video is never bound by a fused video kernel.
+        frame = try texture(.r32Float,opt.raw ? 4032 : 1,opt.raw ? 3024 : 1)
         sensor = try opt.raw ? texture(.r16Uint,shared: true) : nil
         var formats: [MTLPixelFormat] = []
         if !opt.calibration {
@@ -173,8 +205,15 @@ final class MetalComputeEngine: @unchecked Sendable {
         // Touch the reserved resolve buffer before shooting. A critical flush
         // then needs no full-frame allocation under pressure.
         if let reserved { _ = reserved.contents().initializeMemory(as: UInt8.self,repeating: 0,count: reserved.length) }
-        let slots = try (0..<2).map { _ in
-            try RegistrationSlot(rows: buffer(3024*9*4), warp: buffer(64))
+        // Two submitted batches plus one being filled by the callback.
+        // P010 goes directly to the same kernel as a single observation.
+        let staged = run.code == StreamCode.full ? LongSettings.batchSize-1 : 0
+        let slots = try (0..<(opt.raw ? 0 : 3)).map { _ in
+            let planes = try (0..<staged).map { _ in
+                try [texture(.r8Unorm,shared: true),texture(.rg8Unorm,2016,1512,shared: true)]
+            }
+            return try RegistrationSlot(rows: buffer(RegistrationSlot.rowBytes*LongSettings.batchSize),
+                warp: buffer(64*LongSettings.batchSize), staging: planes)
         }
         available = OSAllocatedUnfairLock(initialState: slots)
         var levels = [[MTLTexture]]()
@@ -204,13 +243,11 @@ final class MetalComputeEngine: @unchecked Sendable {
         encoder.endEncoding()
     }
 
-    private func registration(_ cmd: MTLCommandBuffer, _ y: MTLTexture, _ sample: StreamFrame, _ ten: UInt32,
-                              _ slot: RegistrationSlot) throws -> Bool {
+    private func registration(_ cmd: MTLCommandBuffer, _ sample: Observation,
+                              _ slot: RegistrationSlot, index: Int) throws {
+        guard !pyr.isEmpty, sample.aligned || !referenceReady else { return }
         let rows = slot.rows, warp = slot.warp
-        guard !pyr.isEmpty else { return false }
-        let align = gyro.table(run.ring.drain(),pts: sample.pts,shutter: run.shot.reading.seconds,
-                              lens: run.shot.plan.lens,intrinsics: sample.k,destination: rows,first: !referenceReady)
-        if !align && referenceReady { return false }
+        let y = sample.planes.luma, ten = sample.color.is10Bit
         let levels = pyr[referenceReady ? 1 : 0]
         for (i,level) in levels.enumerated() {
             try encode(cmd,i == 0 ? "gyro_luma" : "gyro_down",[i == 0 ? y : levels[i-1],level],
@@ -218,27 +255,27 @@ final class MetalComputeEngine: @unchecked Sendable {
                 if i == 0 { setUniform(ten,e,0) }
             }
         }
-        guard referenceReady else { referenceReady = true; return false }
-        warp.contents().storeBytes(of: matrix_identity_float3x3,as: simd_float3x3.self)
-        warp.contents().storeBytes(of: Float(1e10),toByteOffset: 48,as: Float.self)
-        warp.contents().storeBytes(of: UInt32(0),toByteOffset: 52,as: UInt32.self)
+        guard referenceReady else { referenceReady = true; return }
+        warp.contents().advanced(by: index*64).storeBytes(of: matrix_identity_float3x3,as: simd_float3x3.self)
+        warp.contents().advanced(by: index*64).storeBytes(of: Float(1e10),toByteOffset: 48,as: Float.self)
+        warp.contents().advanced(by: index*64).storeBytes(of: UInt32(0),toByteOffset: 52,as: UInt32.self)
         for i in levels.indices.reversed() {
             for j in 0..<4 {
                 try encode(cmd,"iclk",[pyr[0][i],levels[i]],256,1) { e in
-                    e.setBuffer(rows,offset: 0,index: 0)
-                    e.setBuffer(warp,offset: 0,index: 1)
+                    e.setBuffer(rows,offset: index*RegistrationSlot.rowBytes,index: 0)
+                    e.setBuffer(warp,offset: index*64,index: 1)
                     setUniform(SIMD4<UInt32>(4032,3024,UInt32(j),0),e,2)
                 }
             }
         }
-        return true
     }
 
-    private func video(_ cmd: MTLCommandBuffer, _ input: StreamFrame, _ slot: RegistrationSlot) throws -> (OwnedMTLTexture,Bool) {
+    private func video(_ input: StreamFrame, _ slot: RegistrationSlot) throws -> Observation {
         let code = CVPixelBufferGetPixelFormatType(input.pixels)
         guard code == run.code else { throw CameraFailure("Stream format changed during exposure.") }
-        let owned = try OwnedMTLTexture(input,cache: cache,ten: code != StreamCode.full)
-        let y = owned.luma, c = owned.chroma
+        let index = batch.count
+        let staging = index < slot.staging.count ? slot.staging[index] : nil
+        let owned = try OwnedMTLTexture(input,cache: cache,ten: code != StreamCode.full,staging: staging)
         func attachment(_ key: CFString) -> String? { CVBufferCopyAttachment(input.pixels,key,nil) as? String }
         let transfer = attachment(kCVImageBufferTransferFunctionKey)
         let matrix = attachment(kCVImageBufferYCbCrMatrixKey)
@@ -254,15 +291,10 @@ final class MetalComputeEngine: @unchecked Sendable {
         p.transferID = hlg ? 3 : (transfer == kCVImageBufferTransferFunction_ITU_R_709_2 as String ? 2 : 1)
         p.gamutID = rec2020 ? 1 : (primaries == kCVImageBufferColorPrimaries_P3_D65 as String ? 0 : 2)
         p.ycbcrMatrixID = rec2020 ? 2 : (matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String ? 0 : 1)
-        let aligned = try registration(cmd,y,input,p.is10Bit,slot)
-        try encode(cmd,aligned ? "linearize_registered" : "linearize_video_yuv_to_p3",[y,c,frame]) { e in
-            setUniform(p,e,0)
-            if aligned {
-                e.setBuffer(slot.rows,offset: 0,index: 1)
-                e.setBuffer(slot.warp,offset: 0,index: 2)
-            }
-        }
-        return (owned,aligned)
+        let aligned = !pyr.isEmpty && gyro.table(run.ring.drain(),pts: input.pts,shutter: run.shot.reading.seconds,
+            lens: run.shot.plan.lens,intrinsics: input.k,destination: slot.rows,first: count+index == 0,
+            offsetBytes: index*RegistrationSlot.rowBytes)
+        return Observation(planes: owned,color: p,aligned: aligned,rms: gyro.rms)
     }
 
     private func raw(_ cmd: MTLCommandBuffer, _ still: CapturedStill) throws {
@@ -298,7 +330,7 @@ final class MetalComputeEngine: @unchecked Sendable {
         try encode(cmd,"linearize_raw_bayer",[sensor,frame]) { setUniform(p,$0,0) }
     }
 
-    private func blend(_ cmd: MTLCommandBuffer, slot: RegistrationSlot? = nil) throws {
+    private func blend(_ cmd: MTLCommandBuffer, slot: RegistrationSlot? = nil, batch: [Observation] = []) throws {
         let opt = run.options
         let i = UInt32(clamping: count)
         if let training {
@@ -310,8 +342,22 @@ final class MetalComputeEngine: @unchecked Sendable {
             }
             return
         }
+        func bindVideo(_ e: MTLComputeCommandEncoder, _ slot: RegistrationSlot) {
+            var mask: UInt32 = 0
+            for index in 0..<LongSettings.batchSize {
+                let sample = batch[min(index,batch.count-1)]
+                e.setTexture(sample.planes.luma,index: 4+index)
+                e.setTexture(sample.planes.chroma,index: 7+index)
+                if sample.aligned { mask |= 1 << index }
+            }
+            batch.map(\.color).withUnsafeBytes { e.setBytes($0.baseAddress!,length: $0.count,index: 1) }
+            e.setBuffer(slot.rows,offset: 0,index: 2)
+            e.setBuffer(slot.warp,offset: 0,index: 3)
+            setUniform(SIMD2(UInt32(batch.count),mask),e,4)
+        }
         switch opt.style {
         case .lightTrails:
+            guard let slot else { throw CameraFailure("Missing Trails input.") }
             var p = LRLightTrailParams()
             p.lumaW0 = 0.2289746; p.lumaW1 = 0.6917385; p.lumaW2 = 0.0792869
             p.beta = 12; p.tauBgAbs = 0.025; p.kBg = 3.5; p.kDark = 4.5
@@ -319,9 +365,9 @@ final class MetalComputeEngine: @unchecked Sendable {
             p.kTrail = 5; p.sigmaFloor = 0.004; p.cGuard = 0.92
             p.decayGamma = opt.comet ? exp2(-1 / (Float(run.fps)*4)) : 1
             p.hdrCap = 8; p.frameIndex = i; p.warmupFrames = 15; p.nBgCap = 1800
-            try encode(cmd,"longexp_light_trails_step",[frame]+states) { e in
+            try encode(cmd,"video_trails_batch",states) { e in
                 setUniform(p,e,0)
-                e.setBuffer(slot?.rows,offset: 0,index: 1)
+                bindVideo(e,slot)
             }
         case .motionSmooth:
             var p = LRMotionSmoothParams()
@@ -329,10 +375,10 @@ final class MetalComputeEngine: @unchecked Sendable {
             p.motionScale = opt.water ? 2 : 1; p.huberK = opt.water ? 2 : 1.345
             p.readNoiseB = 0.004*0.004; p.tukeyC = 4.685; p.estimator = opt.tukey ? 1 : 0
             p.frameIndex = i; p.warmupFrames = 12; p.rejectRunLimit = 60
-            try encode(cmd,"longexp_motion_smooth_step",[frame]+states) { e in
-                // Reserved P² slot. Huber and Tukey have no per-pixel P² state.
-                setUniform(LRP2State(),e,0)
-                setUniform(p,e,1)
+            guard let slot else { throw CameraFailure("Missing Smooth input.") }
+            try encode(cmd,"video_smooth_batch",states) { e in
+                setUniform(p,e,0)
+                bindVideo(e,slot)
             }
         case .lowLightBulb:
             var p = LRBulbParams()
@@ -385,8 +431,39 @@ final class MetalComputeEngine: @unchecked Sendable {
         let pressure = CapturePressure.current
         let control = run.control
         guard pressure != .critical else { control.end(.interrupted); return }
-        guard slots.wait(timeout: .now()) == .success else { control.drop("GPU busy"); return }
-        let slot = available.withLock { $0.removeLast() }
+        if firstPTS == nil {
+            firstPTS = video.pts
+            start = ProcessInfo.processInfo.systemUptime
+        }
+        let target = run.options.seconds*run.fps
+        // End on the sensor timeline, independent of GPU completion latency.
+        if target > 0, let firstPTS, (video.pts-firstPTS)*Double(run.fps) >= Double(target)-0.5 {
+            control.end(.stop)
+            return
+        }
+        if building == nil { building = available.withLock { $0.popLast() } }
+        guard let slot = building else { control.drop("Video staging full"); return }
+        let sample = try self.video(video,slot)
+        batch.append(sample)
+        let last = target > 0 && count+batch.count == target
+        if batch.count > slot.staging.count || last {
+            try commitBatch(slot,pressure: pressure)
+        }
+        if last { control.end(.stop) }
+    }
+
+    private func commitBatch(_ slot: RegistrationSlot, pressure: CapturePressure) throws {
+        let control = run.control
+        let observations = batch
+        building = nil
+        batch.removeAll(keepingCapacity: true)
+        // Two GPU commands at most. On the live queue the bound is shorter
+        // than a frame interval. A partial batch is drained after detachment.
+        guard slots.wait(timeout: .now() + .milliseconds(12)) == .success else {
+            available.withLock { $0.append(slot) }
+            for _ in observations { control.drop("GPU busy") }
+            return
+        }
         var committed = false
         defer {
             if !committed {
@@ -394,29 +471,29 @@ final class MetalComputeEngine: @unchecked Sendable {
                 slots.signal()
             }
         }
-        if count == 0 { start = ProcessInfo.processInfo.systemUptime }
         guard let cmd = queue.makeCommandBuffer() else { throw CameraFailure("Cannot schedule capture.") }
-        let (textures, registered) = try self.video(cmd, video, slot)
-        try blend(cmd, slot: slot)
+        for (index,sample) in observations.enumerated() {
+            try registration(cmd,sample,slot,index: index)
+        }
+        try blend(cmd, slot: slot, batch: observations)
         present(cmd, pressure)
         // Reserve the snapshot until the disk writer has consumed it. Skip a
         // checkpoint under I/O pressure instead of stalling the camera queue.
         let checkpoint = !run.options.diagnostic && run.options.seconds != 3 && run.options.seconds != 5 &&
-            count + 1 - lastCheck >= 150 && snapshotFree.wait(timeout: .now()) == .success
+            count + observations.count - lastCheck >= 150 && snapshotFree.wait(timeout: .now()) == .success
         if checkpoint {
             do { try encodeSnapshot(cmd) }
             catch { snapshotFree.signal(); throw error }
-            lastCheck = count + 1
+            lastCheck = count + observations.count
         }
-        count += 1
-        let rms = gyro.rms
+        count += observations.count
         let elapsed = control.progress.elapsed
         inFlight.enter()
-        cmd.addCompletedHandler { @Sendable [self, textures] command in
+        cmd.addCompletedHandler { @Sendable [self, observations] command in
             // Core Video requires both texture views to live through GPU use.
             // No CMSampleBuffer, CVPixelBuffer or StreamFrame is captured.
             defer {
-                withExtendedLifetime(textures) {}
+                withExtendedLifetime(observations) {}
                 available.withLock { $0.append(slot) }
                 slots.signal()
                 inFlight.leave()
@@ -427,36 +504,52 @@ final class MetalComputeEngine: @unchecked Sendable {
                 if checkpoint { snapshotFree.signal() }
                 return
             }
-            if registered && slot.warp.contents().load(fromByteOffset: 52, as: UInt32.self) != 0 {
-                control.drop("Registration rejected")
-            } else {
-                control.accepted(rms)
+            for (index,sample) in observations.enumerated() {
+                if sample.aligned && slot.warp.contents().load(fromByteOffset: index*64+52, as: UInt32.self) != 0 {
+                    control.drop("Registration rejected")
+                } else {
+                    control.accepted(sample.rms)
+                }
             }
             if checkpoint, let snapshot {
                 let image = LongImage(buffer: snapshot, shot: run.shot, style: run.options.style,
                     frames: control.progress.count, elapsed: elapsed, start: start,
                     shutter: run.shot.reading.seconds, dark: hasDark)
-                inFlight.enter()
-                Task { [inFlight, snapshotFree] in
-                    defer { snapshotFree.signal(); inFlight.leave() }
-                    do { try await CheckpointStore.shared.save(image) }
-                    catch { LogStore.shared.error("Checkpoint | \(error.localizedDescription)") }
-                }
+                writeCheckpoint(image)
             }
         }
         committed = true
         cmd.commit()
     }
 
+    private func writeCheckpoint(_ image: LongImage) {
+        inFlight.enter()
+        Task { [inFlight,snapshotFree] in
+            defer { snapshotFree.signal(); inFlight.leave() }
+            do { try await CheckpointStore.shared.save(image) }
+            catch { LogStore.shared.error("Checkpoint | \(error.localizedDescription)") }
+        }
+    }
+
+    // Only the resolved snapshot is shared with the disk writer. Never
+    // wait for a previous fsync while the sensor is accumulating light.
+    private func reserveBulbCheckpoint() -> Bool {
+        training == nil && !run.options.diagnostic && count+1-lastCheck >= 20 &&
+            snapshotFree.wait(timeout: .now()) == .success
+    }
+
     func consume(still: CapturedStill) async throws {
         let pressure = CapturePressure.current
         if pressure == .critical { run.control.end(.interrupted); return }
         if count == 0 { start = ProcessInfo.processInfo.systemUptime }
+        var reserved = reserveBulbCheckpoint()
+        defer { if reserved { snapshotFree.signal() } }
         let submission = try autoreleasepool { () throws -> Submission in
             guard let cmd = queue.makeCommandBuffer() else { throw CameraFailure("Cannot schedule capture.") }
             try raw(cmd,still)
             try blend(cmd)
             present(cmd,pressure)
+            if reserved { try encodeSnapshot(cmd) }
             return Submission(cmd: cmd)
         }
         try await submission.complete()
@@ -470,13 +563,11 @@ final class MetalComputeEngine: @unchecked Sendable {
             if count == 5 { run.control.end(.stop) }
             return
         }
-        if !run.options.diagnostic && count-lastCheck >= 20 {
-            if let pending {
-                do { try await pending.value } catch { LogStore.shared.error("Checkpoint | \(error.localizedDescription)") }
-                self.pending = nil
-            }
-            let image = try await resolved()
-            pending = Task { try await CheckpointStore.shared.save(image) }
+        if reserved, let snapshot {
+            reserved = false // the writer now owns the reservation
+            let image = LongImage(buffer: snapshot,shot: run.shot,style: run.options.style,frames: count,
+                elapsed: run.control.progress.elapsed,start: start,shutter: run.shot.reading.seconds,dark: hasDark)
+            writeCheckpoint(image)
             lastCheck = count
         }
     }
@@ -532,11 +623,16 @@ final class MetalComputeEngine: @unchecked Sendable {
         await withCheckedContinuation { done in
             inFlight.notify(queue: .global(qos: .userInitiated)) { done.resume() }
         }
-        count = run.control.progress.count
-        if let pending {
-            do { try await pending.value } catch { LogStore.shared.error(error.localizedDescription) }
-            self.pending = nil
+        // Manual stop, PTS gap or interruption can leave one or two staged
+        // observations. Flush in order only after the delegate is fenced.
+        if let slot = building, !batch.isEmpty, run.control.exit != .discard {
+            do { try autoreleasepool { try commitBatch(slot,pressure: .critical) } }
+            catch { failed.withLock { $0 = true } }
+            await withCheckedContinuation { done in
+                inFlight.notify(queue: .global(qos: .userInitiated)) { done.resume() }
+            }
         }
+        count = run.control.progress.count
     }
 
     func abort() async {

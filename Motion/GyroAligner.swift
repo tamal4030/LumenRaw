@@ -83,12 +83,12 @@ struct GyroAligner {
     }
 
     mutating func table(_ samples: [LrawGyroSample], pts: Double, shutter: Double, lens: RearLens,
-                        intrinsics: simd_float3x3?, destination: MTLBuffer, first: Bool) -> Bool {
+                        intrinsics: simd_float3x3?, destination: MTLBuffer, first: Bool, offsetBytes: Int = 0) -> Bool {
         history.append(contentsOf: samples)
         if history.count > 256 { history.removeFirst(history.count-256) }
         guard history.count >= 2 else {
             // A denied or late motion stream still gets the visual solve.
-            let out = destination.contents().assumingMemoryBound(to: Float.self)
+            let out = destination.contents().advanced(by: offsetBytes).assumingMemoryBound(to: Float.self)
             for row in 0..<3024 {
                 for j in 0..<9 { out[row*9+j] = j.isMultiple(of: 4) ? 1 : 0 }
             }
@@ -126,7 +126,7 @@ struct GyroAligner {
         let d = simd_double3x3(diagonal: SIMD3(1,-1,-1))
         let left = k*d
         let right = d*ref.1.inverse
-        let out = destination.contents().assumingMemoryBound(to: Float.self)
+        let out = destination.contents().advanced(by: offsetBytes).assumingMemoryBound(to: Float.self)
         for y in 0..<3024 {
             let time = LongMath.midRow(ptsHost: pts,offset: offset,exposure: shutter,
                                        readout: readout,y: y,height: 3024)

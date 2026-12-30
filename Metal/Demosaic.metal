@@ -20,6 +20,36 @@ inline float sensorCode(Mosaic raw, int2 p, constant Calibration& c) {
     return (float(raw.read(q).r)*c.gains.w-c.black[i])*c.reciprocalRange[i];
 }
 
+// Estimate local color differences from phase-balanced CFA samples.
+// Keep the signed MHC luminance exactly. Only blend chroma within the
+// sensor noise envelope, tapering to zero across edges and highlights.
+inline float3 cleanChroma(Mosaic raw, int2 p, constant Calibration& c,
+                          bayer::Stencil tile, float3 linear) {
+    float noise=c.limits.z;
+    float spread=bayer::largestTap(abs(tile.cross2-tile.center));
+    float weight=smoothstep(0.001875f,0.0042f,noise) *
+        (1.0f-smoothstep(4.0f*noise,12.0f*noise,spread)) *
+        (1.0f-smoothstep(0.12f,0.4f,bayer::evidence(tile)));
+    if (weight<=0.0f) return linear;
+    // A separable [1 4 6 4 1] window sums to 8 on each parity.
+    constexpr float kernelWeight[5]={1.0f,4.0f,6.0f,4.0f,1.0f};
+    float4 sites(0);
+    for (int j=-2;j<=2;++j) for (int i=-2;i<=2;++i) {
+        int2 q=p+int2(i,j);
+        sites[bayer::site(q)^c.geometry.z]+=sensorCode(raw,q,c)*kernelWeight[i+2]*kernelWeight[j+2];
+    }
+    float3 localP3=c.transform*(float3(sites.x,0.5f*(sites.y+sites.z),sites.w)*c.gains.xyz/64.0f);
+    float baseline=dot(c.transform*float3(1.0f),bayer::p3Luma);
+    float bound=max(0.0001f,noise*baseline);
+    // Near-neutral patches whose color is below the local read-noise
+    // floor should not acquire random red/blue flecks from WB gain.
+    float confidence=smoothstep(bound,3.0f*bound,bayer::high(localP3)-bayer::low(localP3));
+    float3 delta=mix(float3(dot(localP3,bayer::p3Luma)),localP3,confidence)-linear;
+    delta-=float3(dot(delta,bayer::p3Luma));
+    weight*=1.0f-smoothstep(3.0f*bound,9.0f*bound,bayer::high(abs(delta)));
+    return linear+weight*delta;
+}
+
 kernel void developBayer(Mosaic raw [[texture(0)]], texture2d<float, access::write> target [[texture(1)]],
                          constant Calibration& c [[buffer(0)]], device float4* samples [[buffer(1)]],
                          uint2 at [[thread_position_in_grid]]) {
@@ -32,7 +62,8 @@ kernel void developBayer(Mosaic raw [[texture(0)]], texture2d<float, access::wri
         float4(sensorCode(raw,p-2*x,c), sensorCode(raw,p+2*x,c), sensorCode(raw,p-2*y,c), sensorCode(raw,p+2*y,c))
     };
     float3 rgb = bayer::mhc(tile,bayer::site(p)^c.geometry.z,c.gains.xyz);
-    float3 linear = bayer::recover(c.transform*rgb,bayer::evidence(tile),c.limits.xy);
+    float3 balanced = cleanChroma(raw,p,c,tile,c.transform*rgb);
+    float3 linear = bayer::recover(balanced,bayer::evidence(tile),c.limits.xy);
     if (at.x % 15 == 0 && at.y % 15 == 0) {
         uint stride = (target.get_width()+14)/15;
         samples[(at.y/15)*stride+at.x/15] = float4(linear,1);

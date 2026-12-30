@@ -159,26 +159,32 @@ actor USBTestRunner {
             while !Task.isCancelled {
                 let value = LRProcessFootprint()
                 peak.withLock { $0 = max($0, value) }
-                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
             }
         }
+        defer { monitor.cancel() }
         do { try await action() }
         catch { current.errors.append(error.localizedDescription) }
-        monitor.cancel()
-        await monitor.value
         if ["wide_flat","ultra_natural","trails","smooth","bulb_auto","bulb_iso35","pro_recovery"].contains(name) {
             await engine.flushPreview()
             // Let completed command handlers and ImageIO release their last references.
-            for _ in 0..<10 {
+            for attempt in 0..<20 {
                 try await Task.sleep(for: .milliseconds(50))
                 if LRProcessFootprint() < 300_000_000 { break }
+                if attempt == 4 || attempt == 12 { LRReleaseExportMemory() }
             }
             let idle = Double(LRProcessFootprint()) / 1_000_000
             current.idleFootprintMB = idle
             LogStore.shared.notice("USB \(name) idle footprint=\(idle) MB")
             if idle >= 300 { current.errors.append("Idle footprint remains at or above 300 MB.") }
         }
-        current.peakFootprintMB = Double(peak.withLock { max($0, LRProcessFootprint()) }) / 1_000_000
+        monitor.cancel()
+        await monitor.value
+        let maximum = peak.withLock { max($0, LRProcessFootprint()) }
+        current.peakFootprintMB = Double(maximum) / 1_000_000
+        if maximum >= UInt64(LongSettings.peakLimit) {
+            current.errors.append("Peak footprint reached the 1450 MiB limit.")
+        }
         current.seconds = ProcessInfo.processInfo.systemUptime - start
         current.thermal = SystemSnapshot.thermalStateName
         if !current.errors.isEmpty {
@@ -360,10 +366,18 @@ actor USBTestRunner {
             if metrics.frameISO.count != 3 || !metrics.frameISO.allSatisfy({ LongSettings.matchesISO($0,target: target) }) {
                 current.errors.append("RAW EXIF does not confirm the requested ISO.")
             }
-        } else if image.frames < Int(Double(metrics.fps)*2.7) {
-            current.errors.append("Less than 90% of requested video cadence.")
+        } else {
+            if metrics.fps != 30 || image.frames != 90 || metrics.deliveredFrames != 90 ||
+                metrics.dropped != 0 || metrics.maxFrameGapMS > 50 ||
+                abs(metrics.ptsSpanSeconds-89.0/30) > 0.025 {
+                current.errors.append("Expected 90 consecutive frames at 30 fps with no drops.")
+            }
+            if metrics.measuredFrames != 90 || abs(metrics.measuredSeconds-image.effective) > 0.00001 ||
+                abs((metrics.lockedShutter ?? 0)-LongPace.exposure(30)) > 0.0005 {
+                current.errors.append("Video exposure differs from the 30 fps shutter contract.")
+            }
         }
-        if style != .motionSmooth && abs(image.effective - 3) > 0.30 {
+        if abs(image.effective - 3) > 0.30 {
             current.errors.append("Integrated shutter time outside 10% tolerance.")
         }
         let stats = try autoreleasepool { try USBInspection.linear(image) }

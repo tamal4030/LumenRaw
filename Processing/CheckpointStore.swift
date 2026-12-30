@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Metal
+import simd
 
 struct LongImage: @unchecked Sendable {
     // Only immutable once the resolve command's completion has fired.
@@ -14,6 +15,25 @@ struct LongImage: @unchecked Sendable {
     let dark: Bool
 
     var effective: Double { Double(frames) * shutter }
+    // A one-second frame can already exceed the meter at minimum ISO.
+    // Use one global display exposure for both HEIF branches. Leave dark
+    // scenes, linear snapshot, checkpoint, and integrated shutter untouched.
+    func displayScale(_ crop: Crop) -> Float {
+        guard style == .lowLightBulb else { return 1 }
+        let pixels = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        var values = [Float]()
+        let luma = SIMD4<Float>(0.2289746,0.6917385,0.0792869,0)
+        for y in stride(from: crop.y+15,to: crop.y+crop.size.height,by: 31) {
+            for x in stride(from: crop.x+15,to: crop.x+crop.size.width,by: 31) {
+                let value = simd_dot(pixels[y*4032+x],luma)
+                if value.isFinite { values.append(value) }
+            }
+        }
+        guard !values.isEmpty else { return 1 }
+        values.sort()
+        return LongMath.displayScale(median: values[values.count/2],frames: frames)
+    }
+
     func validExposure(_ encoded: Double) -> Bool {
         // EXIF ExposureTime is an unsigned rational. Allow rounding but never zero.
         encoded.isFinite && encoded > 0 && abs(encoded-effective) <= max(0.000001,min(0.001,effective*0.01))

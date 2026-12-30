@@ -62,6 +62,22 @@ final class ExposureControl: Sendable {
             }
         }
     }
+    func observedVideo(pts: Double, previous: Double) {
+        state.withLock { s in
+            if previous > 0 {
+                s.metrics.maxFrameGapMS = max(s.metrics.maxFrameGapMS, (pts-previous)*1000)
+                s.metrics.ptsSpanSeconds += pts-previous
+            }
+            s.metrics.deliveredFrames += 1
+            s.lastProgress = ProcessInfo.processInfo.systemUptime
+        }
+    }
+    func lockVideo(seconds: Double, iso: Double) {
+        state.withLock {
+            $0.metrics.lockedShutter = seconds
+            $0.metrics.measuredISO = iso
+        }
+    }
     func drop(_ reason: String) {
         let count = state.withLock { s in
             s.metrics.dropped += 1
@@ -75,6 +91,10 @@ final class ExposureControl: Sendable {
     func accepted(_ rms: Double) {
         state.withLock {
             $0.count += 1
+            if let shutter = $0.metrics.lockedShutter {
+                $0.metrics.measuredFrames += 1
+                $0.metrics.measuredSeconds += shutter
+            }
             $0.rms = rms
             $0.lastProgress = ProcessInfo.processInfo.systemUptime
         }
@@ -101,6 +121,10 @@ struct CaptureMetrics: Sendable, Codable {
     var format = ""
     var fps = 0
     var settleMS = 0.0
+    var deliveredFrames = 0
+    var maxFrameGapMS = 0.0
+    var ptsSpanSeconds = 0.0
+    var lockedShutter: Double?
     var observedFormat: String?
     var wordToDNG: Float?
     var measuredISO: Double?
@@ -144,6 +168,7 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let stamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let pts = clock.map { CMSyncConvertTime(stamp,from: $0,to: CMClockGetHostTimeClock()).seconds } ?? stamp.seconds
         guard pts.isFinite, pts > last else { control.drop("Invalid timestamp"); return }
+        if gpu != nil { control.observedVideo(pts: pts, previous: last) }
         last = pts
         var k: simd_float3x3?
         if let data = CMGetAttachment(sampleBuffer,key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
@@ -175,9 +200,9 @@ enum CapturePressure: Int {
         let free = os_proc_available_memory()
         let state = ProcessInfo.processInfo.thermalState
         let footprint = LRProcessFootprint()
-        if footprint > 1450*1024*1024 { return .critical }
-        if footprint > 1_350_000_000 && free >= 400*1024*1024 && state != .critical { return .serious }
-        if free < 400*1024*1024 || state == .critical { return .critical }
+        if footprint >= UInt64(LongSettings.peakLimit) { return .critical }
+        if footprint > 1_350_000_000 && free >= 450_000_000 && state != .critical { return .serious }
+        if free < 450_000_000 || state == .critical { return .critical }
         if free < 800_000_000 || state == .serious { return .serious }
         if free < 1_200_000_000 || state == .fair { return .fair }
         return .nominal

@@ -24,7 +24,7 @@ final class PipelineCache: @unchecked Sendable {
         var states = [String: MTLComputePipelineState]()
         for name in ["liveHistogram", "developBayer", "highlightRamp", "long_master",
                      "linearize_raw_bayer", "linearize_video_yuv_to_p3", "linearize_registered", "gyro_luma",
-                     "gyro_down", "iclk", "longexp_light_trails_step", "longexp_motion_smooth_step",
+                     "video_trails_batch", "video_smooth_batch", "gyro_down", "iclk", "longexp_light_trails_step", "longexp_motion_smooth_step",
                      "longexp_bulb_accumulate_ds", "bulb_video", "resolve_snapshot", "dark_copy", "dark_median", "dark_cells"] {
             guard let function = library.makeFunction(name: name) else {
                 LogStore.shared.error("Missing Metal function \(name)")

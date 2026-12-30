@@ -121,7 +121,19 @@ struct RawDeveloper: StillDeveloping {
             }
             return try inspect(buffer, dng: NativeDNG(bytes), shot: still.shot, raw: raw)
         }
-        let result = try texture(.rgba16Unorm, crop.size)
+        // Share one aligned 16-bit master between Metal and Core Graphics.
+        // A texture readback plus Data/CFData bridging used to leave multiple
+        // full 93 MiB allocations live through the encoder.
+        let alignment = max(1,device.minimumLinearTextureAlignment(for: .rgba16Unorm))
+        let rowBytes = (crop.size.width*8+alignment-1)/alignment*alignment
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Unorm,
+            width: crop.size.width,height: crop.size.height,mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderWrite
+        guard let pixels = device.makeBuffer(length: rowBytes*crop.size.height,options: .storageModeShared),
+              let result = pixels.makeTexture(descriptor: descriptor,offset: 0,bytesPerRow: rowBytes) else {
+            throw CameraFailure("Cannot allocate the 16-bit Display P3 master.")
+        }
         let count = ((crop.size.width + 14) / 15) * ((crop.size.height + 14) / 15)
         guard let samples = device.makeBuffer(length: count * MemoryLayout<SIMD4<Float>>.stride,
                                               options: .storageModeShared) else {
@@ -148,16 +160,16 @@ struct RawDeveloper: StillDeveloping {
         LogStore.shared.notice("Metal linear P3 before shoulder n=\(count) min/median/max \(stats)")
         // Preserve the encoded 16-bit master, including in TIFF. The first
         // sensor row is the top CGImage row. EXIF supplies camera orientation.
-        let rowBytes = result.width * 8
-        var pixels = Data(count: rowBytes * result.height)
-        try pixels.withUnsafeMutableBytes { bytes in
-            guard let base = bytes.baseAddress else { throw CameraFailure("No rendered pixels.") }
-            result.getBytes(base, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, 0, result.width, result.height),
-                            mipmapLevel: 0)
+        let owner = Unmanaged.passRetained(pixels as AnyObject)
+        guard let provider = CGDataProvider(dataInfo: owner.toOpaque(),data: pixels.contents(),size: pixels.length,
+            releaseData: { info,_,_ in
+                if let info { Unmanaged<AnyObject>.fromOpaque(info).release() }
+            }) else {
+            owner.release()
+            throw CameraFailure("Cannot provide the Display P3 pixels.")
         }
         let alpha = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
-        guard let provider = CGDataProvider(data: pixels as CFData),
-              let image = CGImage(width: result.width, height: result.height, bitsPerComponent: 16,
+        guard let image = CGImage(width: result.width, height: result.height, bitsPerComponent: 16,
                                   bitsPerPixel: 64, bytesPerRow: rowBytes, space: space,
                                   bitmapInfo: [.byteOrder16Little, alpha], provider: provider, decode: nil,
                                   shouldInterpolate: false, intent: .defaultIntent) else {

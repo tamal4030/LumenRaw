@@ -114,82 +114,147 @@ kernel void linearize_registered(FRead luma [[texture(0)]], FRead uv [[texture(1
     out.write(float4(videoP3(y,c,p),1),g);
 }
 
-inline float3 skirt(FRead frame, uint2 g, float3 value, float guardLevel) {
+// The camera's 420f planes are UNORM, never FP32 filtered textures.
+// Read four normalized texels before scaling. P010 must unpack first.
+inline float3 videoCode(FRead plane, float2 q, uint ten) {
+    return ten ? codeAt(plane,q,ten) : readBilinearRGBA32F(plane,q).rgb*255.0f;
+}
+inline float4 videoPixel(FRead y, FRead uv, uint2 g, constant LRLinearizeParams& p,
+                         device const float* rows, device const WarpState& warp, bool aligned) {
+    float2 q=float2(g);
+    if (aligned) {
+        float2 dim=float2(float(y.get_width()),float(y.get_height()));
+        q=warpPoint((q+0.5f)/dim,rows,warp,dim);
+        if (warp.drop || !all(isfinite(q)) || any(q<0) || any(q>dim-1)) return float4(0);
+    }
+    float l=aligned ? videoCode(y,q,p.is10Bit).x :
+        (p.is10Bit ? unpack(y,int2(g),1u).x : y.read(g).r*255.0f);
+    float2 c=videoCode(uv,q*0.5f+float2(p.chromaOffsetX,-0.25f),p.is10Bit).xy;
+    return float4(videoP3(l,c,p),1.0f);
+}
+
+// Only a partially saturated, admitted streak needs the optical skirt.
+// Sample it through the same warp and transfer function as the center.
+inline float3 opticalSkirt(FRead yPlane, FRead uv, uint2 g, constant LRLinearizeParams* p,
+                         device const float* rows, device const WarpState* warp, bool aligned,
+                         float3 value, float guardLevel) {
     if (peak(value)<guardLevel || minimumColor(value)>=guardLevel) return value;
     float3 total(0);
-    float w = 0;
+    float w=0;
     for (int j=-4; j<=4; ++j) for (int i=-4; i<=4; ++i) {
-        int r2 = i*i+j*j;
+        int r2=i*i+j*j;
         if (r2<4 || r2>16) continue;
-        float4 q = frame.read(clampU2(int2(g)+int2(i,j),uint2(frame.get_width(),frame.get_height())));
-        float y = dot(q.rgb,p3Y);
+        uint2 at=clampU2(int2(g)+int2(i,j),uint2(yPlane.get_width(),yPlane.get_height()));
+        float4 q=p!=nullptr ? videoPixel(yPlane,uv,at,*p,rows,*warp,aligned) : yPlane.read(at);
+        float y=dot(q.rgb,p3Y);
         if (q.a==0 || peak(q.rgb)>=guardLevel || y<=0.0001f) continue;
-        float k = (peak(q.rgb)-minimumColor(q.rgb)+0.02f)*y;
-        total += k*q.rgb/y;
-        w += k;
+        float k=(peak(q.rgb)-minimumColor(q.rgb)+0.02f)*y;
+        total+=k*q.rgb/y;
+        w+=k;
     }
     if (w<=0) return value;
     return mix(value,total*(dot(value,p3Y)/w),smoothstep(0.85f*guardLevel,guardLevel,peak(value)));
 }
 
+inline void trailObservation(float4 input, FRead y, FRead uv, uint2 gid,
+    constant LRLinearizeParams* color, device const float* table, device const WarpState* warp,
+    bool aligned, constant LRLightTrailParams& p, FRW trailSum, FRW trailMeta,
+    thread float3& bg, thread float2& stats, thread float4& t, thread float2& meta,
+    thread bool& loaded, thread bool& changed, thread float& tau) {
+    uint2 evenSite=uint2(2u*gid.x,gid.y), oddSite=evenSite+uint2(1,0);
+    float sigma=sqrt(max(stats.y/max(stats.x-1,1.0f),p.sigmaFloor*p.sigmaFloor));
+    tau=max(p.tauTrailAbs,p.kTrail*sigma);
+    float dy=dot(input.rgb-bg,p3Y);
+    bool warm=stats.x<float(p.warmupFrames);
+    bool hit=input.a>0 && !warm && dy>tau;
+    if (!loaded && (hit || p.decayGamma<1)) {
+        t=trailSum.read(gid);
+        meta=float2(trailMeta.read(evenSite).r,trailMeta.read(oddSite).r);
+        loaded=true;
+    }
+    if (p.decayGamma<1 && t.a>0) {
+        changed=true;
+        t*=p.decayGamma;
+        meta.y*=p.decayGamma;
+        meta.x+=log(p.decayGamma);
+        if (t.a<1e-6f || meta.y<0.25f*tau) { t=float4(0); meta=float2(0); }
+    }
+    if (input.a>0 && (warm || (dy<=max(p.tauBgAbs,p.kBg*sigma) && abs(dy)<=p.kDark*sigma))) {
+        if (stats.x>=float(p.nBgCap)) stats.y*=(stats.x-2)/(stats.x-1);
+        stats.x=min(stats.x+1,float(p.nBgCap));
+        bg+=(input.rgb-bg)/stats.x;
+        stats.y+=dy*dot(input.rgb-bg,p3Y);
+    }
+    if (hit) {
+        changed=true;
+        float4 streak(opticalSkirt(y,uv,gid,color,table,warp,aligned,input.rgb,p.cGuard),1.0f);
+        float z=p.beta*dy;
+        if (t.a==0) { t=streak; meta.x=z; }
+        else if (z>meta.x) { t=t*exp(meta.x-z)+streak; meta.x=z; }
+        else t+=exp(z-meta.x)*streak;
+        meta.y=max(meta.y,dy);
+    }
+}
+
+// Single-frame linear P3 entry points retain the Phase 2 bindings.
 kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [[texture(1)]],
     FRW bgStats [[texture(2)]], FRW trailSum [[texture(3)]], FRW trailMeta [[texture(4)]],
     constant LRLightTrailParams& p [[buffer(0)]], constant float* rowH [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]) {
-    (void)rowH; // Fused YUV + rolling shutter gather already wrote validMask to alpha.
-    float4 input = frameIn.read(gid);
-    float3 bg = p.frameIndex ? bgMean.read(gid).rgb : float3(0);
-    uint2 evenSite=uint2(2u*gid.x,gid.y);
-    uint2 oddSite=evenSite+uint2(1,0);
-    float2 stats = p.frameIndex ? float2(bgStats.read(evenSite).r,bgStats.read(oddSite).r) : float2(0);
-    float4 t = p.frameIndex ? trailSum.read(gid) : float4(0);
-    float2 meta = p.frameIndex ? float2(trailMeta.read(evenSite).r,trailMeta.read(oddSite).r) : float2(0);
-    float sigma = sqrt(max(stats.y/max(stats.x-1,1.0f),p.sigmaFloor*p.sigmaFloor));
-    float tau = max(p.tauTrailAbs,p.kTrail*sigma);
-    bool trailChanged = p.frameIndex == 0;
-    if (p.decayGamma<1 && t.a>0) {
-        trailChanged = true;
-        t *= p.decayGamma;
-        meta.y *= p.decayGamma;
-        meta.x += log(p.decayGamma);
-        if (t.a<1e-6f || meta.y<0.25f*tau) { t=float4(0); meta=float2(0); }
-    }
-    if (input.a>0) {
-        float dy = dot(input.rgb-bg,p3Y);
-        bool warm = stats.x<float(p.warmupFrames);
-        if (warm || (dy<=max(p.tauBgAbs,p.kBg*sigma) && abs(dy)<=p.kDark*sigma)) {
-            if (stats.x>=float(p.nBgCap)) stats.y *= (stats.x-2)/(stats.x-1);
-            stats.x = min(stats.x+1,float(p.nBgCap));
-            bg += (input.rgb-bg)/stats.x;
-            stats.y += dy*dot(input.rgb-bg,p3Y);
-        }
-        if (!warm && dy>tau) {
-            trailChanged = true;
-            float4 hit(skirt(frameIn,gid,input.rgb,p.cGuard),1);
-            float z = p.beta*dy;
-            if (t.a==0) { t=hit; meta.x=z; }
-            else if (z>meta.x) { t=t*exp(meta.x-z)+hit; meta.x=z; }
-            else t += exp(z-meta.x)*hit;
-            meta.y = max(meta.y,dy);
-        }
-    }
+    (void)rowH;
+    uint2 evenSite=uint2(2u*gid.x,gid.y), oddSite=evenSite+uint2(1,0);
+    float3 bg=p.frameIndex ? bgMean.read(gid).rgb : float3(0);
+    float2 stats=p.frameIndex ? float2(bgStats.read(evenSite).r,bgStats.read(oddSite).r) : float2(0);
+    float4 t(0);
+    float2 meta(0);
+    bool loaded=p.frameIndex==0, changed=loaded;
+    float tau=p.tauTrailAbs;
+    trailObservation(frameIn.read(gid),frameIn,frameIn,gid,nullptr,nullptr,nullptr,false,
+                     p,trailSum,trailMeta,bg,stats,t,meta,loaded,changed,tau);
     bgMean.write(float4(bg,tau),gid);
     bgStats.write(float4(stats.x),evenSite);
     bgStats.write(float4(stats.y),oddSite);
-    if (trailChanged) {
+    if (changed) {
         trailSum.write(t,gid);
         trailMeta.write(float4(meta.x),evenSite);
         trailMeta.write(float4(meta.y),oddSite);
     }
 }
 
-kernel void longexp_motion_smooth_step(FRead frameIn [[texture(0)]], FRW meanTex [[texture(1)]],
-    FRW varMeta [[texture(2)]], device LRP2State* p2Half [[buffer(0)]],
-    constant LRMotionSmoothParams& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
-    (void)p2Half;
-    float4 input = frameIn.read(gid);
-    float4 mu = p.frameIndex ? meanTex.read(gid) : float4(0);
-    float4 s = p.frameIndex ? varMeta.read(gid) : float4(0);
+// Three consecutive observations share one read/write of full-precision
+// state. Each still has its own warp, validity, Welford update and decay.
+kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(1)]],
+    FRW trailSum [[texture(2)]], FRW trailMeta [[texture(3)]],
+    array<FRead,3> luma [[texture(4)]], array<FRead,3> chroma [[texture(7)]],
+    constant LRLightTrailParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
+    device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
+    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    uint2 evenSite=uint2(2u*gid.x,gid.y), oddSite=evenSite+uint2(1,0);
+    float3 bg=p.frameIndex ? bgMean.read(gid).rgb : float3(0);
+    float2 stats=p.frameIndex ? float2(bgStats.read(evenSite).r,bgStats.read(oddSite).r) : float2(0);
+    float4 t(0);
+    float2 meta(0);
+    bool loaded=p.frameIndex==0, changed=loaded;
+    float tau=p.tauTrailAbs;
+    for (uint i=0; i<batch.x; ++i) {
+        bool aligned=(batch.y & (1u<<i))!=0;
+        device const float* table=rows+i*LR_WIDE_HEIGHT*9;
+        float4 input=videoPixel(luma[i],chroma[i],gid,color[i],table,warp[i],aligned);
+        trailObservation(input,luma[i],chroma[i],gid,color+i,table,warp+i,aligned,
+                         p,trailSum,trailMeta,bg,stats,t,meta,loaded,changed,tau);
+    }
+    bgMean.write(float4(bg,tau),gid);
+    bgStats.write(float4(stats.x),evenSite);
+    bgStats.write(float4(stats.y),oddSite);
+    if (changed) {
+        trailSum.write(t,gid);
+        trailMeta.write(float4(meta.x),evenSite);
+        trailMeta.write(float4(meta.y),oddSite);
+    }
+}
+
+inline void smoothObservation(float4 input, thread float4& mu, thread float4& s,
+                              constant LRMotionSmoothParams& p) {
     if (input.a>0) {
         float dy = dot(input.rgb-mu.rgb,p3Y);
         float sigma = sqrt(max(p.readNoiseB,s.y/max(s.x-s.w/max(s.x,1.0f),1.0f)));
@@ -199,13 +264,41 @@ kernel void longexp_motion_smooth_step(FRead frameIn [[texture(0)]], FRW meanTex
             float f = saturate(1-u*u/(p.tukeyC*p.tukeyC));
             w = p.estimator ? f*f : min(1.0f,p.huberK/max(u,1e-6f));
         }
-        s.z = w<1 ? s.z+1 : 0;
+        // Tukey downweights every nonzero residual, including ordinary
+        // sensor noise. Only a zero-weight sample is a Tukey rejection.
+        bool rejected = p.estimator != 0u ? w == 0.0f : w < 1.0f;
+        s.z = rejected ? s.z+1.0f : 0.0f;
         if (s.z>float(p.rejectRunLimit)) { mu=float4(0); s=float4(0); w=1; }
         s.x += w;
         s.w += w*w;
         mu.rgb += (input.rgb-mu.rgb)*(w/s.x);
         mu.w += 1;
         s.y += w*dy*dot(input.rgb-mu.rgb,p3Y);
+    }
+}
+
+kernel void longexp_motion_smooth_step(FRead frameIn [[texture(0)]], FRW meanTex [[texture(1)]],
+    FRW varMeta [[texture(2)]], device LRP2State* p2Half [[buffer(0)]],
+    constant LRMotionSmoothParams& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    (void)p2Half;
+    float4 mu=p.frameIndex ? meanTex.read(gid) : float4(0);
+    float4 s=p.frameIndex ? varMeta.read(gid) : float4(0);
+    smoothObservation(frameIn.read(gid),mu,s,p);
+    meanTex.write(mu,gid);
+    varMeta.write(s,gid);
+}
+
+kernel void video_smooth_batch(FRW meanTex [[texture(0)]], FRW varMeta [[texture(1)]],
+    array<FRead,3> luma [[texture(4)]], array<FRead,3> chroma [[texture(7)]],
+    constant LRMotionSmoothParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
+    device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
+    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    float4 mu=p.frameIndex ? meanTex.read(gid) : float4(0);
+    float4 s=p.frameIndex ? varMeta.read(gid) : float4(0);
+    for (uint i=0; i<batch.x; ++i) {
+        float4 input=videoPixel(luma[i],chroma[i],gid,color[i],rows+i*LR_WIDE_HEIGHT*9,warp[i],
+                                (batch.y & (1u<<i))!=0);
+        smoothObservation(input,mu,s,p);
     }
     meanTex.write(mu,gid);
     varMeta.write(s,gid);
@@ -345,7 +438,11 @@ inline float3 resolve(FRead a, FRead b, FRead c, FRead d, uint2 g, constant Reso
         float4(mosaic(a,b,q-2*x,size),mosaic(a,b,q+2*x,size),mosaic(a,b,q-2*y,size),mosaic(a,b,q+2*y,size))
     };
     float3 rgb=bayer::mhc(tile,bayer::site(q)^p.flags.w,p.gains.xyz);
-    return bayer::recover(p.matrix*rgb,d.read(g).r,p.limits.xy);
+    // White-balance/matrix highlight thresholds describe ONE exposure.
+    // A bright sum of several clean samples is not a clipped color.
+    // Keep the separate peak plane for a transient sensor clip.
+    float n=max(c.read(g).r,1.0f);
+    return n*bayer::recover((p.matrix*rgb)/n,d.read(g).r,p.limits.xy);
 }
 kernel void resolve_snapshot(FRead a [[texture(0)]], FRead b [[texture(1)]], FRead c [[texture(2)]],
     FRead d [[texture(3)]], device float4* out [[buffer(0)]], constant ResolveParams& p [[buffer(1)]],
@@ -367,9 +464,9 @@ fragment half4 developing(LongVertex v [[stage_in]], FRead a [[texture(0)]], FRe
     return half4(half3(select(1.055f*pow(max(s,0.0f),float3(1.0f/2.4f))-0.055f,12.92f*s,s<=0.0031308f)),1);
 }
 kernel void long_master(device const float4* src [[buffer(0)]], device ushort4* pixels [[buffer(1)]],
-    constant uint4& crop [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+    constant uint4& crop [[buffer(2)]], constant float& displayScale [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x>=crop.z || g.x+crop.x>=crop.w || g.y+crop.y>=LR_WIDE_HEIGHT) return;
-    float3 rgb=bayer::longDisplay(src[(g.y+crop.y)*crop.w+g.x+crop.x].rgb);
+    float3 rgb=bayer::longDisplay(src[(g.y+crop.y)*crop.w+g.x+crop.x].rgb*displayScale);
     float3 encoded=bayer::encodeP3(rgb);
     pixels[g.y*crop.z+g.x]=ushort4(ushort3(round(saturate(encoded)*65535.0f)),65535);
 }

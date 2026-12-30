@@ -44,6 +44,13 @@ NSString *LRSetExposure(AVCaptureDevice *device, BOOL automatic,
 }
 
 #import <mach/mach.h>
+#import <malloc/malloc.h>
+
+// Return freed ImageIO/codec allocations to the OS after the export pool
+// drains. This does not discard live buffers or alter footprint accounting.
+void LRReleaseExportMemory(void) {
+    malloc_zone_pressure_relief(NULL, 0);
+}
 
 uint64_t LRProcessFootprint(void) {
     task_vm_info_data_t vm = {0};

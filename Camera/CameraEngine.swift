@@ -595,7 +595,7 @@ extension CameraEngine {
     private func videoCode(_ video: AVCaptureVideoDataOutput, _ code: OSType, live: Bool) throws {
         video.setSampleBufferDelegate(nil,queue: nil)
         preview?.flush()
-        if let reason = LRSetVideoOutput(video,code,true) {
+        if let reason = LRSetVideoOutput(video,code,!live) {
             LogStore.shared.error(reason)
             throw CameraFailure("Cannot configure the video stream.")
         }
@@ -637,7 +637,11 @@ extension CameraEngine {
         return try await capture(output,settings,shot,expected: count)
     }
 
-    func flushPreview() { preview?.flush() }
+    func flushPreview() async {
+        await withCheckedContinuation { done in frames.async { done.resume() } }
+        preview?.flush()
+        LRReleaseExportMemory()
+    }
 
     private func watch(_ control: ExposureControl, options: LongSettings) async {
         while control.exit == .running {
@@ -646,8 +650,10 @@ extension CameraEngine {
                 CapturePressure.current == .critical {
                 control.end(.interrupted)
             } else if !options.raw && options.seconds > 0 &&
-                        control.progress.elapsed >= Double(options.seconds) {
-                control.end(.stop)
+                        control.progress.elapsed > Double(options.seconds) + 0.5 {
+                // The video delegate normally stops on the last frame.
+                // Never silently integrate a longer scene to fill gaps.
+                control.end(.interrupted)
             } else if options.calibration && control.progress.elapsed > 30 {
                 control.end(.interrupted)
             }
@@ -768,16 +774,31 @@ extension CameraEngine {
                                   minimumFPS: Int(ceil(range.minFrameRate)),
                                   thermalLimit: CapturePressure.current == .fair && options.longRun ? 15 : 30)
         try manualLock(d,pace,plan.lens,bracket: options.raw)
-        if options.raw { await detach(video); preview?.flush() }
-        else { try videoCode(video,code,live: true) }
+        await detach(video)
+        preview?.flush()
+        if !options.raw { try videoCode(video,code,live: true) }
         let latency = try await settle(raw: options.raw, control: control)
         control.configure(code: code, latency: latency, fps: pace.fps)
         guard control.exit == .running else { return nil }
         guard var locked = read(meter: false) else { throw CameraFailure("Camera connection interrupted.") }
         // A tardy callback must not label a 1 s RAW request with a stale
         // preview duration or mis-key a pre-metered dark calibration.
-        locked.iso = pace.iso
-        locked.seconds = pace.seconds
+        if options.raw {
+            locked.iso = pace.iso
+            locked.seconds = pace.seconds
+        } else {
+            let actual = d.exposureDuration.seconds
+            let period = 1 / Double(pace.fps)
+            guard d.exposureMode == .custom, actual > 0, actual <= period + 0.0001,
+                  abs(actual-pace.seconds) <= 0.0005,
+                  abs(d.activeVideoMinFrameDuration.seconds-period) < 0.0001,
+                  abs(d.activeVideoMaxFrameDuration.seconds-period) < 0.0001 else {
+                throw CameraFailure("LONG EXP shutter or cadence did not lock.")
+            }
+            locked.seconds = actual
+            locked.iso = Double(d.iso)
+            control.lockVideo(seconds: actual, iso: locked.iso)
+        }
         let shot = Shot(plan: plan,orientation: orientation,reading: locked,location: location,date: Date())
         let motion = MotionEngine()
         let run = LongRun(shot: shot,options: options,fps: pace.fps,code: code,

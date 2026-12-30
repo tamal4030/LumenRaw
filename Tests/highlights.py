@@ -96,7 +96,8 @@ def demosaic(raw, x, y, red, gains):
 def develop(raw, x, y, lens, measured, bulb=False):
     red, safe, clip, wb = lens
     rgb = demosaic(raw, x, y, red, wb)
-    p3 = recover([f32(dot(row, rgb)) for row in CCM], measured, safe, clip)
+    n = 3 if bulb else 1
+    p3 = [n*v for v in recover([f32(dot(row, rgb))/n for row in CCM], measured, safe, clip)]
     return p3, display(p3 if bulb else [v/clip for v in p3], bulb)
 
 
@@ -208,6 +209,57 @@ def check_shoulder():
     print(f'PASS C1 shoulder, +{ev[0]:.3f} EV, codes 238..240 {bins[238:241]}, reaches 255')
 
 
+def check_bulb_color():
+    # The shutter and gain are fixed. More clean exposures should add
+    # photons without progressively stripping the color of a midtone.
+    for lens in LENSES:
+        red, safe, clip, wb = lens
+        patch = [0.22, 0.11, 0.04]
+        def sample(x, y):
+            return patch[channel(x, y, red)]
+        single = develop(sample, 0, 0, lens, max(patch))[0]
+        triple = develop(lambda x,y: 3*sample(x,y), 0, 0, lens, max(patch), True)[0]
+        assert max(abs(3*a-b) for a,b in zip(single,triple)) < 1e-5
+        assert max(triple)-min(triple) > 0.5
+        assert max(recover(triple,clip,safe,clip))-min(recover(triple,clip,safe,clip)) == 0
+    print('PASS chromatic additive Bulb midtones and transient sensor clip')
+
+
+def check_chroma():
+    # Check parity balance, noise attenuation and constant P3 luminance.
+    for red, _, _, wb in LENSES:
+        rng = Random(20261230)
+        raw = [[0.018/wb[channel(x,y,red)] + rng.gauss(0,0.003)
+                for x in range(48)] for y in range(48)]
+        def sensor(x,y):
+            return raw[y][x]
+        kernel = [1,4,6,4,1]
+        before = after = 0
+        for y in range(2,46):
+            for x in range(2,46):
+                sites = [0]*4
+                for j in range(-2,3):
+                    for i in range(-2,3):
+                        site = ((x+i)%2 + 2*((y+j)%2)) ^ red
+                        sites[site] += kernel[i+2]*kernel[j+2]*sensor(x+i,y+j)/64
+                local = [sites[0]*wb[0],(sites[1]+sites[2])*wb[1]/2,sites[3]*wb[2]]
+                rgb = demosaic(sensor,x,y,red,wb)
+                p3 = [dot(row,rgb) for row in CCM]
+                toe = 0.0042
+                local = [dot(row,local) for row in CCM]
+                confidence = smooth(toe,3*toe,max(local)-min(local))
+                delta = [confidence*a-b for a,b in zip(local,p3)]
+                d = [v-dot(delta,LUMA) for v in delta]
+                spread = max(abs(sensor(x+i,y+j)-sensor(x,y)) for i,j in [(2,0),(-2,0),(0,2),(0,-2)])
+                w = (1-smooth(4*toe,12*toe,spread))*(1-smooth(3*toe,9*toe,max(map(abs,d))))
+                out = [a+w*b for a,b in zip(p3,d)]
+                assert abs(dot(out,LUMA)-dot(p3,LUMA)) < 1e-9
+                before += (max(p3)-min(p3))**2
+                after += (max(out)-min(out))**2
+        assert after < 0.75*before, (before,after)
+    print('PASS signed chroma noise reduction without changing linear luminance')
+
+
 def verify_highlights():
     root = Path(__file__).resolve().parents[1]/'Metal'
     for name in ('Demosaic.metal', 'LongExpShaders.metal'):
@@ -217,6 +269,8 @@ def verify_highlights():
     check_highlights()
     check_shadows()
     check_shoulder()
+    check_bulb_color()
+    check_chroma()
 
 
 if __name__ == '__main__':

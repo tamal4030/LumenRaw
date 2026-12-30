@@ -52,8 +52,8 @@ enum Phase2VectorTests {
             settings.seconds = 3
             precondition(settings.fitsMemory(footprint: 498_829_872,available: 3_183_884_592))
             let delta = settings.captureBytes
-            let maxFootprint = UInt64(1450*1024*1024-delta)
-            let required = delta+400*1024*1024
+            let maxFootprint = UInt64(1450*1024*1024-delta-1)
+            let required = delta+450_000_000
             precondition(settings.fitsMemory(footprint: maxFootprint,available: required))
             precondition(!settings.fitsMemory(footprint: maxFootprint+1,available: required))
             precondition(!settings.fitsMemory(footprint: 0,available: required-1))
@@ -75,12 +75,33 @@ enum Phase2VectorTests {
         options.tripod = false
         for duration in LongSettings.durations {
             options.seconds = duration
+            if duration == 0 || duration >= 60 { precondition(options.bracketLimit == 1) }
+            if duration == 3 { precondition(options.bracketLimit == 3) }
             let pace = options.pacing(low, controls: Controls(iso: 35), lens: .wide, minimumFPS: 1)
             precondition(options.raw && pace.fps == 1 && pace.seconds == 1 && pace.iso == 35)
         }
         for style in [LongExpStyle.lightTrails, .motionSmooth] {
             options.style = style
             precondition(!options.raw && !options.suggestsDark(low, controls: Controls(), elevated: true))
+            options.seconds = 3
+            for reading in [base,Reading(iso: 350,seconds: 0.02)] {
+                let pace = options.pacing(reading,controls: Controls(),lens: .wide,minimumFPS: 1)
+                precondition(pace.fps == 30 && abs(90*pace.seconds-2.973) < 1e-6)
+            }
+            precondition(options.fitsMemory(footprint: 417_876_312,available: 2_803_349_160))
+            precondition(options.captureBytes + 417_876_312 < LongSettings.peakLimit)
+        }
+        precondition(LongMath.displayScale(median: 0.03,frames: 3) == 1)
+        precondition(LongMath.displayScale(median: 0.15,frames: 3) == 1)
+        for median: Float in [0.75,0.8,3.7,100] {
+            let key = median*LongMath.displayScale(median: median,frames: 3)
+            precondition(key > 0.18 && key < 0.22)
+        }
+        for frames in [1,20,30,39,40,41,60,80,100,120] {
+            let darkSum = Float(frames)*0.005
+            precondition(LongMath.displayScale(median: darkSum,frames: frames) == 1)
+            let bright = LongMath.displayScale(median: Float(frames)*0.25,frames: frames)
+            precondition(abs(bright-LongMath.displayScale(median: 0.75,frames: 3)) < 1e-6)
         }
         print("PASS  Phase 2 P010, gyro, comet, Huber, Neumaier, dark and LRAWCHK1")
     }

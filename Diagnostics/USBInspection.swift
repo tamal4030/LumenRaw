@@ -50,8 +50,10 @@ enum USBInspection {
                 kCGImageSourceThumbnailMaxPixelSize: 1600,
                 kCGImageSourceShouldCache: false
             ]
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let tags = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+            let uncached = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, uncached) else { throw error }
+            defer { CGImageSourceRemoveCacheAtIndex(source,0) }
+            guard let tags = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
                   let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
                   max(thumb.width, thumb.height) <= 1600, let space = CGColorSpace(name: CGColorSpace.displayP3),
                   let bitmap = CGContext(data: nil, width: thumb.width, height: thumb.height, bitsPerComponent: 8,
@@ -106,7 +108,7 @@ enum USBInspection {
     // linear-light mean with the production kernel independently of scene data.
     static func verifyBlend() throws -> Float {
         let cache = try PipelineCache.shared()
-        let state = try cache.pipeline("longexp_motion_smooth_step")
+        let state = try cache.pipeline("video_smooth_batch")
         let failure = CameraFailure("Motion Smooth linear blend check failed.")
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float,
             width: 1, height: 1, mipmapped: false)
@@ -124,23 +126,43 @@ enum USBInspection {
         params.readNoiseB = 0.000016
         params.warmupFrames = 12
         params.motionScale = 1
-        var reserved = LRP2State()
-        for i in 0...1 {
-            guard let input = cache.device.makeTexture(descriptor: descriptor) else { throw failure }
-            var rgb = SIMD4<Float>(repeating: i == 0 ? 0.1 : 0.9)
-            rgb.w = 1
-            input.replace(region: region, mipmapLevel: 0, withBytes: &rgb, bytesPerRow: 16)
-            params.frameIndex = UInt32(i)
-            guard let encoder = cmd.makeComputeCommandEncoder() else { throw failure }
-            encoder.setComputePipelineState(state)
-            encoder.setTexture(input, index: 0)
-            encoder.setTexture(mean, index: 1)
-            encoder.setTexture(variance, index: 2)
-            encoder.setBytes(&reserved, length: MemoryLayout<LRP2State>.stride, index: 0)
-            encoder.setBytes(&params, length: MemoryLayout<LRMotionSmoothParams>.stride, index: 1)
-            encoder.dispatchThreads(one, threadsPerThreadgroup: one)
-            encoder.endEncoding()
+        // Two neutral 420f codes with an exactly complementary linear
+        // mean, plus a third bound texture outside the partial batch.
+        let plane = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm,
+            width: 1,height: 1,mipmapped: false)
+        plane.storageMode = .shared
+        plane.usage = .shaderRead
+        guard let low = cache.device.makeTexture(descriptor: plane),
+              let high = cache.device.makeTexture(descriptor: plane) else { throw failure }
+        plane.pixelFormat = .rg8Unorm
+        guard let uv = cache.device.makeTexture(descriptor: plane),
+              let rows = cache.device.makeBuffer(length: RegistrationSlot.rowBytes*3,options: .storageModeShared),
+              let warp = cache.device.makeBuffer(length: 64*3,options: .storageModeShared),
+              let encoder = cmd.makeComputeCommandEncoder() else { throw failure }
+        var dark: UInt8 = 25
+        var light: UInt8 = 230
+        var neutral: UInt16 = 0x8080
+        low.replace(region: region,mipmapLevel: 0,withBytes: &dark,bytesPerRow: 1)
+        high.replace(region: region,mipmapLevel: 0,withBytes: &light,bytesPerRow: 1)
+        uv.replace(region: region,mipmapLevel: 0,withBytes: &neutral,bytesPerRow: 2)
+        var color = LRLinearizeParams()
+        color.exposureScale = 1
+        color.isFullRange = 1
+        var batch = SIMD2<UInt32>(2,0)
+        encoder.setComputePipelineState(state)
+        encoder.setTexture(mean,index: 0)
+        encoder.setTexture(variance,index: 1)
+        for i in 0..<3 {
+            encoder.setTexture(i == 0 ? low : high,index: 4+i)
+            encoder.setTexture(uv,index: 7+i)
         }
+        encoder.setBytes(&params,length: MemoryLayout<LRMotionSmoothParams>.stride,index: 0)
+        [color,color,color].withUnsafeBytes { encoder.setBytes($0.baseAddress!,length: $0.count,index: 1) }
+        encoder.setBuffer(rows,offset: 0,index: 2)
+        encoder.setBuffer(warp,offset: 0,index: 3)
+        encoder.setBytes(&batch,length: 8,index: 4)
+        encoder.dispatchThreads(one,threadsPerThreadgroup: one)
+        encoder.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
         guard cmd.status == .completed else { throw failure }
@@ -299,10 +321,12 @@ extension USBInspection {
             e.setBytes(&resolve,length: MemoryLayout<ResolveParams>.stride,index: 1)
         }
         var crop = SIMD4<UInt32>(0,0,UInt32(w),UInt32(w))
+        var displayScale: Float = 1
         try dispatch("long_master",[]) { e in
             e.setBuffer(scene,offset: 0,index: 0)
             e.setBuffer(master,offset: 0,index: 1)
             e.setBytes(&crop,length: 16,index: 2)
+            e.setBytes(&displayScale,length: 4,index: 3)
         }
         cmd.commit()
         cmd.waitUntilCompleted()

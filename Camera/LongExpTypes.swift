@@ -39,7 +39,10 @@ struct LongSettings: Sendable {
     // preview and driver. Export starts after the blend state has been released.
     var captureBytes: Int {
         let pixels = PixelSize.gate.pixels
-        let frame = pixels * (raw ? 4+2 : 16) // linear texture + RAW upload
+        // 420f batches stage two YUV frames in each of three reusable slots.
+        // The closing frame maps directly from Core Video. Budget two such
+        // mappings plus driver, drawable and per-frame registration headroom.
+        let frame = pixels * (raw ? 4+2 : 12)
         let states: Int
         switch style {
         case .lightTrails: states = 16+8+16+8
@@ -56,17 +59,23 @@ struct LongSettings: Sendable {
         }
         // Reserve the largest RAW bracket plus per-photo DNG inspection.
         let photos = raw ? pixels * (2*bracketLimit + 2) : 0
-        return frame + blend + registration + photos + 16*1024*1024
+        return frame + blend + registration + photos + (raw ? 16 : 64)*1024*1024
     }
 
-    var bracketLimit: Int { calibration ? 5 : (seconds == 0 ? 1 : min(8,seconds)) }
+    // AVFoundation delivers a bracket as a group. Use the open-Bulb
+    // cadence for minute-plus stacks so every one-second exposure reaches
+    // the developing preview before the next request, even on a tripod.
+    var bracketLimit: Int { calibration ? 5 : (longRun ? 1 : min(8,seconds)) }
 
     func fitsMemory(footprint: UInt64, available: Int) -> Bool {
         let delta = captureBytes
-        let limit = 1450*1024*1024
-        return delta <= limit && available >= delta + 400*1024*1024 &&
-            footprint <= UInt64(limit-delta)
+        let limit = Self.peakLimit
+        return delta <= limit && available >= delta + 450_000_000 &&
+            footprint < UInt64(limit-delta)
     }
+
+    static let peakLimit = 1450*1024*1024
+    static let batchSize = 3
 
     static func matchesISO(_ measured: Double, target: Double) -> Bool {
         if target == 35 { return (32...40).contains(measured) }
@@ -89,10 +98,9 @@ struct LongSettings: Sendable {
         let fps = !raw && style != .lowLightBulb && iso < lens.iso.lowerBound ? 30 : target
         let duration = LongPace.exposure(fps)
         let gain = (controls.iso ?? metered / duration).bounded(lens.iso)
-        // A short daylight shutter is necessary if base ISO still saturates at 30 Hz.
-        // Trails retain the long duty cycle. Bulb is deliberately additive.
-        let shutter = style == .motionSmooth ? min(duration, max(0.000015, metered/gain)) : duration
-        return LongPace(fps: fps, seconds: shutter, iso: gain)
+        // Both video styles need the same continuous duty cycle. A shorter
+        // shutter at the ISO floor creates gaps even in the averaged image.
+        return LongPace(fps: fps, seconds: duration, iso: gain)
     }
 }
 
@@ -108,6 +116,18 @@ struct LongPace: Sendable {
 }
 
 enum LongMath {
+    static func displayScale(median: Float, frames: Int) -> Float {
+        // Limit display exposure only when a single one-second frame
+        // is already bright. For steady illumination the multiplier stays
+        // constant as the stack grows, including past every checkpoint.
+        guard frames > 0, median.isFinite else { return 1 }
+        let single = median / Float(frames)
+        guard single > 0.06 else { return 1 }
+        let excess = single - 0.06
+        let headroom: Float = 0.04 / 3
+        return (0.06 + headroom * excess / (headroom + excess)) / single
+    }
+
     static func homography(_ rotation: simd_quatd, from source: simd_double3x3,
                            to destination: simd_double3x3) -> simd_double3x3 {
         projectRotation(rotation,destination: destination,sourceInverse: source.inverse)
