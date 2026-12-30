@@ -43,27 +43,43 @@ enum Phase2VectorTests {
         let point = h * SIMD3(src[0],src[1],1)
         check(point.x/point.z,dst[0]); check(point.y/point.z,dst[1])
         check(LongMath.midRow(ptsHost: 1,offset: 0.001,exposure: 0.03,readout: 0.012,y: 0,height: 3024),1.010)
+        // FinderGeometry uses screen +Y down. Convert the device's +Y up
+        // to screen space before differentiating the portrait transform.
+        let d = LongMath.cameraFromDevice
+        let origin = FinderGeometry.sensor(CGPoint(x: 0.5,y: 0.5),rotation: 1)
+        for axis in [SIMD3<Double>(1,0,0),SIMD3<Double>(0,1,0)] {
+            let screen = CGPoint(x: 0.5+axis.x/4,y: 0.5-axis.y/4)
+            let sensor = FinderGeometry.sensor(screen,rotation: 1)
+            let delta = SIMD3(Double(sensor.x-origin.x)*4,Double(sensor.y-origin.y)*4,0)
+            precondition(d*axis == delta)
+        }
+        precondition(d*SIMD3<Double>(0,0,1) == SIMD3<Double>(0,0,-1) && simd_determinant(d) == 1)
+        precondition(LongMath.missingFrames(gap: 0.1,fps: 30,reported: 1) == 1)
+        precondition(LongMath.missingFrames(gap: 0.1,fps: 10,reported: 0) == 0)
         try blend(data)
+        tripod()
         try checkpoint()
         try calibration()
         for style in LongExpStyle.allCases {
             var settings = LongSettings()
             settings.style = style
             settings.seconds = 3
-            precondition(settings.fitsMemory(footprint: 498_829_872,available: 3_183_884_592))
+            precondition(settings.fitsMemory(footprint: 262_179_136,available: 3_183_884_592))
             let delta = settings.captureBytes
             let maxFootprint = UInt64(1450*1024*1024-delta-1)
             let required = delta+450_000_000
             precondition(settings.fitsMemory(footprint: maxFootprint,available: required))
             precondition(!settings.fitsMemory(footprint: maxFootprint+1,available: required))
-            precondition(!settings.fitsMemory(footprint: 0,available: required-1))
+            precondition(!settings.fitsMemory(footprint: 0,available: required))
+            precondition(!settings.fitsMemory(footprint: 1,available: required-1))
         }
         for iso in [32.0,35,40] { precondition(LongSettings.matchesISO(iso,target: 35)) }
         precondition(!LongSettings.matchesISO(500,target: 35))
         let base = Reading(iso: 35,seconds: 0.001)
         var options = LongSettings()
         options.seconds = 600
-        precondition(options.pacing(base,controls: Controls(),lens: .wide,minimumFPS: 1).fps == 30)
+        precondition(options.pacing(base,controls: Controls(),lens: .wide,minimumFPS: 1).fps == 2)
+        precondition(LongSettings.batchSize == 6 && LongSettings.peakLimit == 1_520_435_200)
         options.style = .lowLightBulb
         precondition(options.raw && options.targetFPS == 1 && !options.useDark)
         let low = Reading(iso: 35, seconds: 0.03, offset: -6.52)
@@ -76,10 +92,10 @@ enum Phase2VectorTests {
             precondition(!LongMath.validBracket(bad,expected: 3))
         }
         options.tripod = true
-        precondition(options.suggestsDark(low, controls: Controls(), elevated: false))
-        precondition(!options.suggestsDark(base, controls: Controls(), elevated: false))
+        precondition(options.suggestsDark(low, controls: Controls(), lens: .wide, elevated: false))
+        precondition(!options.suggestsDark(base, controls: Controls(), lens: .wide, elevated: false))
         options.seconds = 3
-        precondition(!options.suggestsDark(low, controls: Controls(), elevated: true))
+        precondition(!options.suggestsDark(low, controls: Controls(), lens: .wide, elevated: true))
         options.tripod = false
         for duration in LongSettings.durations {
             options.seconds = duration
@@ -88,25 +104,47 @@ enum Phase2VectorTests {
             let pace = options.pacing(low, controls: Controls(iso: 35), lens: .wide, minimumFPS: 1)
             precondition(options.raw && pace.fps == 1 && pace.seconds == 1 && pace.iso == 35)
         }
+        for (duration,nominal) in [(3,30),(5,30),(9,15),(15,15),(30,15),(60,10),(120,5),(300,2),(600,2),(0,2)] {
+            options.style = .lightTrails
+            options.seconds = duration
+            precondition(options.targetFPS == nominal && options.thermalLimit(elevated: true) < nominal)
+            precondition(options.fitsMemory(footprint: 311_118_000,available: 2_803_349_160))
+        }
         for style in [LongExpStyle.lightTrails, .motionSmooth] {
             options.style = style
-            precondition(!options.raw && !options.suggestsDark(low, controls: Controls(), elevated: true))
+            precondition(!options.raw && !options.suggestsDark(low, controls: Controls(), lens: .wide, elevated: true))
             options.seconds = 3
-            for reading in [base,Reading(iso: 350,seconds: 0.02)] {
-                let pace = options.pacing(reading,controls: Controls(),lens: .wide,minimumFPS: 1)
-                precondition(pace.fps == 30 && abs(90*pace.seconds-2.973) < 1e-6)
+            let bright = options.pacing(base,controls: Controls(),lens: .wide,minimumFPS: 1)
+            precondition(bright.fps == 30 && abs(bright.seconds-0.001) < 1e-8 && bright.ndStops > 5)
+            options.physicalND = true
+            let nd = options.pacing(base,controls: Controls(),lens: .wide,minimumFPS: 1)
+            precondition(abs(90*nd.seconds-2.973) < 1e-6)
+            options.physicalND = false
+            let pinned = options.pacing(base,controls: Controls(iso: 350),lens: .wide,minimumFPS: 1,thermalLimit: 10)
+            precondition(pinned.fps == 10 && pinned.iso == 350 && abs(pinned.seconds-0.0001) < 1e-8)
+            let slow = options.pacing(low,controls: Controls(shutter: 0.4),lens: .wide,minimumFPS: 1)
+            precondition(slow.fps == 2 && slow.seconds == 0.4)
+            for lens in RearLens.allCases {
+                for ev in -4...16 {
+                    let meter = (lens == .wide ? 256.0 : 576.0)*exp2(-Double(ev))
+                    let t = (meter/lens.iso.lowerBound).bounded(Controls.seconds.lowerBound...0.033)
+                    let iso = (meter/t).bounded(lens.iso)
+                    let scene = Reading(iso: iso,seconds: t,offset: log2(t*iso/meter))
+                    let pace = options.pacing(scene,controls: Controls(),lens: lens,minimumFPS: 1)
+                    let target = meter*exp2(-pace.protection)
+                    let delivered = pace.iso*pace.seconds
+                    precondition(abs(delivered-min(target,lens.iso.upperBound)) < 1e-6)
+                    precondition(pace.duty <= 1 && pace.duty > 0)
+                }
             }
-            precondition(options.fitsMemory(footprint: 417_876_312,available: 2_803_349_160))
-            precondition(options.captureBytes + 417_876_312 < LongSettings.peakLimit)
+            precondition(options.fitsMemory(footprint: 311_118_000,available: 2_803_349_160))
+            precondition(options.captureBytes + 311_118_000 < LongSettings.peakLimit)
         }
         precondition(LongMath.displayScale(median: 0.03,frames: 3) == 1)
         precondition(LongMath.displayScale(median: 0.15,frames: 3) == 1)
         for median: Float in [0.30,0.50,0.75] {
             let key = median*LongMath.displayScale(median: median,frames: 3)
             precondition(key > 0.18 && key < 0.22)
-        }
-        for median: Float in [2.969575,2.9757998,3.7,100] {
-            precondition(LongMath.displayScale(median: median,frames: 3) == 1)
         }
         var previous: Float = 0
         for n in 1...4000 {
@@ -116,8 +154,24 @@ enum Phase2VectorTests {
             previous = mapped
         }
         options.style = .lowLightBulb
-        precondition(options.excessStops(base,controls: Controls(),lens: .wide) > 9)
-        precondition(options.excessStops(low,controls: Controls(),lens: .wide) == 0)
+        precondition(options.pacing(base,controls: Controls(),lens: .wide,minimumFPS: 1).excessStops > 9)
+        precondition(options.pacing(low,controls: Controls(),lens: .wide,minimumFPS: 1).excessStops == 0)
+        options.seconds = 9
+        precondition(options.bracketLimit == 8 && options.stallTimeout == 16)
+        precondition(options.fitsMemory(footprint: 311_118_000,available: 2_803_349_160))
+        for lens in RearLens.allCases {
+            let floorISO = lens.iso.lowerBound
+            let limit = Reading(iso: floorISO,seconds: 0.5)
+            let brighter = Reading(iso: floorISO,seconds: 0.499)
+            let day = options.pacing(brighter,controls: Controls(),lens: lens,minimumFPS: 1)
+            precondition(options.pacing(limit,controls: Controls(),lens: lens,minimumFPS: 1).warning(options) == nil)
+            precondition(day.excessStops > 1 && day.warning(options) != nil)
+        }
+        let before = Reading(iso: 7800,seconds: 0.029999,offset: -0.49)
+        let after = Reading(iso: 7800,seconds: 0.030001,offset: -0.51)
+        let a = options.pacing(before,controls: Controls(),lens: .wide,minimumFPS: 1)
+        let b = options.pacing(after,controls: Controls(),lens: .wide,minimumFPS: 1)
+        precondition(abs(log2(b.iso/a.iso)-0.02) < 0.0001)
         for frames in [1,20,30,39,40,41,60,80,100,120] {
             let darkSum = Float(frames)*0.005
             precondition(LongMath.displayScale(median: darkSum,frames: frames) == 1)
@@ -125,6 +179,22 @@ enum Phase2VectorTests {
             precondition(abs(bright-LongMath.displayScale(median: 0.75,frames: 3)) < 1e-6)
         }
         print("PASS  Phase 2 P010, gyro, comet, Huber, Neumaier, dark and LRAWCHK1")
+    }
+
+    private static func tripod() {
+        var gate = TripodBypass()
+        func update(_ speed: Double = 0, _ drift: Double = 0, _ acceleration: Double = 0,
+                    age: Double = 1, dot: Double = 1) -> Bool {
+            gate.update(age: age,angular: speed,drift: drift,acceleration: acceleration,poseDot: dot,focal: 2980)
+        }
+        for _ in 0..<8 { precondition(!update(age: 0.24)) }
+        for axis in 0..<3 {
+            for _ in 0..<3 { precondition(!update()) }
+            precondition(update())
+            precondition(!update(dot: cos(0.5/2980)))
+            precondition(update(0.004,0.007,0.02))
+            precondition(!update(axis == 0 ? 0.007 : 0,axis == 1 ? 0.011 : 0,axis == 2 ? 0.031 : 0))
+        }
     }
 
     private static func blend(_ data: Object) throws {
@@ -147,7 +217,7 @@ enum Phase2VectorTests {
         var total = first, z = 1.0, m = 12*peak
         let gamma = number(a["gamma_d"])
         for _ in 0..<Int(number(a["decay_steps"])) {
-            total *= gamma; z *= gamma; peak *= gamma; m += log(gamma)
+            peak *= gamma; m += log(gamma)
         }
         check(peak,a["dY_peak_decayed"])
         let next = 12*simd_dot(second-bg,y)

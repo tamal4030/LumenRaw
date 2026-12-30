@@ -66,17 +66,20 @@ struct ReadoutTrace {
         for ms in -50...50 {
             let shift = Double(ms)/1000
             var index = 0
-            var plus = 0.0, minus = 0.0
+            var error = 0.0
             for (p,v) in pairs {
                 let time = p.t+shift+0.5*shutter
                 while index+1 < rates.count && rates[index+1].timestampHostSec < time { index += 1 }
                 let r = rates[index]
                 let f = p.focal > 0 ? p.focal : (lens == .wide ? 2980 : 1485)
-                let u = r.ry*f
-                plus += (v-u)*(v-u)
-                minus += (v+u)*(v+u)
+                // Interpolate the two bracketing 100 Hz rates. Holding
+                // the previous sample biases the fitted clock by ~5 ms.
+                let next = rates[min(index+1,rates.count-1)]
+                let span = max(1e-8,next.timestampHostSec-r.timestampHostSec)
+                let fraction = ((time-r.timestampHostSec)/span).bounded(0...1)
+                let u = (r.rx + (next.rx-r.rx)*fraction)*f
+                error += (v-u)*(v-u)
             }
-            let error = min(plus,minus)
             if error < best { best = error; delta = shift }
         }
         result["T_ro_s"] = String(readout)

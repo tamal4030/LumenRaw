@@ -22,7 +22,7 @@ enum HelpTopic {
             ("Handheld or Tripod", "Handheld shows stability and corrects small movements in video. Tripod skips motion tracking.",
              "Choose Tripod on a stand or solid surface.")
         case .trail:
-            ("Trail Style", "Permanent keeps the entire trail. Comet halves its brightness every four seconds.",
+            ("Trail Style", "Permanent keeps the entire trail. Comet halves trail weight and peak contrast every four seconds.",
              "Try Comet when several trails cross and start to crowd the frame.")
         case .water:
             ("Preserve Water and Foam", "Lets more changing highlights contribute to the blend.",

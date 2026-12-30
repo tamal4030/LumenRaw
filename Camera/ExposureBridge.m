@@ -43,6 +43,17 @@ NSString *LRSetExposure(AVCaptureDevice *device, BOOL automatic,
     }
 }
 
+// Only lengthen the frame period. Never re-meter during a stack.
+NSString *LRSlowVideo(AVCaptureDevice *device, CMTime frame) {
+    @try {
+        device.activeVideoMaxFrameDuration = frame;
+        device.activeVideoMinFrameDuration = frame;
+        return nil;
+    } @catch (NSException *exception) {
+        return exception.reason ?: @"Frame duration rejected";
+    }
+}
+
 #import <mach/mach.h>
 #import <malloc/malloc.h>
 

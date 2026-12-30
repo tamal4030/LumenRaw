@@ -513,6 +513,14 @@ private struct LongTools: View {
                     ForEach(LongExpStyle.allCases, id: \.self) { Text($0.title).tag($0) }
                 }.labelsHidden().pickerStyle(.menu)
                 InfoButton(.style(model.long.style))
+                Menu {
+                    Toggle("Physical ND mounted · Next shot",isOn: $model.long.physicalND)
+                    Text("Bypasses brightness protection. Use only with a fitted filter.")
+                } label: {
+                    Text(model.long.physicalND ? "ND ✓" : "ND")
+                        .foregroundStyle(model.long.physicalND ? Color.cameraYellow : Color.white)
+                }
+                .accessibilityLabel("Physical ND filter override")
                 Spacer()
                 Text(LongSettings.label(model.long.seconds)).monospacedDigit()
                 InfoButton(.duration)

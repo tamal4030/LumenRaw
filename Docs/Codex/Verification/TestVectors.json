@@ -127,13 +127,13 @@
     "light_trails_comet_lse": {
       "gamma_d": 0.99424042,
       "decay_steps": 60,
-      "Z_after_new_hit": 1.12238825,
+      "Z_after_new_hit": 1.17308312,
       "m_after_new_hit": 4.47033244,
       "dY_peak_decayed": 0.18048445,
       "T_mean_rgb": [
-        0.68271281,
-        0.32055847,
-        0.02109043
+        0.69426365,
+        0.31016272,
+        0.02147545
       ]
     },
     "motion_smooth_huber": {

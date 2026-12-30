@@ -21,6 +21,9 @@ final class ExposureControl: Sendable {
         var start = 0.0
         var lastProgress = 0.0
         var stopped = 0.0
+        var reportedGaps = 0
+        var driftWarned = false
+        var target: LongPace?
         var metrics = CaptureMetrics()
         var firstGPUStart: Double?
         var lastGPUEnd = 0.0
@@ -47,6 +50,7 @@ final class ExposureControl: Sendable {
             $0.metrics.format = FourCC(code).fourCC
             $0.metrics.settleMS = latency
             $0.metrics.fps = fps
+            $0.metrics.currentFPS = fps
         }
     }
     func observedRAW(code: OSType, iso: Double?, seconds: Double?, scale: Float, timestamp: Double) {
@@ -65,14 +69,32 @@ final class ExposureControl: Sendable {
             }
         }
     }
-    func observedVideo(pts: Double, previous: Double) {
+    var cadence: Int { state.withLock { $0.metrics.currentFPS } }
+    func slowed(to fps: Int) {
+        state.withLock { s in
+            s.metrics.currentFPS = fps
+            s.metrics.ndStops = s.target?.ndStops(at: fps)
+            if let shutter = s.metrics.lockedShutter { s.metrics.duty = shutter*Double(fps) }
+        }
+    }
+    func observedVideo(pts: Double, previous: Double, terminal: Bool = false) {
         state.withLock { s in
             if previous > 0 {
                 let gap = (pts-previous)*1000
-                s.metrics.minFrameGapMS = min(s.metrics.minFrameGapMS ?? gap, gap)
-                s.metrics.maxFrameGapMS = max(s.metrics.maxFrameGapMS, (pts-previous)*1000)
-                s.metrics.ptsSpanSeconds += pts-previous
+                if !terminal {
+                    s.metrics.minFrameGapMS = min(s.metrics.minFrameGapMS ?? gap, gap)
+                    s.metrics.maxFrameGapMS = max(s.metrics.maxFrameGapMS,gap)
+                    s.metrics.ptsSpanSeconds += pts-previous
+                }
+                let missing = LongMath.missingFrames(gap: pts-previous,fps: s.metrics.currentFPS,
+                                                     reported: s.reportedGaps)
+                if missing > 0 {
+                    s.metrics.dropped += missing
+                    s.metrics.dropReasons["Silent PTS gap",default: 0] += missing
+                }
             }
+            s.reportedGaps = 0
+            if terminal { return }
             s.metrics.deliveredFrames += 1
             s.lastProgress = ProcessInfo.processInfo.systemUptime
         }
@@ -100,28 +122,42 @@ final class ExposureControl: Sendable {
         }
     }
     func sampleExposure(seconds: Double, iso: Double) {
-        state.withLock { state in
-            guard let locked = state.metrics.lockedShutter, let gain = state.metrics.measuredISO,
-                  seconds.isFinite, iso.isFinite else { return }
-            state.metrics.lockSamples += 1
-            state.metrics.maxShutterDriftMS = max(state.metrics.maxShutterDriftMS,1000*abs(seconds-locked))
-            state.metrics.maxISODrift = max(state.metrics.maxISODrift,abs(iso-gain))
+        let warn = state.withLock { s -> Bool in
+            guard let locked = s.metrics.lockedShutter, let gain = s.metrics.measuredISO,
+                  seconds.isFinite, iso.isFinite else { return false }
+            s.metrics.lockSamples += 1
+            let drift = abs(seconds-locked)
+            s.metrics.maxShutterDriftMS = max(s.metrics.maxShutterDriftMS,1000*drift)
+            s.metrics.maxISODrift = max(s.metrics.maxISODrift,abs(iso-gain))
+            guard !s.driftWarned, drift > LongPace.tolerance(locked) || abs(iso-gain)>1 else { return false }
+            s.driftWarned = true
+            return true
         }
+        if warn { LogStore.shared.warning("LONG EXP exposure lock drifted to \(seconds)s ISO \(iso)") }
     }
-    func setTarget(iso: Double, excess: Double) {
+    func setTarget(_ pace: LongPace, physicalND: Bool) {
         state.withLock {
-            $0.metrics.requestedISO = iso
-            $0.metrics.meterExcessEV = excess
+            $0.target = pace
+            $0.metrics.requestedISO = pace.iso
+            $0.metrics.requestedShutter = pace.seconds
+            $0.metrics.meterExcessEV = pace.excessStops
+            $0.metrics.duty = pace.duty
+            $0.metrics.ndStops = pace.ndStops
+            $0.metrics.protectionEV = pace.protection
+            $0.metrics.physicalND = physicalND
         }
     }
+    func blockDaylight() { state.withLock { $0.metrics.daylightBlocked = true } }
     func lockVideo(seconds: Double, iso: Double) {
         state.withLock {
             $0.metrics.lockedShutter = seconds
+            $0.metrics.duty = seconds*Double($0.metrics.fps)
             $0.metrics.measuredISO = iso
         }
     }
-    func drop(_ reason: String) {
+    func drop(_ reason: String, reported: Bool = false) {
         let count = state.withLock { s in
+            if reported { s.reportedGaps += 1 }
             s.metrics.dropped += 1
             s.metrics.dropReasons[reason, default: 0] += 1
             if reason.contains("OutOfBuffers") { s.metrics.outOfBuffers += 1 }
@@ -131,15 +167,17 @@ final class ExposureControl: Sendable {
             LogStore.shared.warning("LONG EXP dropped \(count) | \(reason)")
         }
     }
-    func accepted(_ rms: Double) {
+    // Return the same prefix that was published, inside one critical section.
+    func acceptBatch(_ count: Int, rms: Double) -> Int {
         state.withLock {
-            $0.count += 1
+            $0.count += count
             if let shutter = $0.metrics.lockedShutter {
-                $0.metrics.measuredFrames += 1
-                $0.metrics.measuredSeconds += shutter
+                $0.metrics.measuredFrames += count
+                $0.metrics.measuredSeconds = Double($0.metrics.measuredFrames)*shutter
             }
             $0.rms = rms
             $0.lastProgress = ProcessInfo.processInfo.systemUptime
+            return $0.count
         }
     }
     func frame(_ count: Int, _ rms: Double) {
@@ -152,8 +190,8 @@ final class ExposureControl: Sendable {
     func receivedPhoto() {
         state.withLock { $0.lastProgress = ProcessInfo.processInfo.systemUptime }
     }
-    var stalled: Bool {
-        state.withLock { $0.lastProgress > 0 && ProcessInfo.processInfo.systemUptime-$0.lastProgress > 10 }
+    func stalled(after timeout: Double) -> Bool {
+        state.withLock { $0.lastProgress > 0 && ProcessInfo.processInfo.systemUptime-$0.lastProgress > timeout }
     }
     var progress: (elapsed: Double, count: Int, rms: Double) {
         state.withLock { ($0.start == 0 ? 0 : max(0, ($0.stopped > 0 ? $0.stopped : ProcessInfo.processInfo.systemUptime) - $0.start), $0.count, $0.rms) }
@@ -163,6 +201,13 @@ final class ExposureControl: Sendable {
 struct CaptureMetrics: Sendable, Codable {
     var format = ""
     var fps = 0
+    var currentFPS = 0
+    var requestedShutter: Double?
+    var duty: Double?
+    var ndStops: Double?
+    var protectionEV: Double?
+    var physicalND = false
+    var daylightBlocked = false
     var settleMS = 0.0
     var deliveredFrames = 0
     var minFrameGapMS: Double?
@@ -217,7 +262,7 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         self.clock = clock
         self.control = control
         self.gpu = gpu
-        self.ring = ring
+        self.ring = clock == nil ? nil : ring
     }
 
     nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
@@ -248,7 +293,7 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         guard control.exit == .running else { return }
         let reason = CMGetAttachment(sampleBuffer,key: kCMSampleBufferAttachmentKey_DroppedFrameReason,
                                      attachmentModeOut: nil)
-        control.drop(String(describing: reason))
+        control.drop(String(describing: reason),reported: true)
     }
 }
 
@@ -259,7 +304,7 @@ enum CapturePressure: Int {
         let state = ProcessInfo.processInfo.thermalState
         let footprint = LRProcessFootprint()
         if footprint >= UInt64(LongSettings.peakLimit) { return .critical }
-        if footprint > 1_350_000_000 && free >= 450_000_000 && state != .critical { return .serious }
+        if footprint > UInt64(LongSettings.peakLimit - 100*1024*1024) && free >= 450_000_000 && state != .critical { return .serious }
         if free < 450_000_000 || state == .critical { return .critical }
         if free < 800_000_000 || state == .serious { return .serious }
         if free < 1_200_000_000 || state == .fair { return .fair }

@@ -37,6 +37,8 @@ final class MotionRing: @unchecked Sendable {
         head.value.store(i+1,ordering: .releasing)
     }
 
+    var primed: Bool { head.value.load(ordering: .acquiring) >= 8 }
+
     func drain() -> [LrawGyroSample] {
         let i = tail.value.load(ordering: .relaxed)
         let end = head.value.load(ordering: .acquiring)
@@ -50,12 +52,19 @@ actor MotionEngine {
     private let manager = CMMotionManager()
     private let queue = OperationQueue()
     nonisolated let ring = MotionRing()
-    func start() {
+    func start() async {
+        guard manager.isDeviceMotionAvailable else { return }
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .userInteractive
         manager.deviceMotionUpdateInterval = 0.01
         manager.startDeviceMotionUpdates(to: queue) { @Sendable [ring] data,_ in
             if let data { ring.receive(data) }
+        }
+        // Establish a history before the first reference frame. If motion
+        // is denied, a bounded wait leaves the visual solver available.
+        for _ in 0..<15 {
+            if ring.primed || Task.isCancelled { break }
+            try? await Task.sleep(for: .milliseconds(10))
         }
     }
     func stop() { manager.stopDeviceMotionUpdates() }
@@ -64,8 +73,9 @@ actor MotionEngine {
 struct GyroAligner {
     private var history: [LrawGyroSample] = []
     private var reference: (simd_quatd,simd_double3x3)?
-    private var still = false
-    private var stationaryFrames = 0
+    private var gravityReference = SIMD3<Double>.zero
+    private var referenceTime = 0.0
+    private var bypass = TripodBypass()
     private(set) var rms = 0.0
 
     private func attitude(_ time: Double) -> simd_quatd {
@@ -86,22 +96,6 @@ struct GyroAligner {
                         intrinsics: simd_float3x3?, destination: MTLBuffer, first: Bool, offsetBytes: Int = 0) -> Bool {
         history.append(contentsOf: samples)
         if history.count > 256 { history.removeFirst(history.count-256) }
-        guard history.count >= 2 else {
-            // A denied or late motion stream still gets the visual solve.
-            let out = destination.contents().advanced(by: offsetBytes).assumingMemoryBound(to: Float.self)
-            for row in 0..<3024 {
-                for j in 0..<9 { out[row*9+j] = j.isMultiple(of: 4) ? 1 : 0 }
-            }
-            return !first
-        }
-        let recent = history.suffix(12)
-        let energy = recent.reduce(0.0) { sum, sample in
-            sum + sample.rx * sample.rx + sample.ry * sample.ry + sample.rz * sample.rz
-        }
-        rms = sqrt(energy / Double(recent.count))
-        stationaryFrames = rms < 0.003 ? stationaryFrames+1 : 0
-        if stationaryFrames >= 4 { still = true }
-        if rms > 0.006 { still = false }
         let f: Double = lens == .wide ? 2980 : 1485
         // The video clean aperture is already 4032 wide (no UW overscan).
         let k = intrinsics.map { m in
@@ -113,19 +107,48 @@ struct GyroAligner {
         let measured = UserDefaults.standard.double(forKey: prefix+"readout")
         let readout = measured > 0 ? measured : 0.012
         let mid = pts+offset+shutter*0.5
-        if first || reference == nil { reference = (attitude(mid),k) }
-        guard !first, let ref = reference else { return false }
-        // Low angular velocity does not imply the camera returned to its
-        // original pose. Only bypass the warp within a quarter pixel of it.
-        if still {
-            let similarity = abs(simd_dot(attitude(mid).vector,ref.0.vector))
-            if similarity >= cos(0.125 / f) { return false }
+        // Use samples at the frame time even when the worker is draining
+        // a backlog. Never infer stillness from stale or missing IMU data.
+        let window = history.filter { abs($0.timestampHostSec-mid) <= 0.06 }
+        guard (first || reference != nil), window.count >= 4,
+              let oldest = history.first, let newest = history.last,
+              oldest.timestampHostSec <= mid, newest.timestampHostSec >= mid else {
+            rms = 0
+            bypass = TripodBypass()
+            let out = destination.contents().advanced(by: offsetBytes).assumingMemoryBound(to: Float.self)
+            for row in 0..<3024 {
+                for j in 0..<9 { out[row*9+j] = j.isMultiple(of: 4) ? 1 : 0 }
+            }
+            return !first
         }
+        var angular = 0.0, linear = 0.0
+        var gravity = SIMD3<Double>.zero
+        for s in window {
+            let a = SIMD3<Double>(Double(s.ax),Double(s.ay),Double(s.az))
+            angular += s.rx*s.rx + s.ry*s.ry + s.rz*s.rz
+            linear += simd_dot(a,a)
+            gravity += SIMD3(Double(s.gx),Double(s.gy),Double(s.gz))
+        }
+        let n = Double(window.count)
+        rms = sqrt(angular/n)
+        let acceleration = sqrt(linear/n)
+        gravity /= n
+        if first {
+            reference = (attitude(mid),k)
+            gravityReference = gravity
+            referenceTime = mid
+        }
+        guard !first, let ref = reference else { return false }
+        let drift = simd_length(gravity-gravityReference)
+        let similarity = abs(simd_dot(attitude(mid).vector,ref.0.vector))
+        let focal = max(f,k.columns.0.x,k.columns.1.y)
+        if bypass.update(age: mid-referenceTime,angular: rms,drift: drift,acceleration: acceleration,
+                         poseDot: similarity,focal: focal) { return false }
         // The AV connection is fixed at 0 degrees in every UI orientation.
         // D maps device -> sensor. Only the presentation pass rotates to the UI.
-        let d = simd_double3x3(diagonal: SIMD3(1,-1,-1))
+        let d = LongMath.cameraFromDevice
         let left = k*d
-        let right = d*ref.1.inverse
+        let right = d.transpose*ref.1.inverse
         let out = destination.contents().advanced(by: offsetBytes).assumingMemoryBound(to: Float.self)
         for y in 0..<3024 {
             let time = LongMath.midRow(ptsHost: pts,offset: offset,exposure: shutter,

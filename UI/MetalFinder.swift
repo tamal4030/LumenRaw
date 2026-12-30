@@ -146,12 +146,17 @@ struct FinderView: View {
             .overlay(alignment: .bottom) {
                 VStack(spacing: 6) {
                     if model.longMode && !model.locked && model.remaining == 0 {
-                        let excess = model.long.excessStops(model.live.reading, controls: model.controls, lens: model.plan.lens)
-                        if excess >= 1 {
-                            Text("Clipping likely · Try a \(Int(ceil(excess)))-stop ND filter or PRO")
+                        let limit = model.long.thermalLimit(elevated: CapturePressure.current != .nominal)
+                        let pace = model.long.pacing(model.live.reading,controls: model.controls,lens: model.plan.lens,
+                                                     minimumFPS: 1,thermalLimit: limit)
+                        if let warning = pace.warning(model.long) {
+                            Text(warning)
                                 .foregroundStyle(Color.cameraYellow).padding(.horizontal, 10).padding(.vertical, 6)
                                 .background(.black.opacity(0.75), in: Capsule())
                         }
+                    }
+                    if model.recording, let message = model.live.cadenceNotice {
+                        Text(message).foregroundStyle(Color.cameraYellow)
                     }
                     if model.lockConfirmed {
                         Text("AE/AF LOCK").foregroundStyle(.black)
@@ -269,7 +274,7 @@ private struct RecordingHUD: View {
     let model: CameraModel
     var body: some View {
         let live = model.live
-        let locking = model.long.style == .lightTrails && live.frameCount < 15
+        let locking = model.long.style == .lightTrails && live.frameCount < live.warmupFrames
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Circle().fill(.red).frame(width: 8, height: 8)

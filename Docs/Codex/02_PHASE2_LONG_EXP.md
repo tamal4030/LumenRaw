@@ -34,9 +34,9 @@ $$t_{\text{gap}} = t_{\text{frame}} - t_{\text{exp}}, \qquad \eta = \frac{t_{\te
 
 | Mode | Capture Path | Format Priority (`[VERIFY ON DEVICE]`) | Why |
 |---|---|---|---|
-| **`Light Trails`** | `AVCaptureVideoDataOutput` | **`xf20`** (10-bit full) → **`x420`** (10-bit video HLG_BT2020) → **`420f`** (8-bit fallback) | `99.0–99.8%` continuous duty cycle defeats beading |
-| **`Motion Smooth` (Virtual ND)** | `AVCaptureVideoDataOutput` | Same (`xf20` → `x420` → `420f`) | Smooth continuous motion blur without gaps |
-| **`Low-Light Bulb`** | `AVCapturePhotoOutput` (`bgg4`/`rgg4` RAW) | **`1.0 s` RAW stacking** (`~1.30 s` cadence) | **`+2.28 EV` read-noise SNR** vs 30 fps video over 60 s; `0.1 px` star gap (`1×`), `~0.106 px` (`0.5×`)! *(Fallback: `2 fps / 499 ms` video if handheld)* |
+| **Light Trails** | Video | xf20 → x420 → 420f | Metered shutter with dusk and night highlight protection |
+| **Motion Smooth** | Video | xf20 → x420 → 420f | Average each linear observation, with shorter shutter in daylight |
+| **Low-Light Bulb** | Bayer RAW | bgg4 or rgg4 | One-second brackets with the same ISO throughout the stack |
 
 *Note:* `x422` (10-bit 4:2:2) and Apple Log are **Pro-only** — unavailable on iPhone 15 Plus.
 
@@ -48,39 +48,29 @@ $$t_{\text{gap}} = t_{\text{frame}} - t_{\text{exp}}, \qquad \eta = \frac{t_{\te
    - `if device.isLowLightBoostEnabled { device.automaticallyEnablesLowLightBoostWhenAvailable = false }`
    - `device.isSmoothAutoFocusEnabled = false`
    - `device.activeVideoMinFrameDuration = frameDur`; `device.activeVideoMaxFrameDuration = frameDur` (`CMTime(value: 1, timescale: fps)` or exact μs rational!)
-   - Clamp `t_exp = min(frameDur - ε, device.activeFormat.maxExposureDuration)`, `ε = 0.3 ms` @ 30 fps / `0.4 ms` @ 15–10 fps / `0.5 ms` @ 5 fps / `1.0 ms` @ 2–1 fps. Call `setExposureModeCustom(duration: t_exp, iso: clampedISO)`.
+   - Apply the shutter and ISO from the metered plan in §2.4. Validate both frame bounds and the measured lock before accepting video.
    - Lock WB (`setWhiteBalanceModeLocked(with: gains)`) and focus (`setFocusModeLocked(lensPosition:)` — skip on fixed-focus `0.5× UW`!).
    - On `AVCaptureConnection`: `preferredVideoStabilizationMode = .off` (disables digital crop/warping; note `1×` physical Sensor-Shift OIS remains active in hardware!).
 3. On `AVCaptureVideoDataOutput`:
    - `alwaysDiscardsLateVideoFrames = false` (detect drops explicitly via `CMSampleBuffer` PTS delta and `kCMSampleBufferAttachmentKey_DroppedFrameReason`!).
-   - **Atomic Backpressure Counter:** `Synchronization.Atomic<Int>` `inFlightCount` capped at `maxInFlight = 3`. Increment in `didOutput`; drop explicitly & log `OutOfBuffers` if full rather than starving the `IOSurface` pool; decrement inside `MTLCommandBuffer.addCompletedHandler`.
+   - Copy 420f into bounded storage before returning the camera buffer. Use asynchronous spill writes only and reserve disk space for checkpoint replacement. Reduce cadence under sustained queue pressure.
 4. **OLED & Power Saving:** Save initial `windowScene.screen.brightness`, dim to `0.05` after `5 s` on `≥ 1 m` runs, restore in `sceneWillResignActiveNotification`, `willTerminateNotification`, and exposure end. Set `UIApplication.shared.isIdleTimerDisabled = true` during active capture only. Throttle preview HUD to `10 Hz` (`1 m`) / `5 Hz` (`≥ 5 m`) / OLED-black status card.
 
-### 2.4 Exact 10-Duration Operating Schedule Table
+### 2.4 Build 12 exposure and cadence
 
-**EV-Preserving FPS Step-Down Rule:** Only lengthen `t_exp` (lowering FPS) when metered `ISO_33ms` can step down without clipping highlights:
-$$\text{ISO}_{\text{new}} = \text{ISO}_{33\text{ms}} \cdot \frac{33.0}{t_{\text{exp,new}}\,[\text{ms}]} \ge \text{ISO}_{\min}\quad (1\times: 35,\; 0.5\times: 18)$$
-Otherwise hold `30 fps / 33.0 ms` (bright urban traffic) and rely on thermal guard.
+| Requested time | 3–5 s | 9–30 s | 60 s | 120 s | 300–600 s or open |
+|---|---|---|---|---|---|
+| Nominal maximum video fps | 30 | 15 | 10 | 5 | 2 |
+| Fair pressure ceiling | 15 | 10 | 5 | 2 | 1 |
 
-| # | Duration | Video FPS | `t_frame` | `t_exp` | Duty `η` | Video `N` | Bulb RAW `1.0 s` | Chunk `K` (Swap Period) | Max Temp Disk | Thermal / Power Est. |
-|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
-| 1 | **`3 s`** | `30` | `33.3 ms` | `33.0 ms` | `99.0%` | `90` | `2 fr` | In-RAM | `0 MiB` | `~3.5 W` / `.nominal` |
-| 2 | **`5 s`** | `30` | `33.3 ms` | `33.0 ms` | `99.0%` | `150` | `3 fr` | In-RAM | `0 MiB` | `~3.5 W` / `.nominal` |
-| 3 | **`9 s`** | `30` | `33.3 ms` | `33.0 ms` | `99.0%` | `270` | `6 fr` | `K=150` (`5 s`) | `186 MiB` (1) | `~3.6 W` / `.nominal` |
-| 4 | **`15 s`** | `30` | `33.3 ms` | `33.0 ms` | `99.0%` | `450` | `11 fr` | `K=150` (`5 s`) | `558 MiB` (3) | `~3.8 W` / `.nominal→.fair` |
-| 5 | **`30 s`** | `15`* | `66.7 ms` | `66.3 ms` | `99.4%` | `450` | `23 fr` | `K=150` (`10 s`) | `558 MiB` (3) | `~3.1 W` / `.nominal→.fair` |
-| 6 | **`1 m`** | `15`* | `66.7 ms` | `66.3 ms` | `99.4%` | `900` | `46 fr` | `K=150` (`10 s`) | `1.09 GiB` (6) | `~3.0 W` / `.fair` |
-| 7 | **`2 m`** | `10`* | `100.0 ms` | `99.6 ms` | `99.6%` | `1,200` | `92 fr` | `K=150` (`15 s`) | `1.45 GiB` (8) | `~2.7 W` / `.fair` |
-| 8 | **`5 m`** | `5`* | `200.0 ms` | `199.5 ms` | `99.8%` | `1,500` | `230 fr` | `K=150` (`30 s`) | `1.82 GiB` (10) | `~2.3 W` / `.fair→.serious` |
-| 9 | **`10 m`** | `2`* | `500.0 ms` | `499.0 ms` | `99.8%` | `1,200` | `461 fr` | `K=60` (`30 s`) | `1.45 GiB` (compact) | `~1.9 W` / `.fair→.serious` |
-| 10 | **`BULB`** | `2`* (`1 fps` / RAW) | `500 ms` | `499 ms` | `99.8%` | Unbounded | `~46 fr/m` | `K=60` vid / `K=20` RAW | **`≤ 1.45 GiB` cap** | `~1.8–2.1 W` (auto-compact `>8` chunks) |
+Use $M = ISO\,t\,2^{-\mathrm{offset}}$ in ISO-seconds, with offset bounded to ±12 stops. Apply the user's target EV once when custom metering has zero hardware bias. Light Trails reserves up to one stop smoothly between scene EV 10 and 2. For target $T$ after this correction, cap shutter at $\min(t_{\mathrm{full}}, T / ISO_{\mathrm{floor}})$ and respect a shorter manual shutter. A pinned ISO replaces the floor. Lower fps if shutter or gain requires it. At 30/15/10/5/2 fps reserve 0.3/0.4/0.4/0.5/1 ms respectively. At 1 fps permit one second.
 
-*\*Clamp `fps = max(targetFPS, range.minFrameRate)` if Format 54 restricts minimum FPS (`[VERIFY ON DEVICE]`). Stop Open Bulb cleanly on user tap, battery `< 8%`, or `SystemPressureState.Level.shutdown`.*
+Below 50% duty show the optical attenuation needed to restore full shutter, $\max(0,\log_2(t_{\mathrm{full}} ISO_{\mathrm{floor}} / T))$. The one-shot ND override assumes a physical filter. It bypasses the daylight cap and the +1 EV Bulb block. A shorter manual shutter still applies to video. Bulb always uses one-second frames. A bracket of eight has a 16 s stall window.
 
-### 2.5 Zero-Gap Checkpointing & Interruption Recovery (`"LRAWCHK1"`)
-- Double-buffer chunk accumulators: swap active GPU buffer to NVMe flush queue every `K` frames (`K=150` for `30–5 fps`, `K=60` for `2 fps` = `186.05 MiB` `rgba32Float` per `4032×3024` chunk) so capture never stalls.
-- Write **`Application Support/LumenRaw/InFlight/seg_XXXX.lrawchk`** with `LrawCheckpointHeader` (`128 B`, magic `"LRAWCHK1"`, CRC32C over header bytes `16..127` and payload, `F_NOCACHE` `pwrite`, atomic `fsync` + `rename` manifest update).
-- **Rolling Compaction:** When `chunkCount > 8` (and `.nominal`/`.fair`), fold oldest pair via `1024×1024` tiled Neumaier reduction (`354 MiB` peak RAM) keeping disk `≤ 1.45 GiB`.
+### 2.5 Checkpointing and interruption recovery
+
+- Each resolved 4032 × 3024 float4 snapshot contains the complete accepted prefix. Production video runs of at least nine seconds and open runs have separate queue storage. Attempt a checkpoint every 150 video observations or 20 RAW frames. Skip a busy writer.
+- Write a 128-byte LRAWCHK1 header and CRC32C-protected payload to a pending file, sync and rename into one of two slots, then publish the manifest the same way. Sync the directory after both renames. Validate the committed slot first, then fall back to the other slot.
 - **Crash/Call/Thermal Flush:** On `wasInterruptedNotification`, `.critical`, or `.shutdown`, flush active partial buffer inside `UIApplication.shared.beginBackgroundTask` (~25–30 s window). Next launch scans `InFlight/` for incomplete manifests and offers finalize recovery.
 
 ---
@@ -90,25 +80,21 @@ Otherwise hold `30 fps / 33.0 ms` (bright urban traffic) and rely on thermal gua
 ### 3.1 Coordinate Transforms & Clock Synchronization
 - `CMDeviceMotion` max iPhone rate = `100 Hz` (`CMBatchedSensorManager` is watchOS-only; zero public `>100 Hz` iOS 27 gyro/OIS telemetry API confirmed!).
 - Store samples in `SPSCRingBuffer<LrawGyroSample>` (`96 B` exact scalar C-ABI; `2,048` slots = `192 KiB` live, `4,096` slots = `384 KiB` staged).
-- **Device→Camera rotation `R_cam←dev` (`det = +1` SO(3)):** Back camera looks along `-Z_dev`, sensor `+X` is right in landscape-right (`+Y_dev` = up in portrait → standard `R_cam←dev` maps landscape-right `(x,y,z)_dev → (x,-y,-z)_cam`; apply exact orientation permute for Portrait / PortraitUpsideDown / LandscapeLeft / LandscapeRight!).
+- The rear, unrotated camera basis maps device (x,y,z) to (−y,−x,−z) in every UI orientation. Horizontal velocity follows the device X rotation rate. Without a synchronization clock, use visual alignment only.
 - **Single-Application PTS Offset Rule (CRITICAL):** `FrameTelemetryRecord.ptsHostSec` is **RAW un-offset host PTS**. `Track 3` computes `t_row0 = ptsHostSec + ptsOffset` **once**, then:
   $$t_{\text{mid}}(y) = t_{\text{row0}} + 0.5\,T_{\text{exp}} + \left(y - \frac{H}{2}\right) t_{\text{row}}, \qquad t_{\text{row}} = \frac{T_{\text{ro}}}{H}$$
   Never pass `exposureStartHostSec` into code that adds `ptsOffset` again!
 
 ### 3.2 Rotational Homography, Radial Distortion & Per-Row RS Warp
 - SLERP / RK4 integrate `LrawGyroSample` quaternion `q_t` across `[t_mid(0), t_mid(H)]` with bias subtraction (`bias` estimated when `|ω| < 0.003 rad/s`).
-- Per-frame homography (reference `r` ← target `t`):
-  $$H_{t\to r} = K_r\,R_{t\to r}\,K_t^{-1}$$
-  Scale intrinsics `(f_x, f_y, c_x, c_y)` by pyramid ratio `s` (for `0.5× UW`, subtract `ActiveArea.left = 96 px` from `c_x`!). Handle Apple `AVCameraCalibrationData.lensDistortionLookupTable` radial model: `p_d = dc + (1 + m(|p_u - dc|)) · (p_u - dc)`.
-- **Single-Pass Rolling-Shutter Table:** Precompute `rowH[3024]` (`3024 × 9 floats = 109 KB`) mapping each row `y` via `H(y) = K_r R(t_mid(y)→t_ref) K_t^{-1}` (`< 0.01 px` RS error).
+- The inverse gather projects reference coordinates into the current frame via $K_t D R_t^{-1}R_r D^T K_r^{-1}$ at each row's midpoint. The video clean aperture already excludes Ultra Wide RAW overscan.
 - **1× Sensor-Shift OIS Caveat:** Physical OIS actuator displacement is NOT fully reported in `CMDeviceMotion`, leaving **`6–7 px` residual error** on handheld gyro-only warps → **visual IC-LK refinement is mandatory!**
 
-### 3.3 Coarse-to-Fine Metal IC-LK Alignment (Live `4.3 ms` @ 15–30 FPS)
-- **Pyramid:** `L0` (`4032×3024` or half-res `2016×1512` live `r16Float`), `L1` (`1008×756`), `L2` (`504×378`), `L3` (`252×189`), `L4` (`126×95`) — hardware linear filtering allowed strictly on `r16Float`! (`L0` `r32Float` uses `readBilinearR32F`!)
-- **Algorithm (Live Mode):** Initialize `SL(3)` 8-DOF homography from gyro `H_gyro`; run Baker-Matthews Inverse Compositional Gauss-Newton (Levenberg-Marquardt damping `λ = 1e-3`, `3–4` iters/level coarse-to-fine, `simd_sum` reductions into `2,176 B` threadgroup accumulator, in-buffer LDLT solve).
-- **Auto-Tripod Hysteresis:** Switch to `warp = Identity` (zero blur!) when `|ω|_RMS < 0.003 rad/s` (enter tripod) and resume alignment when `|ω|_RMS > 0.006 rad/s` (exit tripod).
-- **Fallback / Border Guard:** If `det(H_hess) < 1e-6` (blank wall/sky) or RMSE fails to decrease, revert cleanly to `H_gyro` (or drop frame if `|residual| > 16 px`). Write `validMask = 0` outside warped bounds `[0, W-1]×[0, H-1]` so black borders never average into the stack!
-- **Peak RAM:** `78.7 MB` Live fused (`103.1 MB` standalone).
+### 3.3 Coarse-to-fine Metal IC-LK alignment
+
+- L1 averages each 2 × 2 luma block. L2–L5 use separable binomial weights [1,4,6,4,1]/16 centered at even input coordinates. Level index x maps to the full-resolution pixel-center coordinate x × 2^level + 1, including the final 126 × 95 level.
+- Each level evaluates the current transform and up to three proposals with 2,176 bytes of threadgroup scratch. Reject nonfinite values, small relative or absolute LDLᵀ pivots and log determinants below ln(10⁻⁶). Retain the best evaluated transform at each level. Reject excessive initial displacement beyond 16 px.
+- After 250 ms, require four consecutive quiet frames. Enter at angular RMS below 0.003 rad/s, gravity drift below 0.005 g and user acceleration RMS below 0.015 g. Exit above twice any threshold. Only bypass within a quarter pixel of the reference orientation.
 
 ---
 
@@ -127,14 +113,12 @@ Otherwise hold `30 fps / 33.0 ms` (bright urban traffic) and rely on thermal gua
 
 ### 4.2 Mode A — `Light Trails` (Constant Exposure + Gated Vector LSE)
 - **Buffers:** `B` (`rgba32Float` static mean), `n_bg` + `M2_Y` (`rg32Float`), `T_sum` (`rgba32Float`, `.a = Z`), `T_meta` (`rg32Float`: `.r = m`, `.g = ΔY_peak`).
-- **Warmup (`i < K_warm = 15`):** Unconditionally update `B` via Welford.
+- **Warmup (half a second, at least one frame):** Unconditionally update `B` via Welford.
 - **Steady-State Background Gate (`i ≥ 15`):**
   $$\sigma_{Y,B} = \sqrt{\max(M_{2,Y} / \max(n_{\text{bg}}-1, 1),\; \sigma_{\text{floor}}^2)},\qquad \sigma_{\text{floor}} = 0.004$$
   Admit to Welford update (`n_bg` capped at `1800`) iff `ΔY_i ≤ max(0.025, 3.5 σ_YB)` **AND** `|ΔY_i| ≤ 4.5 σ_YB`. Stationary streetlights enter `B` during warmup → zero fake trail bloom!
-- **Pre-Saturation Chromaticity Recovery (Anti-White-Clipping):** When `max(RGB) ≥ c_guard` (`0.92` ISP / `0.830` `1×` / `0.870` `0.5×`) and `min(RGB) < c_guard`, borrow chromaticity from `r = 2..4 px` optical-bloom skirt weighted by `w_q = (M_q - m_q + 0.02) · Y_q` and blend via `smoothstep(0.85 c_guard, c_guard, M_i)`.
-- **Streak Decay (Comet Mode — CRITICAL BUG FIX):** Every frame, when `γ_d < 1.0` (`γ_d = 2^(-1/(fps · τ_half))`) and `Z > 0`:
-  $$Z \leftarrow Z\gamma_d,\quad \mathbf{T}_{\text{sum}} \leftarrow \mathbf{T}_{\text{sum}}\gamma_d,\quad \Delta Y_{\text{peak}} \leftarrow \Delta Y_{\text{peak}}\gamma_d,\quad \mathbf{m \leftarrow m + \ln(\gamma_d)}$$
-  *(Without `m += ln(γ_d)`, new dimmer streaks get weight `exp(z_i - m) ≈ 0` and lock onto vanished old hues!)* Reset when `Z < 1e-6` or `ΔY_peak < 0.25 τ_trail`.
+- **Pre-Saturation Chromaticity Recovery (Anti-White-Clipping):** When `max(RGB) ≥ c_guard` (`0.92` ISP / `0.830` `1×` / `0.870` `0.5×`) and `min(RGB) < c_guard`, borrow chromaticity from four axial neighbors at `r = 2 px` optical-bloom skirt weighted by `w_q = (M_q - m_q + 0.02) · Y_q` and blend via `smoothstep(0.85 c_guard, c_guard, M_i)`.
+- **Comet 4s** uses sensor time $\gamma_d = 2^{-\Delta t/4}$. For a nonempty trail, update $m \leftarrow m+\ln(\gamma_d)$ and $\Delta Y_{\mathrm{peak}}\leftarrow\gamma_d\Delta Y_{\mathrm{peak}}$. Leave the normalized color sum and $Z$ unchanged. The represented mass $Z\exp(m)$ halves in four seconds. Scaling both $Z$ and the anchor would quarter it. Reset below $0.25\tau_{\mathrm{trail}}$.
 - **Gated LSE Update (ONLY when `ΔY_i > τ_trail = max(0.04, 5.0 σ_YB)`, `0.035` on `0.5×`):**
   Let `z_i = β · ΔY_i` (`β = 12.0`).
   - If `Z == 0`: `T_sum = I_i*`, `Z = 1`, `m = z_i`, `ΔY_peak = ΔY_i`.
@@ -145,7 +129,7 @@ Otherwise hold `30 fps / 33.0 ms` (bright urban traffic) and rely on thermal gua
 
 ### 4.3 Mode B — `Motion Smooth` / Virtual ND (Constant Exposure + Huber/Tukey)
 - Effective ND gain: `ΔND = log2(N_eff)` stops (e.g. `450` frames ≈ `8.8 stops` SNR/blur equivalent; Kish `N_eff = (Σw_i)² / Σw_i²`).
-- **Warmup (`i < 12`):** Unweighted Welford mean `μ` + variance `M2`.
+- **Warmup (0.4 s, at least one frame):** Unweighted Welford mean `μ` + variance `M2`.
 - **Steady-State Outlier Rejection:** Compute `u_i = (Y_i - Y_μ) / (s_motion · σ_Y)`, where `s_motion = 1.0` (`crowdErase`) or `2.0` (`waterSmooth` so real foam stays smooth!).
   - **Huber (`k = 1.345` default; `2.0` water):** `w_i = |u_i| ≤ k ? 1 : k / |u_i|`.
   - **Tukey biweight (`c = 4.685`):** `w_i = |u_i| < c ? (1 - (u_i/c)²)² : 0`.

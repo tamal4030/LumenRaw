@@ -46,7 +46,8 @@
  * 1. Canonical Hardware, Pipeline & Binary Format Constants
  * ========================================================================= */
 
-#define LR_APP_PEAK_RAM_CAP_BYTES      1500000000ULL /* 1,500 MB (1,430.5 MiB) hard cap */
+#define LR_APP_PEAK_RAM_CAP_BYTES      1520435200ULL /* 1,450 MiB hard cap */
+#define LR_VIDEO_BATCH_SIZE            6
 #define LR_APP_JETSAM_EST_BYTES        3180000000ULL /* ~2.96 GiB standard budget (no IML) */
 #define LR_HEAP_SLOT_BYTES             113246208ULL  /* 108.00 MiB .placement/.untracked */
 #define LR_APPLE8_MAX_TEX_EDGE         16384U
@@ -227,7 +228,7 @@ LR_STATIC_ASSERT(offsetof(LrawCheckpointHeader, payloadByteCount) == 96, "payloa
  * 3. Shared CPU <-> GPU Metal Compute Uniform Structs (float/uint only!)
  * ========================================================================= */
 
-/* 80 bytes, align 16 — Phase 2/3/4 RAW & 10-bit video linearization */
+/* 80 bytes, align 4 — Phase 2/3/4 RAW & 10-bit video linearization */
 typedef struct {
     lr_f32 blackLevel0, blackLevel1, blackLevel2, blackLevel3; /*  0..15 CFA order */
     lr_f32 invWhiteSpan;    /* 16..19 1.0f / (whiteLevel - blackLevel) */
@@ -244,7 +245,7 @@ typedef struct {
     lr_u32 cfaPattern;      /* 60..63 0=bgg4, 1=rgg4 */
     lr_u32 gamutID;         /* 64..67 0=P3_D65, 1=Rec2020, 2=sRGB->P3 */
     lr_u32 is10Bit;         /* 68..71 1=xf20/x420 (>>6), 0=8-bit */
-    lr_u32 _pad0;           /* 72..75 */
+    lr_f32 cometDecay;      /* 72..75 per-observation decay from sensor PTS, 0 = use batch default */
     lr_u32 _pad1;           /* 76..79 */
 } LRLinearizeParams;
 
@@ -338,7 +339,7 @@ typedef struct {
     lr_u32 _pad0;             /* 44..47 */
 } LRGainMapSynthParams;
 
-/* 96 bytes, align 4 — Phase 4: Track 9 Wronski MFSR gather tile uniforms */
+/* 128 bytes, align 4 — Phase 4: Track 9 Wronski MFSR gather tile uniforms */
 typedef struct {
     lr_i32 outTileOriginX, outTileOriginY; /*  0.. 7 */
     lr_i32 outFullW, outFullH;             /*  8..15 */

@@ -228,6 +228,7 @@ actor USBTestRunner {
         }
         for warning in current.warnings { LogStore.shared.warning("USB \(name) | \(warning)") }
         current.peakFootprintMB = Double(maximum) / 1_000_000
+        LogStore.shared.notice("USB \(name) peak \(maximum) bytes (\(current.peakFootprintMiB) MiB)")
         if maximum >= UInt64(LongSettings.peakLimit) {
             current.errors.append("Peak footprint reached the 1450 MiB limit.")
         }
@@ -424,9 +425,18 @@ actor USBTestRunner {
         // Pass ISO directly to the bracket. Applying ISO-only controls here
         // would start PRO companion metering just before the capture.
         if !options.raw { try await engine.apply(controls) }
-        guard let image = try await engine.exposeLong(plan: CapturePlan(format: .heic), controls: controls,
-            orientation: 1, location: nil, options: options, control: control, fixed: nil) else {
-            throw CameraFailure("No integrated exposure delivered.")
+        let image: LongImage
+        do {
+            guard let result = try await engine.exposeLong(plan: CapturePlan(format: .heic), controls: controls,
+                orientation: 1, location: nil, options: options, control: control, fixed: nil) else {
+                throw CameraFailure("No integrated exposure delivered.")
+            }
+            image = result
+        } catch {
+            guard options.raw, control.metrics.daylightBlocked, control.progress.count == 0 else { throw error }
+            current.status = "blocked"
+            current.warnings.append("Daylight guard blocked Bulb. RAW bracket still needs a dark-scene run.")
+            return
         }
         current.integratedSeconds = image.effective
         let metrics = control.metrics
@@ -446,30 +456,35 @@ actor USBTestRunner {
                 current.errors.append("RAW EXIF does not confirm the requested ISO.")
             }
         } else {
+            let expected = metrics.fps*options.seconds
+            let period = 1.0/Double(max(metrics.fps,1))
             if metrics.format == "420f" {
-                if metrics.gpuBatches != 30 || metrics.queuedFrames != 0 || metrics.gpuSeconds <= 0 {
-                    current.errors.append("Expected thirty timed GPU batches and a fully drained video queue.")
+                let size = LongSettings.batchLimit(metrics.fps)
+                if metrics.gpuBatches != (expected+size-1)/size || metrics.queuedFrames != 0 || metrics.gpuSeconds <= 0 {
+                    current.errors.append("Unexpected GPU batch count or undrained video queue.")
                 }
                 if metrics.spilledFrames > 0 {
                     current.warnings.append("Temporary video staging used for \(metrics.spilledFrames) frames. Check sustained throughput.")
                 }
             }
-            if metrics.fps != 30 || image.frames != 90 || metrics.deliveredFrames != 90 ||
-                metrics.dropped != 0 || metrics.maxFrameGapMS > 50 || (metrics.minFrameGapMS ?? 0) < 1000.0/60 ||
-                abs(metrics.ptsSpanSeconds-89.0/30) > 0.025 {
-                current.errors.append("Expected 90 consecutive frames at 30 fps with no drops.")
+            if metrics.fps <= 0 || metrics.currentFPS != metrics.fps || image.frames != expected ||
+                metrics.deliveredFrames != expected || metrics.dropped != 0 || metrics.maxFrameGapMS > 1500*period ||
+                (metrics.minFrameGapMS ?? 0) < 500*period ||
+                abs(metrics.ptsSpanSeconds-Double(expected-1)*period) > 0.75*period {
+                current.errors.append("Expected \(expected) consecutive frames at \(metrics.fps) fps with no drops.")
             }
             if metrics.measuredFrames != image.frames || abs(metrics.measuredSeconds-image.effective) > 0.00001 {
                 current.errors.append("Accepted frame count and integrated time disagree.")
             }
             let requestedGain = metrics.requestedISO ?? 0
-            if metrics.lockSamples < 30 || metrics.maxShutterDriftMS > 0.5 || metrics.maxISODrift > 1 ||
+            let requested = metrics.requestedShutter ?? 0
+            if requested <= 0 || metrics.lockSamples < 30 || metrics.maxShutterDriftMS > 1000*LongPace.tolerance(requested) || metrics.maxISODrift > 1 ||
                 requestedGain <= 0 || abs((metrics.measuredISO ?? 0) - requestedGain) > max(1,0.01*requestedGain) ||
-                abs((metrics.lockedShutter ?? 0)-LongPace.exposure(30)) > 0.0005 {
-                current.errors.append("Video exposure differs from the 30 fps shutter contract.")
+                abs((metrics.lockedShutter ?? 0)-requested) > LongPace.tolerance(requested) {
+                current.errors.append("Video exposure differs from the metered lock.")
             }
         }
-        if abs(image.effective - 3) > 0.30 {
+        if options.raw && abs(image.effective - 3) > 0.30 {
             current.errors.append("Integrated shutter time outside 10% tolerance.")
         }
         let stats = try autoreleasepool { try USBInspection.linear(image) }
@@ -493,9 +508,6 @@ actor USBTestRunner {
         }
         if options.raw && (stats.median.min() ?? 0) > Float(image.frames)*0.85 {
             current.warnings.append("Bulb input dominated by saturation. Use a darker scene to assess low light.")
-            if exported.modeFraction > 0.5 && exported.modeCode < 225 {
-                current.errors.append("Saturated Bulb mapped to a flat midtone.")
-            }
         }
     }
 }

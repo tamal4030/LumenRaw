@@ -21,6 +21,7 @@ struct LongSettings: Sendable {
     var seconds = 5
     var tripod = false
     var comet = false
+    var physicalND = false
     var water = false
     var tukey = false
     var meteors = false
@@ -32,16 +33,37 @@ struct LongSettings: Sendable {
     var hudHz: Double { seconds == 0 || seconds >= 300 ? 5 : (seconds >= 60 ? 10 : 12) }
     var targetFPS: Int {
         if raw { return 1 }
-        return longRun || seconds >= 30 ? 15 : 30
+        switch seconds {
+        case 1...5: return 30
+        case 6...30: return 15
+        case 31...60: return 10
+        case 61...120: return 5
+        default: return 2
+        }
     }
+
+    static let ladder = [30,15,10,5,2,1]
+    func thermalLimit(elevated: Bool) -> Int {
+        elevated ? (Self.ladder.first { $0 < targetFPS } ?? 1) : targetFPS
+    }
+    var stallTimeout: Double { raw ? max(10,Double(bracketLimit)*1.5+4) : 10 }
+    static let batchSize = Int(LR_VIDEO_BATCH_SIZE)
+    // Longer runs own a separate snapshot. Trade the second GPU batch for
+    // six queued frames plus two async write slots and a dedicated read slot.
+    static let backlogFrames = batchSize + 3
+    static func batchLimit(_ fps: Int) -> Int {
+        // Bound developing-view latency to about one second at night.
+        min(batchSize,max(1,fps))
+    }
+    var reusesSnapshot: Bool { !raw && (diagnostic || seconds == 3 || seconds == 5) }
+    var gpuSlots: Int { reusesSnapshot ? 2 : 1 }
 
     // Incremental allocations only. The live footprint includes the session,
     // preview and driver. Export starts after the blend state has been released.
     var captureBytes: Int {
         let pixels = PixelSize.gate.pixels
-        // Two three-frame GPU slots. Short captures borrow the inactive
-        // snapshot as queue storage until the video worker has drained.
-        let frame = raw ? pixels*6 : pixels*3/2*(6 + (reusesSnapshot ? 0 : 4))
+        let copies = Self.batchSize*gpuSlots + (reusesSnapshot ? 0 : Self.backlogFrames)
+        let frame = raw ? pixels*6 : pixels*3/2*copies
         let states: Int
         switch style {
         case .lightTrails: states = 16+8+16+8
@@ -57,8 +79,8 @@ struct LongSettings: Sendable {
             }
         }
         // Reserve the largest RAW bracket plus per-photo DNG inspection.
-        let photos = raw ? pixels * (2*bracketLimit + 2) : 0
-        return frame + blend + registration + photos + (raw ? 16 : 96)*1024*1024
+        let photos = raw ? 4224*3024 * (2*bracketLimit + 2) : 0
+        return frame + blend + registration + photos + (raw ? 288 : 112)*1024*1024
     }
 
     // AVFoundation delivers a bracket as a group. Use the open-Bulb
@@ -69,20 +91,11 @@ struct LongSettings: Sendable {
     func fitsMemory(footprint: UInt64, available: Int) -> Bool {
         let delta = captureBytes
         let limit = Self.peakLimit
-        return delta <= limit && available >= delta + 450_000_000 &&
+        return footprint > 0 && delta <= limit && available >= delta + 450_000_000 &&
             footprint < UInt64(limit-delta)
     }
 
-    static let peakLimit = 1450*1024*1024
-    static let batchSize = 3
-    var reusesSnapshot: Bool { !raw && (diagnostic || seconds == 3 || seconds == 5) }
-
-    func excessStops(_ reading: Reading, controls: Controls, lens: RearLens) -> Double {
-        let pace = pacing(reading, controls: controls, lens: lens, minimumFPS: 1)
-        let metered = reading.seconds * reading.iso * exp2(-reading.offset)
-        guard metered.isFinite, metered > 0 else { return 0 }
-        return max(0, log2(pace.seconds * pace.iso / metered))
-    }
+    static let peakLimit = Int(LR_APP_PEAK_RAM_CAP_BYTES)
 
     static func matchesISO(_ measured: Double, target: Double) -> Bool {
         if target == 35 { return (32...40).contains(measured) }
@@ -90,36 +103,82 @@ struct LongSettings: Sendable {
         return target > 0 && abs(log2(measured/target)) <= 1.0/6.0 + 0.01
     }
 
-    func suggestsDark(_ reading: Reading, controls: Controls, elevated: Bool) -> Bool {
+    func suggestsDark(_ reading: Reading, controls: Controls, lens: RearLens, elevated: Bool) -> Bool {
         guard raw && (seconds == 0 || seconds >= 15) else { return false }
-        let iso = controls.iso ?? reading.iso
-        let dark = reading.offset < -1.5 || reading.iso * reading.seconds >= 12
-        return dark && (tripod || (elevated && iso >= 800))
+        let pace = pacing(reading,controls: controls,lens: lens,minimumFPS: 1)
+        return pace.metered >= lens.iso.lowerBound && (tripod || (elevated && pace.iso >= 800))
     }
 
+    // Solve in ISO·seconds. In custom exposure the hardware bias is zero,
+    // so apply the companion's EV target once. Full AE already includes it.
     func pacing(_ reading: Reading, controls: Controls, lens: RearLens, minimumFPS: Int,
                 thermalLimit: Int = 30) -> LongPace {
-        let target = max(min(targetFPS,thermalLimit),minimumFPS)
-        // A dark 30 fps preview can run out of shutter and gain before
-        // reaching the meter target. Carry that deficit into Auto Bulb.
-        // Leave settled AE, manually selected gain and video cadence alone.
-        let deficit = raw && controls.iso == nil && reading.seconds >= 0.03 && reading.offset < -0.5
-            ? min(-reading.offset,12) : 0
-        let metered = reading.iso * reading.seconds * exp2(deficit)
-        let iso = metered / LongPace.exposure(target)
-        let fps = !raw && style != .lowLightBulb && iso < lens.iso.lowerBound ? 30 : target
-        let duration = LongPace.exposure(fps)
-        let gain = (controls.iso ?? metered / duration).bounded(lens.iso)
-        // Both video styles need the same continuous duty cycle. A shorter
-        // shutter at the ISO floor creates gaps even in the averaged image.
-        return LongPace(fps: fps, seconds: duration, iso: gain)
+        let bias = controls.autoExposure ? 0 : controls.ev.bounded(-3...3)
+        let metered = reading.iso.bounded(lens.iso) * reading.seconds.bounded(Controls.seconds) *
+            exp2(bias - reading.offset.bounded(-12...12))
+        let pinned = controls.iso?.bounded(lens.iso)
+        let floorISO = pinned ?? lens.iso.lowerBound
+        if raw {
+            return LongPace(fps: 1,seconds: 1,iso: pinned ?? metered.bounded(lens.iso),metered: metered)
+        }
+        // Ramp from no protection at EV 10 to -1 EV at EV 2. No bias
+        // discontinuity at dusk and no extra attenuation of a manual pair.
+        let ev = log2((lens == .wide ? 256.0 : 576.0)/metered)
+        let protect = style == .lightTrails && (pinned == nil || controls.shutter == nil)
+            ? ((10-ev)/8).bounded(0...1) : 0
+        let target = metered * exp2(-protect)
+        let manual = controls.shutter?.bounded(Controls.seconds)
+        let ceiling = max(min(targetFPS,thermalLimit),minimumFPS)
+        // Slow only as far as needed for a pinned shutter or gain ceiling.
+        // Never bump a long or thermally throttled run back to 30 fps.
+        let required = manual ?? target/(pinned ?? lens.iso.upperBound)
+        let fps = Self.ladder.first {
+            $0 <= ceiling && $0 >= minimumFPS && LongPace.exposure($0) >= required
+        } ?? minimumFPS
+        let full = LongPace.exposure(fps)
+        let requested = min(manual ?? full,full)
+        let duration = (physicalND ? requested : min(requested,target/floorISO)).bounded(Controls.seconds)
+        let gain = pinned ?? (target/duration).bounded(lens.iso)
+        return LongPace(fps: fps,seconds: duration,iso: gain,metered: metered,
+                        protection: protect,fullDutyMeter: target/floorISO)
     }
 }
 
 struct LongPace: Sendable {
     let fps: Int
     let seconds: Double
-    let iso: Double
+    var iso: Double
+    var metered = 1.0
+    var protection = 0.0
+    var fullDutyMeter: Double?
+    func ndStops(at fps: Int) -> Double {
+        guard let fullDutyMeter else { return excessStops }
+        return max(0,log2(Self.exposure(fps)/fullDutyMeter))
+    }
+    var ndStops: Double { ndStops(at: fps) }
+    var duty: Double { seconds*Double(fps) }
+    var excessStops: Double { max(0,log2(seconds*iso/metered)) }
+
+    func warning(_ options: LongSettings) -> String? {
+        if options.physicalND {
+            return excessStops > 1 ? "Physical ND override · Clipping likely" : "Physical ND override on"
+        }
+        if options.raw && excessStops > 1 {
+            return "Bulb too bright · Fit \(Int(ceil(excessStops))) stops of ND or use Smooth"
+        }
+        if !options.raw && duty < 0.5 {
+            let percent = String(format: duty < 0.001 ? "%.3f%% duty" : "%.1f%% duty",duty*100)
+            if excessStops > 0.1 { return percent + " · Lower ISO or fit ND" }
+            if ndStops > 0 { return percent + String(format: " · Full duty needs %.1f stops ND",ndStops) }
+            return percent + " · Extend shutter for full duty"
+        }
+        if !options.raw && log2(metered/(iso*seconds))-protection > 1 { return "Low light · Try Bulb" }
+        return nil
+    }
+
+    // Keep sub-millisecond daylight requests distinguishable.
+    static func tolerance(_ t: Double) -> Double { min(0.0005,max(0.000015,t*0.05)) }
+
     static func exposure(_ fps: Int) -> Double {
         if fps == 1 { return 1 }
         let guardMS: Double = fps >= 30 ? 0.3 : (fps >= 10 ? 0.4 : (fps >= 5 ? 0.5 : 1))
@@ -127,7 +186,35 @@ struct LongPace: Sendable {
     }
 }
 
+struct TripodBypass {
+    private var still = false
+    private var consecutive = 0
+
+    mutating func update(age: Double, angular: Double, drift: Double, acceleration: Double,
+                         poseDot: Double, focal: Double) -> Bool {
+        let quiet = age >= 0.25 && angular < 0.003 && drift < 0.005 && acceleration < 0.015
+        consecutive = quiet ? consecutive+1 : 0
+        if consecutive >= 4 { still = true }
+        if !(angular <= 0.006 && drift <= 0.010 && acceleration <= 0.030) { still = false }
+        // Quaternion dot encodes half the angular displacement. A stationary
+        // camera can still be many pixels away from the original pose.
+        return still && poseDot >= cos(0.125/focal)
+    }
+}
+
 enum LongMath {
+    // Portrait device +x points right and +y up. FinderGeometry.sensor
+    // maps those axes to -sensor Y and -sensor X. Rear optical Z points in.
+    static let cameraFromDevice = simd_double3x3(rows: [
+        SIMD3(0,-1,0), SIMD3(-1,0,0), SIMD3(0,0,-1)
+    ])
+
+    static func missingFrames(gap: Double, fps: Int, reported: Int) -> Int {
+        let intervals = gap*Double(fps)
+        guard intervals.isFinite, intervals > 1 else { return 0 }
+        return max(0,Int(min(intervals.rounded(),Double(Int32.max)))-1-reported)
+    }
+
     // Timestamps are sensor times. Callback arrival can be batched.
     static func validBracket(_ times: [Double], expected: Int) -> Bool {
         guard expected > 1, times.count == expected, times.allSatisfy(\.isFinite) else { return false }
@@ -143,12 +230,9 @@ enum LongMath {
         guard single > 0.06 else { return 1 }
         let excess = single - 0.06
         let headroom: Float = 0.04 / 3
-        let scale = (0.06 + headroom * excess / (headroom + excess)) / single
-        // A mostly saturated sensor is not a middle-gray reference.
-        // Withdraw metering smoothly as the one-frame median approaches
-        // physical white. The additive snapshot and dark stacks are unchanged.
-        let white = BayerCalibration.smooth(0.25, 0.85, single)
-        return white == 1 ? 1 : scale + white * (1 - scale)
+        // C1 at the knee. The display key has slope in (0,1] throughout,
+        // including the high end. No re-expansion near sensor white.
+        return (0.06 + headroom * excess / (headroom + excess)) / single
     }
 
     static func homography(_ rotation: simd_quatd, from source: simd_double3x3,

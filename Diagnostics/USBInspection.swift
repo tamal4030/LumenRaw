@@ -147,8 +147,8 @@ enum USBInspection {
               let high = cache.device.makeTexture(descriptor: plane) else { throw failure }
         plane.pixelFormat = .rg8Unorm
         guard let uv = cache.device.makeTexture(descriptor: plane),
-              let rows = cache.device.makeBuffer(length: RegistrationSlot.rowBytes*3,options: .storageModeShared),
-              let warp = cache.device.makeBuffer(length: 64*3,options: .storageModeShared),
+              let rows = cache.device.makeBuffer(length: RegistrationSlot.rowBytes*LongSettings.batchSize,options: .storageModeShared),
+              let warp = cache.device.makeBuffer(length: RegistrationSlot.warpBytes*LongSettings.batchSize,options: .storageModeShared),
               let encoder = cmd.makeComputeCommandEncoder() else { throw failure }
         var dark: UInt8 = 25
         var light: UInt8 = 230
@@ -163,12 +163,12 @@ enum USBInspection {
         encoder.setComputePipelineState(state)
         encoder.setTexture(mean,index: 0)
         encoder.setTexture(variance,index: 1)
-        for i in 0..<3 {
+        for i in 0..<LongSettings.batchSize {
             encoder.setTexture(i == 0 ? low : high,index: 4+i)
-            encoder.setTexture(uv,index: 7+i)
+            encoder.setTexture(uv,index: 4+LongSettings.batchSize+i)
         }
         encoder.setBytes(&params,length: MemoryLayout<LRMotionSmoothParams>.stride,index: 0)
-        [color,color,color].withUnsafeBytes { encoder.setBytes($0.baseAddress!,length: $0.count,index: 1) }
+        Array(repeating: color,count: LongSettings.batchSize).withUnsafeBytes { encoder.setBytes($0.baseAddress!,length: $0.count,index: 1) }
         encoder.setBuffer(rows,offset: 0,index: 2)
         encoder.setBuffer(warp,offset: 0,index: 3)
         encoder.setBytes(&batch,length: 8,index: 4)
@@ -209,13 +209,13 @@ enum USBInspection {
         flash.replace(region: pair,mipmapLevel: 0,withBytes: &hit,bytesPerRow: 2)
         uv.replace(region: MTLRegionMake2D(0,0,1,1),mipmapLevel: 0,withBytes: &neutral,bytesPerRow: 2)
         guard let queue = device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
-              let rows = device.makeBuffer(length: RegistrationSlot.rowBytes*3,options: .storageModeShared),
-              let warp = device.makeBuffer(length: 64*3,options: .storageModeShared),
+              let rows = device.makeBuffer(length: RegistrationSlot.rowBytes*LongSettings.batchSize,options: .storageModeShared),
+              let warp = device.makeBuffer(length: RegistrationSlot.warpBytes*LongSettings.batchSize,options: .storageModeShared),
               let out = device.makeBuffer(length: 32,options: .storageModeShared) else { throw error }
         var color = LRLinearizeParams()
         color.exposureScale = 1
         color.isFullRange = 1
-        var batch = SIMD2<UInt32>(3,0)
+        var batch = SIMD2<UInt32>(UInt32(LongSettings.batchSize),0)
         var p = LRLightTrailParams()
         p.nBgCap = 1800
         p.warmupFrames = 15
@@ -230,22 +230,22 @@ enum USBInspection {
         p.decayGamma = 1
         let blend = try cache.pipeline("video_trails_batch")
         let resolve = try cache.pipeline("resolve_snapshot")
-        for i in 0...6 {
+        for i in 0...3 {
             guard let e = cmd.makeComputeCommandEncoder() else { throw error }
-            e.setComputePipelineState(i == 6 ? resolve : blend)
+            e.setComputePipelineState(i == 3 ? resolve : blend)
             for (index,t) in state.enumerated() { e.setTexture(t,index: index) }
-            if i == 6 {
+            if i == 3 {
                 var params = ResolveParams(flags: .zero)
                 e.setBuffer(out,offset: 0,index: 0)
                 e.setBytes(&params,length: MemoryLayout<ResolveParams>.stride,index: 1)
             } else {
-                for j in 0..<3 {
-                    e.setTexture(i == 5 && j == 0 ? flash : base,index: 4+j)
-                    e.setTexture(uv,index: 7+j)
+                for j in 0..<LongSettings.batchSize {
+                    e.setTexture(i == 2 && j == 3 ? flash : base,index: 4+j)
+                    e.setTexture(uv,index: 4+LongSettings.batchSize+j)
                 }
-                p.frameIndex = UInt32(3*i)
+                p.frameIndex = UInt32(LongSettings.batchSize*i)
                 e.setBytes(&p,length: MemoryLayout<LRLightTrailParams>.stride,index: 0)
-                [color,color,color].withUnsafeBytes { e.setBytes($0.baseAddress!,length: $0.count,index: 1) }
+                Array(repeating: color,count: LongSettings.batchSize).withUnsafeBytes { e.setBytes($0.baseAddress!,length: $0.count,index: 1) }
                 e.setBuffer(rows,offset: 0,index: 2)
                 e.setBuffer(warp,offset: 0,index: 3)
                 e.setBytes(&batch,length: 8,index: 4)

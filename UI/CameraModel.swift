@@ -15,6 +15,8 @@ final class LiveReadings {
     var histogram: [UInt32] = []
     var elapsed = 0.0
     var frameCount = 0
+    var warmupFrames = 15
+    var cadenceNotice: String?
     var motionRMS = 0.0
 }
 
@@ -35,6 +37,7 @@ final class CameraModel {
     var long = LongSettings() {
         didSet {
             if oldValue.style != long.style {
+                long.physicalND = false
                 calibratedReading = nil
                 darkRecommended = false
             }
@@ -191,6 +194,7 @@ final class CameraModel {
         reticle = nil
         focusPoint = CGPoint(x: 0.5, y: 0.5)
         calibratedReading = nil
+        long.physicalND = false
         plan.lens = lens
         plan.constrain()
         controls.constrain(lens)
@@ -415,6 +419,7 @@ extension CameraModel {
         controls.hold = false
         controls.constrain(lens)
         longMode = isLong
+        long.physicalND = false
         tick.selectionChanged()
         calibratedReading = nil
         dial = nil
@@ -457,7 +462,7 @@ extension CameraModel {
         let thermal = ProcessInfo.processInfo.thermalState
         let pace = long.pacing(sample, controls: controls, lens: plan.lens, minimumFPS: 1)
         let key = DarkMaster.key(plan.lens, iso: pace.iso, bucket: thermal.rawValue)
-        let recommended = long.suggestsDark(sample, controls: controls, elevated: thermal != .nominal)
+        let recommended = long.suggestsDark(sample, controls: controls, lens: plan.lens, elevated: thermal != .nominal)
         if darkRecommended != recommended { darkRecommended = recommended }
         guard key != darkKey else { return }
         darkKey = key
@@ -538,6 +543,8 @@ extension CameraModel {
         calibrating = opt.calibration
         live.elapsed = 0
         live.frameCount = 0
+        live.warmupFrames = 15
+        live.cadenceNotice = nil
         live.motionRMS = 0
         dial = nil
         endTrim(immediate: true)
@@ -548,6 +555,13 @@ extension CameraModel {
                 live.elapsed = progress.elapsed
                 live.motionRMS = progress.rms
                 live.frameCount = progress.count
+                let metrics = control.metrics
+                if metrics.fps > 0 {
+                    live.warmupFrames = max(1,metrics.fps/2)
+                    if metrics.currentFPS < metrics.fps {
+                        live.cadenceNotice = "\(metrics.currentFPS) fps · Reduced capture rate"
+                    }
+                }
                 if progress.elapsed >= 5 && opt.longRun && !opt.calibration { power.dim() }
                 let battery = UIDevice.current.batteryLevel
                 if !opt.calibration && opt.seconds == 0 && battery >= 0 && battery < 0.08 { control.end(.stop) }
@@ -563,6 +577,7 @@ extension CameraModel {
             hud.cancel()
             power.restore()
             exposure = nil
+            if !opt.calibration { long.physicalND = false }
             if opt.calibration && !needsDark && !darkSaved { calibratedReading = nil }
             calibrating = false
             busy = false

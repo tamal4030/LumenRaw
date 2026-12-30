@@ -122,12 +122,14 @@ actor CameraEngine: StillCapturing {
 
     func start(_ lens: RearLens, controls: Controls, surface: PreviewSurface) async throws {
         try Task.checkCancellation()
+        let generation = startup
         // A foreground restart may arrive while the preceding capture is still
         // draining. Never clear its deferred stop or report a false ready state.
         while preparingShot || receiver != nil || longControl != nil {
             try await Task.sleep(for: .milliseconds(25))
         }
         try Task.checkCancellation()
+        guard generation == startup else { throw CancellationError() }
         stopAfterShot = false
         if current != lens || !session.isRunning { stop() }
         let request = UUID()
@@ -172,6 +174,10 @@ actor CameraEngine: StillCapturing {
 
     func stop() {
         startup = UUID()
+        stopSession()
+    }
+
+    private func stopSession() {
         focusLog?.cancel()
         focusLog = nil
         exposureLog?.cancel()
@@ -330,8 +336,9 @@ actor CameraEngine: StillCapturing {
     }
 
     // Restoration must also run in a cancelled task.
-    private func configureControls(_ requested: Controls, point: CGPoint? = nil, restoreSeconds: Double? = nil) throws {
-        guard longControl == nil, let device = camera, let current, receiver == nil else { return }
+    private func configureControls(_ requested: Controls, point: CGPoint? = nil, restoreSeconds: Double? = nil,
+                                   restoring: Bool = false) throws {
+        guard restoring || longControl == nil, let device = camera, let current, receiver == nil else { return }
         var c = requested
         c.constrain(current)
         let old = applied
@@ -428,8 +435,8 @@ actor CameraEngine: StillCapturing {
             defer { device.unlockForConfiguration() }
             try expose(device, applied, correction: correction)
         } catch {
-            companion = nil
-            LogStore.shared.error("Companion metering stopped | \(error.localizedDescription)")
+            nextMeter = ContinuousClock.now.advanced(by: .milliseconds(150))
+            LogStore.shared.warning("Companion metering will retry | \(error.localizedDescription)")
         }
     }
 
@@ -450,7 +457,9 @@ actor CameraEngine: StillCapturing {
         try Task.checkCancellation()
         let began = ProcessInfo.processInfo.systemUptime
         try configureControls(controls)
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(controls.hold ? 1800 : 350))
+        let slow = (controls.shutter ?? camera?.exposureDuration.seconds ?? 0) > 0.1
+        let settleMS = controls.hold ? 1800 : (companion == nil ? 350 : (slow ? 1500 : 800))
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(settleMS))
         while ContinuousClock.now < deadline {
             if pending.isEmpty {
                 if controls.hold && !lockSettled() {
@@ -459,8 +468,9 @@ actor CameraEngine: StillCapturing {
                 }
                 guard companion != nil, let camera else { break }
                 if hasFreshReading {
+                    if abs(Double(camera.exposureTargetOffset)-controls.ev) <= 0.15 { break }
                     updateMeter(camera)
-                    if pending.isEmpty { break } // settled or at a hardware limit
+                    if pending.isEmpty && hasFreshReading { break } // reached the hardware limit
                 }
             }
             try await Task.sleep(for: .milliseconds(12))
@@ -504,7 +514,7 @@ actor CameraEngine: StillCapturing {
         defer {
             receiver = nil
             preview?.flush()
-            if stopAfterShot { stop() }
+            if stopAfterShot { stopSession() }
         }
         return try await capture(output, settings, shot)[0]
     }
@@ -569,9 +579,9 @@ extension CameraEngine {
     }
 
     @discardableResult
-    private func settle(raw: Bool, control: ExposureControl? = nil) async throws -> Double {
+    private func settle(raw: Bool, shutter: Double = 0, control: ExposureControl? = nil) async throws -> Double {
         let start = ProcessInfo.processInfo.systemUptime
-        let limit = raw ? 1.0 : 0.35
+        let limit = raw ? 1.0 : max(0.35,shutter*2+0.1)
         while !pending.isEmpty && (control == nil || control?.exit == .running) {
             let remaining = limit - (ProcessInfo.processInfo.systemUptime - start)
             if remaining <= 0 {
@@ -616,13 +626,14 @@ extension CameraEngine {
 
     private func bulbBracket(_ shot: Shot, remaining: Int) async throws -> [CapturedStill] {
         let raw = shot.plan.lens.bayer.rawValue
-        guard let output, output.connection(with: .video)?.isActive == true,
+        guard let camera, let output, output.connection(with: .video)?.isActive == true,
               output.availableRawPhotoPixelFormatTypes.contains(raw),
               output.maxBracketedCapturePhotoCount > 0, remaining > 0 else {
             throw CameraFailure("Manual RAW brackets unavailable.")
         }
         let count = min(remaining, Int(output.maxBracketedCapturePhotoCount))
-        let targetISO = Float(shot.reading.iso)
+        let format = camera.activeFormat
+        let targetISO = min(format.maxISO,max(format.minISO,Float(shot.reading.iso)))
         let frames = (0..<count).map { _ in
             AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
                 exposureDuration: CMTime(value: 1, timescale: 1), iso: targetISO)
@@ -642,16 +653,50 @@ extension CameraEngine {
     }
 
     private func watch(_ control: ExposureControl, options: LongSettings) async {
+        var limit = control.cadence
+        var lastReduction = -Double.infinity
+        var spillsAtReduction = 0
         while control.exit == .running {
-            if options.diagnostic, !options.raw, let camera {
+            let pressure = CapturePressure.current
+            if !options.raw, let camera {
                 control.sampleExposure(seconds: camera.exposureDuration.seconds,iso: Double(camera.iso))
+                // Step down once per pressure tier. Never oscillate or alter
+                // the exposure of already accumulated observations.
+                let fair = options.thermalLimit(elevated: true)
+                let serious = LongSettings.ladder.first { $0 < fair } ?? 1
+                var next = pressure == .serious ? serious : (pressure == .fair ? fair : limit)
+                // The disk queue absorbs spikes. If pressure persists,
+                // lower the source rate before its bounded slots run out.
+                let metrics = control.metrics
+                let now = ProcessInfo.processInfo.systemUptime
+                if metrics.queuedFrames >= LongSettings.batchSize+2,
+                   metrics.spilledFrames-spillsAtReduction >= 3, now-lastReduction >= 1,
+                   let lower = LongSettings.ladder.first(where: { $0 < limit }) {
+                    next = min(next,lower)
+                }
+                if next < limit {
+                    do {
+                        try camera.lockForConfiguration()
+                        defer { camera.unlockForConfiguration() }
+                        let period = CMTime(value: 1,timescale: Int32(next))
+                        if let reason = LRSlowVideo(camera,period) { throw CameraFailure(reason) }
+                        limit = next
+                        lastReduction = now
+                        spillsAtReduction = metrics.spilledFrames
+                        control.slowed(to: next)
+                        LogStore.shared.warning("LONG EXP slowed to \(next) fps, shutter unchanged.")
+                    } catch {
+                        LogStore.shared.warning("Cannot reduce cadence | \(error.localizedDescription)")
+                        control.end(.interrupted)
+                    }
+                }
             }
             if session.isInterrupted || !session.isRunning || camera?.systemPressureState.level == .shutdown ||
-                control.stalled ||
-                CapturePressure.current == .critical {
+                control.stalled(after: options.stallTimeout) ||
+                pressure == .critical {
                 control.end(.interrupted)
             } else if !options.raw && options.seconds > 0 &&
-                        control.progress.elapsed > Double(options.seconds) + 0.5 {
+                        control.progress.elapsed > Double(options.seconds) + max(0.5,2/Double(limit)) {
                 // The video delegate normally stops on the last frame.
                 // Never silently integrate a longer scene to fill gaps.
                 control.end(.interrupted)
@@ -672,7 +717,7 @@ extension CameraEngine {
         LRReleaseExportMemory()
         let footprint = LRProcessFootprint()
         let available = os_proc_available_memory()
-        LogStore.shared.notice("LONG EXP preflight footprint=\(footprint) available=\(available) delta=\(options.captureBytes)")
+        LogStore.shared.notice("LONG EXP preflight footprint=\(footprint) available=\(available) delta=\(options.captureBytes) cap=\(LongSettings.peakLimit) bytes (\(LongSettings.peakLimit/1_048_576) MiB)")
         guard options.fitsMemory(footprint: footprint, available: available) else {
             throw CameraFailure("Free memory before starting LONG EXP.")
         }
@@ -696,7 +741,7 @@ extension CameraEngine {
         defer {
             preparingShot = false
             longControl = nil
-            if stopAfterShot { stop() }
+            if stopAfterShot { stopSession() }
         }
 
         // Keep the lifecycle guard through the asynchronous AE recovery on
@@ -722,7 +767,7 @@ extension CameraEngine {
             }
             guard !session.isInterrupted else { throw CameraFailure("Session interrupted during restoration.") }
             try restorePreview(d, controls, hdr: oldHDR, hdrValue: oldHDRValue, boost: oldBoost, smoothFocus: oldFocus)
-            let deadline = ContinuousClock.now.advanced(by: .milliseconds(500))
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(options.raw ? 1200 : 500))
             repeat {
                 // Dispatch delay also runs when the parent task was cancelled.
                 await withCheckedContinuation { done in
@@ -731,6 +776,9 @@ extension CameraEngine {
                 if previewRecovered(d), pending.isEmpty { break }
             } while ContinuousClock.now < deadline
             guard previewRecovered(d) else { throw CameraFailure("Preview AE did not recover.") }
+            if !stopAfterShot && !options.diagnostic {
+                try configureControls(controls,restoring: true)
+            }
             nextMeter = ContinuousClock.now.advanced(by: .milliseconds(100))
         } catch {
             LogStore.shared.error("Restore exposure \(error.localizedDescription)")
@@ -758,7 +806,7 @@ extension CameraEngine {
         if controls.kelvin == nil { d.whiteBalanceMode = .continuousAutoWhiteBalance }
         if controls.focus == nil && d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
         // The automatic path of LRSetExposure sets both bounds to 1/30.
-        // The next PRO apply restores its own dials, never the Bulb ISO.
+        // Reapply the user controls after the preview cadence has recovered.
         try expose(d,Controls(),setBias: true)
     }
 
@@ -772,13 +820,29 @@ extension CameraEngine {
         let code = options.raw ? plan.lens.bayer.rawValue :
             StreamCode.priority.first(where: video.availableVideoPixelFormatTypes.contains)
         guard let code else { throw CameraFailure("No compatible video stream.") }
-        let pace = options.pacing(fixed ?? reading,controls: controls,lens: plan.lens,
-                                  minimumFPS: Int(ceil(range.minFrameRate)),
-                                  thermalLimit: CapturePressure.current == .fair && options.longRun ? 15 : 30)
-        let excess = options.excessStops(fixed ?? reading, controls: controls, lens: plan.lens)
-        control.setTarget(iso: pace.iso,excess: excess)
-        if excess >= 1 && !options.calibration {
-            LogStore.shared.warning("LONG EXP exceeds meter by \(excess) EV at the selected cadence.")
+        guard d.exposureTargetOffset.isFinite, d.iso.isFinite, d.iso > 0,
+              d.exposureDuration.isNumeric, d.exposureDuration.seconds > 0 else {
+            throw CameraFailure("Exposure meter unavailable. Try again.")
+        }
+        let pressure = CapturePressure.current
+        let thermal = options.thermalLimit(elevated: pressure != .nominal)
+        let minimum = Int(ceil(range.minFrameRate))
+        var pace = options.pacing(fixed ?? reading,controls: controls,lens: plan.lens,
+                                  minimumFPS: minimum,thermalLimit: thermal)
+        let format = d.activeFormat
+        pace.iso = pace.iso.bounded(Double(format.minISO)...Double(format.maxISO))
+        control.setTarget(pace,physicalND: options.physicalND)
+        LogStore.shared.notice("LONG EXP \(pace.fps)fps S=\(pace.seconds) ISO=\(pace.iso) duty=\(pace.duty) ND=\(pace.ndStops) override=\(options.physicalND) excess=\(pace.excessStops) EV")
+        if options.raw && !options.calibration && !options.physicalND {
+            // A pre-cover calibration can pin gain, never permission to
+            // expose a different, brighter scene with that gain.
+            let live = options.pacing(reading,controls: controls,lens: plan.lens,
+                                      minimumFPS: minimum,thermalLimit: thermal)
+            let excess = max(pace.excessStops,log2(pace.iso/live.metered))
+            if excess > 1 {
+                control.blockDaylight()
+                throw CameraFailure("Too bright for 1 s Bulb. Use Motion Smooth or fit a \(Int(ceil(excess)))-stop ND filter.")
+            }
         }
         await detach(video)
         preview?.flush()
@@ -786,7 +850,7 @@ extension CameraEngine {
         // Changing the video pool can reconfigure the connection. Lock
         // only after the capture-size stream has been selected.
         try manualLock(d,pace,plan.lens,bracket: options.raw)
-        let latency = try await settle(raw: options.raw, control: control)
+        let latency = try await settle(raw: options.raw, shutter: pace.seconds, control: control)
         control.configure(code: code, latency: latency, fps: pace.fps)
         guard control.exit == .running else { return nil }
         guard var locked = read(meter: false) else { throw CameraFailure("Camera connection interrupted.") }
@@ -798,11 +862,13 @@ extension CameraEngine {
         } else {
             let actual = d.exposureDuration.seconds
             let period = 1 / Double(pace.fps)
-            guard d.exposureMode == .custom, actual > 0, actual <= period + 0.0001,
-                  abs(actual-pace.seconds) <= 0.0005,
+            guard d.exposureMode == .custom, LongSettings.matchesISO(Double(d.iso),target: pace.iso),
+                  abs(Double(d.iso)-pace.iso) <= max(1,0.01*pace.iso),
+                  actual > 0, actual <= period + 0.0001,
+                  abs(actual-pace.seconds) <= LongPace.tolerance(pace.seconds),
                   abs(d.activeVideoMinFrameDuration.seconds-period) < 0.0001,
                   abs(d.activeVideoMaxFrameDuration.seconds-period) < 0.0001 else {
-                throw CameraFailure("LONG EXP shutter or cadence did not lock.")
+                throw CameraFailure("LONG EXP shutter, ISO or cadence did not lock.")
             }
             locked.seconds = actual
             locked.iso = Double(d.iso)
@@ -815,8 +881,13 @@ extension CameraEngine {
         LogStore.shared.notice("LONG EXP \(options.style.title) \(run.key) \(FourCC(run.code).fourCC) \(pace.fps)fps")
         let gpu = try autoreleasepool { try MetalComputeEngine(run) }
         guard control.exit == .running else { return nil }
-        if !options.tripod && !options.calibration { await motion.start() }
-        let delivery = StreamReceiver(clock: session.synchronizationClock, control: control, gpu: gpu)
+        let clock = session.synchronizationClock
+        if !options.tripod && !options.calibration {
+            if clock != nil || options.raw { await motion.start() }
+            else { LogStore.shared.warning("No host synchronization clock. Using visual alignment only.") }
+        }
+        guard control.exit == .running else { await motion.stop(); return nil }
+        let delivery = StreamReceiver(clock: clock, control: control, gpu: gpu)
         control.begin()
         let monitor = Task { await self.watch(control,options: options) }
         defer { monitor.cancel() }
@@ -888,7 +959,10 @@ extension CameraEngine {
         let duration = pan ? 0.002 : LongPace.exposure(fps)
         try manualLock(d,LongPace(fps: fps,seconds: duration,iso: meter.iso*meter.seconds/duration),current)
         try await settle(raw: false)
-        if pan { await motion.start() }
+        if pan {
+            guard session.synchronizationClock != nil else { throw CameraFailure("No synchronized gyro clock.") }
+            await motion.start()
+        }
         let control = ExposureControl()
         let receiver = StreamReceiver(clock: session.synchronizationClock,control: control,ring: pan ? motion.ring : nil)
         video.setSampleBufferDelegate(receiver,queue: frames)

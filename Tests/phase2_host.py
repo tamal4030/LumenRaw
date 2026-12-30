@@ -62,10 +62,10 @@ def check_backlog():
     from collections import deque
     from tempfile import TemporaryFile
 
-    # Synthetic slow GPU at ~21 fps, the throughput observed on Build 9.
+    # Synthetic slow GPU at ~21 fps for short runs, plus a sustained 31 fps case.
     # Exercise wraparound, mixed memory/file ownership, partial stop, and
     # capture boundaries with padded camera rows and a nonzero PTS origin.
-    for frames, period in ((90, 0.143), (89, 0.143), (91, 0.143), (1200, 0.096)):
+    for frames, period in ((90, 0.286), (89, 0.286), (91, 0.286), (1200, 0.192)):
         pending, result = deque(), []
         memory, disk = list(range(6)), list(range(60))
         owned = {}
@@ -73,7 +73,7 @@ def check_backlog():
         writes = 0
         with TemporaryFile() as file:
             def drain():
-                for _ in range(min(3, len(pending))):
+                for _ in range(min(6, len(pending))):
                     kind, slot = pending.popleft()
                     if kind == 'memory':
                         payload = owned.pop(slot)
@@ -101,19 +101,19 @@ def check_backlog():
                     assert file.write(payload) == 24
                     pending.append(('file', slot))
                     writes += 1
-                if len(pending) >= 3 and n/30 >= deadline:
+                if len(pending) >= 6 and n/30 >= deadline:
                     drain()
                     deadline = n/30 + period
             while pending:
                 drain()
             assert len(memory) == 6 and len(disk) == 60 and len(result) == frames
-            if period > 0.1:
+            if period > 0.2:
                 assert writes > 0
     pixels = 4032*3024
     assert (pixels*16)//(pixels*3//2) == 10
     registration = sum((4032//(2**i))*math.ceil(3024/(2**i))*4 for i in range(1,6))
-    for copies in (6, 10):
-        estimate = pixels*(48+16+copies*3//2) + registration + 96*1024*1024
+    for copies in (12, 15):
+        estimate = pixels*(48+16+copies*3/2) + registration + 112*1024*1024
         assert estimate+283_298_208 < 1450*1024*1024
     print('PASS simulated camera backlog, spill reuse, FIFO drain, stride and memory bounds')
 
@@ -192,8 +192,6 @@ def tests():
     for _ in range(a['decay_steps']):
         peak *= gamma
         m += math.log(gamma)
-        z *= gamma
-        rgb = [v*gamma for v in rgb]
     check(peak, a['dY_peak_decayed'])
     new = 12*(dot(hit, weights)-bg)
     scale = math.exp(m-new)

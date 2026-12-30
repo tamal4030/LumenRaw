@@ -63,7 +63,7 @@ inline float3 videoP3(float y, float2 c, constant LRLinearizeParams& p) {
         rgb = select((exp((rgb-0.55991073f)/0.17883277f)+0.28466892f)/12.0f,
                      rgb*abs(rgb)/3.0f,rgb<=0.5f)*p.hlgWhiteScale;
     } else if (p.transferID == 2) {
-        rgb = select(pow(max((rgb+0.099f)/1.099f,0.0f),float3(1.0f/0.45f)),rgb/4.5f,rgb<0.081f);
+        rgb = select(pow(max((rgb+0.09929683f)/1.09929683f,0.0f),float3(1.0f/0.45f)),rgb/4.5f,rgb<0.08124285f);
     } else if (p.transferID == 1) {
         rgb = select(pow(max((rgb+0.055f)/1.055f,0.0f),float3(2.4f)),rgb/12.92f,rgb<=0.04045f);
     }
@@ -88,9 +88,10 @@ kernel void linearize_video_yuv_to_p3(FRead yPlane [[texture(0)]], FRead cbcr [[
 
 // All warps are inverse gathers in unrotated sensor coordinates. The solver
 // composes its correction in [-1,1] before applying the per-row gyro seed.
-struct WarpState { float3x3 correction; float error; uint drop; };
-static_assert(sizeof(WarpState)==64, "WarpState stride");
+struct WarpState { float3x3 correction; float error; uint drop; float3x3 best; };
+static_assert(sizeof(WarpState)==112, "WarpState stride");
 static_assert(__builtin_offsetof(WarpState, drop)==52, "WarpState drop");
+static_assert(__builtin_offsetof(WarpState, best)==64, "WarpState best");
 inline float2 project(float3 v) { return v.xy/v.z; }
 inline float2 warpPoint(float2 uv, device const float* rows, device const WarpState& warp, float2 dim) {
     float2 q = (project(warp.correction*float3(uv*2-1,1))+1)*0.5f*dim-0.5f;
@@ -147,15 +148,12 @@ inline float4 videoPixel(FRead y, FRead uv, uint2 g, constant LRLinearizeParams&
 inline float3 opticalSkirt(FRead yPlane, FRead uv, uint2 g, constant LRLinearizeParams* p,
                          device const float* rows, device const WarpState* warp, bool aligned,
                          float3 value, float guardLevel) {
-    if (peak(value)<guardLevel || minimumColor(value)>=guardLevel) return value;
-    float3 total(0);
-    float w=0;
-    // Symmetric radii 2, sqrt(8), 4. Bound the expensive re-warp and
-    // transfer work on a saturated moving edge to twelve skirt taps.
-    constexpr int2 offsets[12]={int2(-2,0),int2(2,0),int2(0,-2),int2(0,2),
-        int2(-2,-2),int2(2,2),int2(-2,2),int2(2,-2),
-        int2(-4,0),int2(4,0),int2(0,-4),int2(0,4)};
-    for (uint i=0u; i<12u; ++i) {
+    float luminance=dot(value,p3Y);
+    if (!(luminance>0.0f) || peak(value)<guardLevel || minimumColor(value)>=guardLevel) return value;
+    float3 total(0.0f);
+    float w=0.0f;
+    constexpr int2 offsets[4]={int2(-2,0),int2(2,0),int2(0,-2),int2(0,2)};
+    for (uint i=0u; i<4u; ++i) {
         uint2 at=clampU2(int2(g)+offsets[i],uint2(yPlane.get_width(),yPlane.get_height()));
         float4 q=p!=nullptr ? videoPixel(yPlane,uv,at,*p,rows,*warp,aligned) : yPlane.read(at);
         float y=dot(q.rgb,p3Y);
@@ -164,8 +162,9 @@ inline float3 opticalSkirt(FRead yPlane, FRead uv, uint2 g, constant LRLinearize
         total+=k*q.rgb/y;
         w+=k;
     }
-    if (w<=0) return value;
-    return mix(value,total*(dot(value,p3Y)/w),smoothstep(0.85f*guardLevel,guardLevel,peak(value)));
+    // The gate already implies smoothstep(...,guardLevel,peak)==1.
+    if (!(w>0.0f)) return value;
+    return total*(luminance/w);
 }
 
 inline void trailObservation(float4 input, FRead y, FRead uv, uint2 gid,
@@ -177,29 +176,35 @@ inline void trailObservation(float4 input, FRead y, FRead uv, uint2 gid,
     float sigma=sqrt(max(stats.y/max(stats.x-1,1.0f),p.sigmaFloor*p.sigmaFloor));
     tau=max(p.tauTrailAbs,p.kTrail*sigma);
     float dy=dot(input.rgb-bg,p3Y);
-    bool warm=stats.x<float(p.warmupFrames);
+    float cap=max(1.0f,float(p.nBgCap));
+    bool warm=stats.x<min(cap,float(p.warmupFrames));
+    float decay=color!=nullptr && color->cometDecay>0.0f ? color->cometDecay : p.decayGamma;
     bool hit=input.a>0 && !warm && dy>tau;
-    if (!loaded && (hit || p.decayGamma<1)) {
+    if (!loaded && (hit || decay<1.0f)) {
         t=trailSum.read(gid);
         meta=float2(trailMeta.read(evenSite).r,trailMeta.read(oddSite).r);
         loaded=true;
     }
-    if (p.decayGamma<1 && t.a>0) {
+    if (decay<1.0f && t.a>0) {
         changed=true;
-        t*=p.decayGamma;
-        meta.y*=p.decayGamma;
-        meta.x+=log(p.decayGamma);
+        // Actual LSE mass is Z*exp(m). Decay the anchor only, keeping
+        // normalized weights well scaled even after a long gap.
+        meta.y*=decay;
+        meta.x+=log(decay);
         if (t.a<1e-6f || meta.y<0.25f*tau) { t=float4(0); meta=float2(0); }
     }
     if (input.a>0 && (warm || (dy<=max(p.tauBgAbs,p.kBg*sigma) && abs(dy)<=p.kDark*sigma))) {
-        if (stats.x>=float(p.nBgCap)) stats.y*=(stats.x-2)/(stats.x-1);
-        stats.x=min(stats.x+1,float(p.nBgCap));
+        if (stats.x>=cap) stats.y*=max(stats.x-2.0f,0.0f)/max(stats.x-1.0f,1.0f);
+        stats.x=min(stats.x+1.0f,cap);
         bg+=(input.rgb-bg)/stats.x;
         stats.y+=dy*dot(input.rgb-bg,p3Y);
     }
     if (hit) {
         changed=true;
-        float4 streak(opticalSkirt(y,uv,gid,color,table,warp,aligned,input.rgb,p.cGuard),1.0f);
+        // A clipped background cannot supply reliable skirt chroma.
+        float3 hue=peak(bg)>=p.cGuard ? input.rgb :
+            opticalSkirt(y,uv,gid,color,table,warp,aligned,input.rgb,p.cGuard);
+        float4 streak(hue,1.0f);
         float z=p.beta*dy;
         if (t.a==0) { t=streak; meta.x=z; }
         else if (z>meta.x) { t=t*exp(meta.x-z)+streak; meta.x=z; }
@@ -233,11 +238,11 @@ kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [
     }
 }
 
-// Three consecutive observations share one read/write of full-precision
+// Up to six consecutive observations share one read/write of full-precision
 // state. Each still has its own warp, validity, Welford update and decay.
 kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(1)]],
     FRW trailSum [[texture(2)]], FRW trailMeta [[texture(3)]],
-    array<FRead,3> luma [[texture(4)]], array<FRead,3> chroma [[texture(7)]],
+    array<FRead,LR_VIDEO_BATCH_SIZE> luma [[texture(4)]], array<FRead,LR_VIDEO_BATCH_SIZE> chroma [[texture(10)]],
     constant LRLightTrailParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
     device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
     constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
@@ -301,7 +306,7 @@ kernel void longexp_motion_smooth_step(FRead frameIn [[texture(0)]], FRW meanTex
 }
 
 kernel void video_smooth_batch(FRW meanTex [[texture(0)]], FRW varMeta [[texture(1)]],
-    array<FRead,3> luma [[texture(4)]], array<FRead,3> chroma [[texture(7)]],
+    array<FRead,LR_VIDEO_BATCH_SIZE> luma [[texture(4)]], array<FRead,LR_VIDEO_BATCH_SIZE> chroma [[texture(10)]],
     constant LRMotionSmoothParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
     device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
     constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
@@ -375,46 +380,6 @@ kernel void longexp_bulb_accumulate_ds(FRead rawLin [[texture(0)]], FRead darkSm
     wValid.write(float4(n+1),gid);
 }
 
-// The stream is already demosaiced. Keep three independent signed DS pairs.
-kernel void bulb_video(FRead frame [[texture(0)]], FRW hi [[texture(1)]], FRW lo [[texture(2)]],
-    FRead dark [[texture(3)]], constant LRBulbParams& p [[buffer(0)]],
-    device const LRSparseDarkEntry* entries [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {
-    float4 sampleValue=frame.read(g);
-    float4 a=p.frameIndex ? hi.read(g) : float4(0);
-    float4 b=p.frameIndex ? lo.read(g) : float4(0);
-    if (sampleValue.a>0) {
-        float offset=readBilinearR32F(dark,(float2(g)+0.5f)/float2(float(p.width),float(p.height))*float2(64,48)-0.5f);
-        uint index=g.y*p.width+g.x;
-        uint begin=0,end=entries[0].linearIdx;
-        while(begin<end) {
-            uint mid=(begin+end)/2;
-            if(entries[mid+1].linearIdx<index) begin=mid+1;
-            else end=mid;
-        }
-        if(begin<entries[0].linearIdx && entries[begin+1].linearIdx==index) {
-            for(uint k=0;k<3;k++) {
-                float values[9]; int n=0;
-                for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++) {
-                    uint2 q=clampU2(int2(g)+int2(i,j),uint2(p.width,p.height));
-                    values[n++]=frame.read(q)[k];
-                }
-                sampleValue[k]=median9(values);
-            }
-        }
-        float3 x=max(sampleValue.rgb-offset*p.kappaDark,-p.kNegGuard*p.sigmaReadLin);
-        float y=dot(x,p3Y);
-        float mean=dot(a.rgb+b.rgb,p3Y)/max(a.w,1.0f);
-        float sigma=sqrt(p.sigmaReadLin*p.sigmaReadLin+p.shotNoiseA*max(mean,0.0f));
-        if (a.w<5 || p.kTempReject==0 || y-mean<=p.kTempReject*sigma) {
-            for (int i=0;i<3;i++) {
-                float2 sum=neumaierAdd(float2(a[i],b[i]),x[i]); a[i]=sum.x; b[i]=sum.y;
-            }
-            a.w+=1;
-        }
-    }
-    hi.write(a,g); lo.write(b,g);
-}
-
 struct ResolveParams {
     uint4 flags; // style, RAW, rotation, red site
     float4 gains;
@@ -440,7 +405,6 @@ inline float3 resolve(FRead a, FRead b, FRead c, FRead d, uint2 g, constant Reso
         return min(mix(base.rgb,streak,smoothstep(base.a,2.5f*base.a,dy)),float3(8.0f));
     }
     if (p.flags.x==1) return base.rgb;
-    if (!p.flags.y) return base.rgb+b.read(g).rgb;
     int2 q=int2(g), x(1,0), y(0,1);
     uint2 size(a.get_width(),a.get_height());
     bayer::Stencil tile = {
@@ -491,7 +455,20 @@ kernel void gyro_luma(FRead y [[texture(0)]], FWrite dst [[texture(1)]],
     dst.write(float4(f/(ten ? 4092.0f : 1020.0f)),g);
 }
 kernel void gyro_down(FRead src [[texture(0)]], FWrite dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
-    dst.write(float4(readBilinearR32F(src,float2(g)*2+0.5f)),g);
+    // Separable binomial, centered at 2g. Fuse the horizontal pass to
+    // avoid an intermediate texture. L1 already centers at sensor 2g+1.
+    constexpr float taps[5]={1.0f,4.0f,6.0f,4.0f,1.0f};
+    uint2 size(src.get_width(),src.get_height());
+    float sum=0.0f;
+    for (int j=0;j<5;++j) {
+        float row=0.0f;
+        for (int i=0;i<5;++i) {
+            uint2 at=clampU2(int2(g)*2+int2(i-2,j-2),size);
+            row+=taps[i]*src.read(at).r;
+        }
+        sum+=taps[j]*row;
+    }
+    dst.write(float4(sum*(1.0f/256.0f)),g);
 }
 
 // A single 8-SIMD-group solve per iteration. Pack 36 upper-triangle Hessian
@@ -504,15 +481,18 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
     float accum[46]={0};
     float2 level = float2(float(ref.get_width()),float(ref.get_height()));
     float2 dim = float2(float(params.x), float(params.y));
+    // The odd final height is ceil(3024/32). Use the true decimation
+    // factor and coordinate origin in both the warp and its Jacobian.
+    float stepPx=float(params.w);
     for (uint k=tid;k<4096;k+=256) {
         float2 xy=round((float2(float(k%64),float(k/64))+0.5f)*(level-4)/64.0f)+1;
-        float2 uv=(xy+0.5f)/level;
-        float2 q=(warpPoint(uv,rows,state,dim)+0.5f)*level/dim-0.5f;
+        float2 uv=(xy*stepPx+1.0f)/dim;
+        float2 q=(warpPoint(uv,rows,state,dim)-0.5f)/stepPx;
         if (!all(isfinite(q)) || any(q<1) || any(q>level-2)) continue;
         uint2 at=clamp(uint2(xy),uint2(1),uint2(level)-2u);
         float err=readBilinearR32F(cur,q)-ref.read(at).r;
-        float dx=(ref.read(at+uint2(1,0)).r-ref.read(at-uint2(1,0)).r)*level.x*0.25f;
-        float dy=(ref.read(at+uint2(0,1)).r-ref.read(at-uint2(0,1)).r)*level.y*0.25f;
+        float dx=(ref.read(at+uint2(1,0)).r-ref.read(at-uint2(1,0)).r)*dim.x*(0.25f/stepPx);
+        float dy=(ref.read(at+uint2(0,1)).r-ref.read(at-uint2(0,1)).r)*dim.y*(0.25f/stepPx);
         float2 u=uv*2-1;
         float r=dx*u.x+dy*u.y;
         float J[8]={dx,dy,dx*u.y,dy*u.x,dx*u.x+r,dy*u.y+r,-r*u.x,-r*u.y};
@@ -531,13 +511,22 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid!=0) return;
     for(int i=0;i<46;i++) for(int j=1;j<8;j++) scratch[i]+=scratch[j*46+i];
-    float3x3 identity(1.0f);
-    float error=scratch[44]/max(scratch[45],1.0f);
-    if (scratch[45]<128 || (params.z!=0 && error>state.error*1.001f)) {
-        state.correction=identity; state.error=1e10f; return;
+    // correction is a trial until this evaluation. Compare only within
+    // one level. A failed finer level keeps the coarser solution.
+    if (params.z==0u) {
+        state.best=state.correction;
+        state.error=1e10f;
     }
-    state.error=error;
-    if(params.z==3) return; // fourth evaluation verifies the last update
+    float error=scratch[44]/max(scratch[45],1.0f);
+    if (!(scratch[45]>=128.0f) || !isfinite(error) || !(error<=state.error*1.001f)) {
+        state.correction=state.best;
+        return;
+    }
+    if (error<=state.error) {
+        state.best=state.correction;
+        state.error=error;
+    }
+    if (params.z==3u) { state.correction=state.best; return; }
     float h[8][8], rhs[8], diag[8];
     int n=0;
     for(int i=0;i<8;i++) {
@@ -547,7 +536,10 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
             h[i][j]=v; h[j][i]=v;
         }
     }
-    float det=1;
+    // Test the unregularized pivots. Damping before the rank test
+    // disguises duplicate columns. Never form their product in FP32.
+    float logDet=0.0f, largest=0.0f;
+    for(int i=0;i<8;i++) largest=max(largest,h[i][i]);
     for(int i=0;i<8;i++) {
         for(int j=0;j<i;j++) {
             for(int k=0;k<j;k++) h[i][j]-=h[i][k]*h[j][k]*diag[k];
@@ -556,13 +548,18 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
         }
         float v=h[i][i];
         for(int k=0;k<i;k++) v-=h[i][k]*h[i][k]*diag[k];
-        det*=max(v,0.0f);
-        diag[i]=max(v,0.0f)+1e-3f;
+        if (!isfinite(v) || !(v>max(1e-6f,largest*1e-6f))) {
+            state.correction=state.best;
+            return;
+        }
+        logDet+=log(v);
+        diag[i]=v;
     }
-    if(det<1e-6f) { state.correction=identity; return; }
+    if (!isfinite(logDet) || !(logDet>=log(1e-6f))) { state.correction=state.best; return; }
     for(int i=7;i>=0;i--) {
         rhs[i]/=diag[i];
         for(int k=i+1;k<8;k++) rhs[i]-=h[k][i]*rhs[k];
+        if (!isfinite(rhs[i])) { state.correction=state.best; return; }
     }
     float3x3 inc(float3(1+rhs[4],rhs[3],rhs[6]),float3(rhs[2],1+rhs[5],rhs[7]),
                  float3(rhs[0],rhs[1],1-rhs[4]-rhs[5]));
@@ -570,10 +567,14 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
     float3x3 inv=transpose(float3x3(cross(inc[1],inc[2]),cross(inc[2],inc[0]),cross(inc[0],inc[1])));
     float3x3 update=state.correction*inv;
     float scale=determinant(update);
-    if (!(scale>1e-6f)) { state.correction=identity; return; }
+    if (!isfinite(scale) || !(scale>1e-6f)) { state.correction=state.best; return; }
     update=update*pow(scale,-1.0f/3.0f);
-    if(length(project(update[2])*dim*0.5f)>16.0f) {
-        state.correction=identity; state.drop=1; return;
+    if (!all(isfinite(update[0])) || !all(isfinite(update[1])) || !all(isfinite(update[2])) ||
+        !(abs(update[2].z)>1e-6f)) { state.correction=state.best; return; }
+    if (length(project(update[2])*dim*0.5f)>16.0f) {
+        state.correction=state.best;
+        if (params.z==0u) state.drop=1u;
+        return;
     }
     state.correction=update;
 }

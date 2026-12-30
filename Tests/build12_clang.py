@@ -1,0 +1,165 @@
+"""Run with python Tests/build12_clang.py [path-to-clang]. Host arithmetic, not an MSL compiler."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+metal = (ROOT/'Metal/LongExpShaders.metal').read_text(encoding='utf8')
+
+
+def section(start, end):
+    i = metal.index(start)
+    return metal[i:metal.index(end,i)]
+
+
+# Clang ext_vector_type has Metal-like swizzles but C++ constructor syntax.
+# Stub the pixel source with linear test data. Use the actual kernels for
+# every state update, including texture indexing, gating and decay.
+blend = section('inline float3 opticalSkirt', 'inline float median9')
+blend = re.sub(r'\[\[.*?\]\]', '', blend)
+blend = blend.replace('int2(g)', '__builtin_convertvector(g,int2)')
+blend = re.sub(r'int2\(([-\d]+),([-\d]+)\)', r'int2{\1,\2}', blend)
+for kind, name in [('float3','total'), ('float4','streak'), ('float4','t'), ('float2','meta')]:
+    blend = blend.replace(f'{kind} {name}(', f'{kind} {name}={kind}(')
+
+source = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include "Docs/Codex/SharedABI/LumenRawABI.h"
+using std::array;
+using std::max;
+using std::min;
+using std::abs;
+using std::exp;
+using std::log;
+using std::sqrt;
+using std::isfinite;
+using uint = unsigned;
+using float2 = float __attribute__((ext_vector_type(2)));
+using float3 = float __attribute__((ext_vector_type(3)));
+using float4 = float __attribute__((ext_vector_type(4)));
+using int2 = int __attribute__((ext_vector_type(2)));
+using uint2 = uint __attribute__((ext_vector_type(2)));
+float dot(float3 a,float3 b){return a.x*b.x+a.y*b.y+a.z*b.z;}
+float saturate(float x){return std::clamp(x,0.f,1.f);}
+uint2 clampU2(int2,uint2){return {0,0};}
+float2 make2(float a,float b){return {a,b};}
+float2 make2(float v){return (float2)v;}
+float4 make4(float3 a,float b){return {a.x,a.y,a.z,b};}
+float4 make4(float v){return (float4)v;}
+struct Tex {
+    float4 *p;
+    uint get_width(){return 1;}
+    uint get_height(){return 1;}
+    float4 read(uint2 g){return p[g.x];}
+    void write(float4 v,uint2 g){p[g.x]=v;}
+};
+using FRead=Tex;
+using FRW=Tex;
+struct WarpState {bool drop;};
+float4 videoPixel(Tex y,Tex,uint2 g,const LRLinearizeParams&,const float*,const WarpState& w,bool a){
+    return a&&w.drop ? (float4)0.f : y.read(g);
+}
+#define thread
+#define device
+#define kernel
+#define constant const
+#define float2(...) make2(__VA_ARGS__)
+#define float3(...) (float3)(__VA_ARGS__)
+#define float4(...) make4(__VA_ARGS__)
+#define uint2(a,b) uint2{a,b}
+""" + section('constant float3 p3Y', 'kernel void linearize_raw_bayer').replace(
+    'float3(0.2289746f,0.6917385f,0.0792869f)', '{0.2289746f,0.6917385f,0.0792869f}') + blend + r"""
+// A scalar ID represents each candidate matrix in the rollback logic.
+struct Fit { float correction,best,error; };
+struct Params { uint z; };
+void step(Fit &state,float *scratch,Params params) {
+""" + section('    // correction is a trial','    float3x3 inc(') + r"""
+    state.correction+=rhs[0];
+}
+int main() {
+    float scratch[46]={};
+    scratch[45]=256;
+    scratch[44]=256;
+    for (int i: {0,8,15,21,26,30,33,35}) scratch[i]=1.e10f;
+    scratch[36]=1.e10f;
+    Fit state={0,0,0};
+    step(state,scratch,{0});
+    assert(state.correction==1.f);
+    scratch[44]=128;
+    step(state,scratch,{1});
+    assert(state.correction==2.f);
+    scratch[44]=129;
+    step(state,scratch,{2});
+    assert(state.correction==1.f && state.error==.5f);
+    for (float bad:{0.f,-1.f,NAN,INFINITY,1.e-12f}) {
+        scratch[26]=bad;
+        state.correction=3.f;
+        step(state,scratch,{0});
+        assert(state.correction==3.f);
+    }
+    static float rows[6*3024*9]={};
+    for(uint mode=0;mode<4;mode++){
+        float4 fused[12]={},ref[12]={};
+        LRLightTrailParams a={};
+        a.nBgCap=mode==3 ? 1 : 1800;
+        a.tauBgAbs=.025f; a.kBg=3.5f; a.kDark=4.5f; a.kTrail=5.f; a.beta=12.f;
+        a.sigmaFloor=.004f; a.warmupFrames=15; a.tauTrailAbs=.04f;
+        a.decayGamma=(mode&1) ? .96f : 1.f; a.cGuard=.92f;
+        LRMotionSmoothParams b={};
+        b.tukeyC=4.685f; b.motionScale=1; b.readNoiseB=.000016f; b.huberK=1.345f;
+        b.warmupFrames=12; b.rejectRunLimit=60; b.estimator=mode>>1;
+        LRLinearizeParams color[6]={};
+        uint2 at={0,0};
+        for(uint start=0;start<93;){
+            uint n=start<90 ? 6 : (start==90 ? 2 : 1);
+            float4 v[6]={};
+            WarpState w[6]={};
+            array<Tex,6> tex{};
+            for(uint i=0;i<n;i++){
+                uint k=start+i;
+                float z=(k>=15 && k%7==0) ? .96f : .05f+.001f*(k%4);
+                v[i]={z,z*.7f,z*.9f,1};
+                tex[i]={&v[i]};
+                w[i].drop=k==26;
+                float4 frame=w[i].drop ? (float4)0.f : v[i];
+                a.frameIndex=k;
+                b.frameIndex=k;
+                longexp_light_trails_step({&frame},{ref},{ref+2},{ref+4},{ref+6},a,nullptr,at);
+                longexp_motion_smooth_step({&frame},{ref+8},{ref+10},nullptr,b,at);
+            }
+            a.frameIndex=start;
+            b.frameIndex=start;
+            uint2 batch={n,63};
+            video_trails_batch({fused},{fused+2},{fused+4},{fused+6},tex,tex,a,color,rows,w,batch,at);
+            video_smooth_batch({fused+8},{fused+10},tex,tex,b,color,rows,w,batch,at);
+            for(int j=0;j<12;j++) for(int c=0;c<4;c++) assert(abs(fused[j][c]-ref[j][c])<1e-6f);
+            start+=n;
+        }
+        assert(fused[8].w==92 && fused[4].w>0);
+    }
+}
+"""
+
+
+def run():
+    clang = sys.argv[1] if len(sys.argv)>1 else 'clang'
+    with tempfile.TemporaryDirectory() as work:
+        directory = Path(work)
+        cpp = directory/'shader.cpp'
+        cpp.write_text(source, encoding='utf8')
+        for name, inputs in [('abi',['-std=c11','Tests/ABI.c','Processing/CheckpointCRC.c']),
+                             ('shader',['-std=c++17',str(cpp)])]:
+            binary = directory/(name+'.exe')
+            subprocess.run([clang,'-I.','-Wall','-Wextra','-Werror','-fno-fast-math',
+                            *inputs,'-o',str(binary)],cwd=ROOT,check=True)
+            subprocess.run([str(binary)],check=True)
+            print('PASS strict Clang',name)
+
+
+if __name__ == '__main__':
+    run()

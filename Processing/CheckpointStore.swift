@@ -110,6 +110,13 @@ actor CheckpointStore {
         }
     }
 
+    private func syncDirectory(_ root: URL) throws {
+        let fd = open(root.path,O_RDONLY | O_DIRECTORY)
+        guard fd >= 0 else { throw CameraFailure("Cannot open checkpoint directory.") }
+        defer { close(fd) }
+        guard fsync(fd) == 0 else { throw CameraFailure("Checkpoint directory sync failed.") }
+    }
+
     func save(_ image: LongImage) throws {
         let root = try LongFiles.folder("InFlight")
         let index = manifest(root)?.index == 0 ? 1 : 0
@@ -143,6 +150,7 @@ actor CheckpointStore {
         guard fsync(fd) == 0, rename(pending.path,segment(root,index).path) == 0 else {
             throw CameraFailure("Checkpoint sync failed.")
         }
+        try syncDirectory(root)
         let plan = image.shot.plan
         let meta = Manifest(index: index, orientation: image.shot.orientation, ratio: plan.ratio.rawValue,
                             format: plan.format.rawValue, date: image.shot.date)
@@ -153,12 +161,15 @@ actor CheckpointStore {
         try file.synchronize()
         try file.close()
         guard rename(pending.path,url.path) == 0 else { throw CameraFailure("Checkpoint manifest failed.") }
+        try syncDirectory(root)
     }
 
     func recover() throws -> LongImage {
         let root = try LongFiles.folder("InFlight")
         let meta = manifest(root)
-        let order = [0,1].sorted {
+        // The manifest is the commit record. Only legacy or torn
+        // manifests need a best-effort timestamp fallback.
+        let order = meta.map { [$0.index,1-$0.index] } ?? [0,1].sorted {
             let a = try? segment(root,$0).resourceValues(forKeys: [.contentModificationDateKey])
             let b = try? segment(root,$1).resourceValues(forKeys: [.contentModificationDateKey])
             return (a?.contentModificationDate ?? .distantPast) > (b?.contentModificationDate ?? .distantPast)
