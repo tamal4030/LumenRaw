@@ -27,9 +27,21 @@ final class PreviewSurface: Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State(layer: nil, flags: OverlaySettings(),
                                                          magnifier: nil, region: .zero))
-    private let frames = OSAllocatedUnfairLock(initialState: UInt64(0))
-    func receivedFrame() { frames.withLock { $0 &+= 1 } }
-    var frameNumber: UInt64 { frames.withLock { $0 } }
+    struct Delivery: Sendable {
+        var count: UInt64 = 0
+        var width = 0
+        var height = 0
+    }
+    private let frames = OSAllocatedUnfairLock(initialState: Delivery())
+    func receivedFrame(width: Int, height: Int) {
+        frames.withLock {
+            $0.count &+= 1
+            $0.width = width
+            $0.height = height
+        }
+    }
+    var delivery: Delivery { frames.withLock { $0 } }
+    var frameNumber: UInt64 { delivery.count }
 
     private let bins = OSAllocatedUnfairLock(initialState: [UInt32]())
     // The main actor is the only writer. Assemble the immutable snapshot
@@ -112,7 +124,7 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
             guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
                   CVPixelBufferGetPixelFormatType(buffer) == StreamCode.full,
                   CVPixelBufferGetPlaneCount(buffer) == 2, slots.wait(timeout: .now()) == .success else { return }
-            surface.receivedFrame()
+            surface.receivedFrame(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
             let state = surface.snapshot()
             guard let layer = state.layer, let y = texture(buffer, 0, .r8Unorm), let uv = texture(buffer, 1, .rg8Unorm),
                   let luma = CVMetalTextureGetTexture(y), let chroma = CVMetalTextureGetTexture(uv),

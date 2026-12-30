@@ -22,7 +22,8 @@ final class ExposureControl: Sendable {
         var lastProgress = 0.0
         var stopped = 0.0
         var metrics = CaptureMetrics()
-        var queueDepth = 0
+        var firstGPUStart: Double?
+        var lastGPUEnd = 0.0
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     var exit: CaptureExit { state.withLock { $0.exit } }
@@ -67,6 +68,8 @@ final class ExposureControl: Sendable {
     func observedVideo(pts: Double, previous: Double) {
         state.withLock { s in
             if previous > 0 {
+                let gap = (pts-previous)*1000
+                s.metrics.minFrameGapMS = min(s.metrics.minFrameGapMS ?? gap, gap)
                 s.metrics.maxFrameGapMS = max(s.metrics.maxFrameGapMS, (pts-previous)*1000)
                 s.metrics.ptsSpanSeconds += pts-previous
             }
@@ -74,17 +77,23 @@ final class ExposureControl: Sendable {
             s.lastProgress = ProcessInfo.processInfo.systemUptime
         }
     }
-    func dequeued() { state.withLock { $0.queueDepth -= 1 } }
+    func dequeued() { state.withLock { $0.metrics.queuedFrames -= 1 } }
     func queued(spilled: Bool) {
         state.withLock {
-            $0.queueDepth += 1
-            $0.metrics.maxQueueFrames = max($0.queueDepth, $0.metrics.maxQueueFrames)
+            $0.metrics.queuedFrames += 1
+            $0.metrics.maxQueueFrames = max($0.metrics.queuedFrames, $0.metrics.maxQueueFrames)
             if spilled { $0.metrics.spilledFrames += 1 }
         }
     }
-    func gpuBatch(_ seconds: Double) {
-        guard seconds.isFinite, seconds >= 0 else { return }
+    func gpuBatch(start: Double, end: Double) {
+        guard start.isFinite, end.isFinite, start > 0, end >= start else { return }
+        let seconds = end - start
         state.withLock {
+            // Overlapping command buffers double-count time in the sum.
+            let first = min($0.firstGPUStart ?? start,start)
+            $0.firstGPUStart = first
+            $0.lastGPUEnd = max($0.lastGPUEnd,end)
+            $0.metrics.gpuSpanSeconds = $0.lastGPUEnd - first
             $0.metrics.gpuBatches += 1
             $0.metrics.gpuSeconds += seconds
             $0.metrics.maxBatchMS = max($0.metrics.maxBatchMS, 1000*seconds)
@@ -156,6 +165,7 @@ struct CaptureMetrics: Sendable, Codable {
     var fps = 0
     var settleMS = 0.0
     var deliveredFrames = 0
+    var minFrameGapMS: Double?
     var maxFrameGapMS = 0.0
     var ptsSpanSeconds = 0.0
     var lockedShutter: Double?
@@ -174,9 +184,11 @@ struct CaptureMetrics: Sendable, Codable {
     var measuredFrames = 0
     var dropReasons = [String:Int]()
     var maxQueueFrames = 0
+    var queuedFrames = 0
     var spilledFrames = 0
     var gpuBatches = 0
     var gpuSeconds = 0.0
+    var gpuSpanSeconds = 0.0
     var maxBatchMS = 0.0
     var dropped = 0
     var outOfBuffers = 0

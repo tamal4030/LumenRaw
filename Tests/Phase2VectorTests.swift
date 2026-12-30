@@ -67,6 +67,14 @@ enum Phase2VectorTests {
         options.style = .lowLightBulb
         precondition(options.raw && options.targetFPS == 1 && !options.useDark)
         let low = Reading(iso: 35, seconds: 0.03, offset: -6.52)
+        let auto = options.pacing(low,controls: Controls(),lens: .wide,minimumFPS: 1)
+        precondition(abs(auto.iso - 1.05*exp2(6.52)) < 0.00001 && auto.seconds == 1)
+        precondition(options.pacing(base,controls: Controls(),lens: .wide,minimumFPS: 1).iso == 35)
+        precondition(LongMath.validBracket([284855.815899041,284856.816010041,284857.81612725],expected: 3))
+        precondition(LongMath.validBracket([1,2.3,3.6],expected: 3))
+        for bad: [Double] in [[1,2],[1,2,2],[1,1.9,3],[1,2,4],[1,2,.nan]] {
+            precondition(!LongMath.validBracket(bad,expected: 3))
+        }
         options.tripod = true
         precondition(options.suggestsDark(low, controls: Controls(), elevated: false))
         precondition(!options.suggestsDark(base, controls: Controls(), elevated: false))
@@ -184,6 +192,13 @@ enum Phase2VectorTests {
         }
         let factor = try stats.scale(reference: [528,528,529,530],bits: 12,white: 4095,bayer: .bggr)
         precondition(factor.factor == 0.0625)
+        let padded: [UInt16] = [2112,14271,65535,14006,14005,65535]
+        let active = padded.withUnsafeBufferPointer {
+            SensorSamples(words: $0.baseAddress!,width: 2,height: 2,stride: 3)
+        }
+        precondition(active.fractionAbove(3501.5,scale: 0.25) == 0.5)
+        precondition(active.fractionAbove(3501.6,scale: 0.25) == 0.25)
+        precondition(active.fractionAbove(4095,scale: 0.25) == 0)
         let surface = 64*48*4
         var data = Data(count: surface+8)
         try LongCodec.validateDark(data)

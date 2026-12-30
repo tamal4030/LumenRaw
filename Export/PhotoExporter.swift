@@ -81,9 +81,6 @@ actor PhotoExporter: PhotoExporting {
         guard let device = MTLCreateSystemDefaultDevice(), let space = CGColorSpace(name: CGColorSpace.displayP3) else {
             throw CameraFailure("Display P3 unavailable.")
         }
-        let context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false,
-            .workingColorSpace: space, .workingFormat: CIFormat.RGBAh])
-        defer { context.clearCaches() }
         var gainMap: GainMap?
         var makerNotes: Any?
         let master: CGImage
@@ -138,11 +135,17 @@ actor PhotoExporter: PhotoExporting {
                 try RawDeveloper(device).develop(still) { linearP3 = $0 }
             }
         }
+        // The Bayer TIFF master goes directly to ImageIO. Other formats
+        // only need Core Image after the developer's scratch pool drains.
+        let context: CIContext? = !plan.high && plan.format == .tiff ? nil :
+            CIContext(mtlDevice: device, options: [.cacheIntermediates: false,
+                .workingColorSpace: space, .workingFormat: CIFormat.RGBAh])
+        defer { context?.clearCaches() }
         return try encode(shot,master: master,delivered: delivered,crop: crop,context: context,
                           metadata: still.photo.metadata,gainMap: gainMap,makerNotes: makerNotes,to: url)
     }
 
-    private func encode(_ shot: Shot, master: CGImage, delivered: PixelSize, crop: Crop, context: CIContext,
+    private func encode(_ shot: Shot, master: CGImage, delivered: PixelSize, crop: Crop, context: CIContext?,
                         metadata: [String:Any], gainMap: GainMap? = nil, makerNotes: Any? = nil,
                         long: LongImage? = nil, displayScale: Float = 1, to url: URL) throws -> PixelSize {
         let plan = shot.plan
@@ -193,7 +196,7 @@ actor PhotoExporter: PhotoExporting {
         }
         // Encode the 16-bit P3 master directly. Avoid materializing an
         // intermediate RGB10 CGImage and a second ImageIO conversion pool.
-        if !plan.high && plan.format == .heic {
+        if !plan.high && plan.format == .heic, let context {
             let accepted = autoreleasepool {
                 let image = CIImage(cgImage: master).settingProperties(options)
                 do {
@@ -227,7 +230,7 @@ actor PhotoExporter: PhotoExporting {
             bitmap = master
         } else {
             let image = CIImage(cgImage: master)
-            guard let converted = context.createCGImage(image, from: image.extent, format: format, colorSpace: space) else {
+            guard let converted = context?.createCGImage(image, from: image.extent, format: format, colorSpace: space) else {
                 throw CameraFailure("Cannot convert to \(plan.formatLabel).")
             }
             bitmap = converted
@@ -243,7 +246,8 @@ actor PhotoExporter: PhotoExporting {
         guard CGImageDestinationFinalize(writer) else { throw CameraFailure("Image encoding failed. Check available storage.") }
         if plan.usesISPGainMap { try verifyHDR(url, expected: gainMap) }
         let malformed = CameraFailure("The encoder did not preserve the requested \(plan.formatLabel) properties.")
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+        let uncached = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, uncached),
               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
               info[kCGImagePropertyPixelWidth as String] as? Int == crop.size.width,
               info[kCGImagePropertyPixelHeight as String] as? Int == crop.size.height else { throw malformed }

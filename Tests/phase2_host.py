@@ -118,7 +118,30 @@ def check_backlog():
     print('PASS simulated camera backlog, spill reuse, FIFO drain, stride and memory bounds')
 
 
+def check_video_edges():
+    # Compare clamp-to-edge before and after calculating the footprint.
+    # Include both chroma sitings, negative quarter texels, subpixel warps
+    # and the degenerate 1x1 UV plane used by the on-device flash test.
+    for width, height in [(1, 1), (2, 1), (5, 4), (2016, 1512), (4032, 3024)]:
+        def at(x, y):
+            x = min(width-1, max(x, 0))
+            y = min(height-1, max(y, 0))
+            return ((x*41+y*73) % 256)/255
+
+        def bilinear(x, y):
+            i, j = math.floor(x), math.floor(y)
+            u, v = x-i, y-j
+            return ((1-u)*at(i,j)+u*at(i+1,j))*(1-v) + ((1-u)*at(i,j+1)+u*at(i+1,j+1))*v
+
+        for x in [-0.25, 0, 0.25, 1.45, width-1.25, width-1, width-0.5]:
+            for y in [-0.25, 0, 0.75, height-1, height-0.75]:
+                clamped = bilinear(min(width-1,max(x,0)),min(height-1,max(y,0)))
+                assert abs(clamped-bilinear(x,y)) < 1e-12
+    print('PASS 420f chroma siting, edge replication and subpixel interpolation')
+
+
 def tests():
+    check_video_edges()
     check_backlog()
     check_long_bulb()
     video = vectors['video_10bit_unpack']

@@ -29,19 +29,26 @@ inline float3 cleanChroma(Mosaic raw, int2 p, constant Calibration& c,
     float spread=bayer::largestTap(abs(tile.cross2-tile.center));
     // At base ISO the read-noise estimate is at the old zero-weight
     // endpoint. Allow a modest correction even there, strongest on UW.
-    float base=c.geometry.z==0u ? 0.68f : 0.42f;
+    bool ultra=c.geometry.z==0u;
+    float base=ultra ? 0.86f : 0.42f;
     float weight=mix(base,1.0f,smoothstep(0.001875f,0.0042f,noise)) *
         (1.0f-smoothstep(4.0f*noise,12.0f*noise,spread)) *
         (1.0f-smoothstep(0.12f,0.4f,bayer::evidence(tile)));
     if (weight<=0.0f) return linear;
-    // A separable [1 4 6 4 1] window sums to 8 on each parity.
-    constexpr float kernelWeight[5]={1.0f,4.0f,6.0f,4.0f,1.0f};
+    // Phase-balanced binomials. Widen only the UW shadow chroma estimate.
+    // Each parity sums to 8 (5 taps) or 32 (7 taps) per axis.
+    bool wideKernel=ultra;
+    int radius=wideKernel ? 3 : 2;
+    constexpr float smallWeights[7]={0.0f,1.0f,4.0f,6.0f,4.0f,1.0f,0.0f};
+    constexpr float largeWeights[7]={1.0f,6.0f,15.0f,20.0f,15.0f,6.0f,1.0f};
     float4 sites(0);
-    for (int j=-2;j<=2;++j) for (int i=-2;i<=2;++i) {
+    for (int j=-radius;j<=radius;++j) for (int i=-radius;i<=radius;++i) {
         int2 q=p+int2(i,j);
-        sites[bayer::site(q)^c.geometry.z]+=sensorCode(raw,q,c)*kernelWeight[i+2]*kernelWeight[j+2];
+        float k=wideKernel ? largeWeights[i+3]*largeWeights[j+3] : smallWeights[i+3]*smallWeights[j+3];
+        sites[bayer::site(q)^c.geometry.z]+=sensorCode(raw,q,c)*k;
     }
-    float3 localP3=c.transform*(float3(sites.x,0.5f*(sites.y+sites.z),sites.w)*c.gains.xyz/64.0f);
+    float divisor=wideKernel ? 1024.0f : 64.0f;
+    float3 localP3=c.transform*(float3(sites.x,0.5f*(sites.y+sites.z),sites.w)*c.gains.xyz/divisor);
     float baseline=dot(c.transform*float3(1.0f),bayer::p3Luma);
     float bound=max(0.0001f,noise*baseline);
     // Near-neutral patches whose color is below the local read-noise
@@ -70,13 +77,24 @@ kernel void developBayer(Mosaic raw [[texture(0)]], texture2d<float, access::wri
     // Purple fringe on the dark side of a bright edge. Require both
     // red and blue excess, nearby sensor saturation and a steep gradient.
     // Preserve signed luminance, even for negative MHC lobes.
-    float neighbor = max(bayer::largestTap(tile.cross1),bayer::largestTap(tile.cross2));
-    float edge = smoothstep(0.75f*c.limits.x,c.limits.y,neighbor) *
-                 smoothstep(0.22f,0.55f,neighbor-tile.center);
+    float neighbor = max(bayer::largestTap(tile.corners),
+                         max(bayer::largestTap(tile.cross1),bayer::largestTap(tile.cross2)));
     float purple = min(linear.r,linear.b)-linear.g;
     float luma = dot(linear,bayer::p3Luma);
     float mask = smoothstep(0.015f,0.09f,purple/max(0.05f,luma));
-    linear = mix(linear,float3(luma),0.75f*mask*edge);
+    // The UW fringe can extend past the MHC footprint. Require a bright
+    // pair on the same ray so an isolated hot pixel cannot desaturate it.
+    if (mask>0.0f && c.geometry.z==0u && neighbor<c.limits.y) {
+        constexpr int2 rays[4]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
+        for (uint i=0u;i<4u;++i) {
+            float nearCode=sensorCode(raw,p+3*rays[i],c);
+            float farCode=sensorCode(raw,p+4*rays[i],c);
+            neighbor=max(neighbor,min(nearCode,farCode));
+        }
+    }
+    float edge = smoothstep(0.75f*c.limits.x,c.limits.y,neighbor) *
+                 smoothstep(0.22f,0.55f,neighbor-tile.center);
+    linear = mix(linear,float3(luma),0.88f*mask*edge);
     if (at.x % 15 == 0 && at.y % 15 == 0) {
         uint stride = (target.get_width()+14)/15;
         samples[(at.y/15)*stride+at.x/15] = float4(linear,1);

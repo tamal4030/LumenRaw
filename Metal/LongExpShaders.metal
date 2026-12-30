@@ -117,7 +117,16 @@ kernel void linearize_registered(FRead luma [[texture(0)]], FRead uv [[texture(1
 // The camera's 420f planes are UNORM, never FP32 filtered textures.
 // Read four normalized texels before scaling. P010 must unpack first.
 inline float3 videoCode(FRead plane, float2 q, uint ten) {
-    return ten ? codeAt(plane,q,ten) : readBilinearRGBA32F(plane,q).rgb*255.0f;
+    if (ten!=0u) return codeAt(plane,q,ten);
+    // Both 420f planes use at most two components. Clamp the footprint
+    // once, including negative chroma offsets and the final half texel.
+    uint2 last=uint2(plane.get_width(),plane.get_height())-1u;
+    float2 pos=clamp(q,float2(0.0f),float2(last));
+    uint2 lo=uint2(pos), hi=min(lo+1u,last);
+    float2 f=pos-float2(lo);
+    float2 top=mix(plane.read(lo).xy,plane.read(uint2(hi.x,lo.y)).xy,f.x);
+    float2 bottom=mix(plane.read(uint2(lo.x,hi.y)).xy,plane.read(hi).xy,f.x);
+    return float3(mix(top,bottom,f.y)*255.0f,0.0f);
 }
 inline float4 videoPixel(FRead y, FRead uv, uint2 g, constant LRLinearizeParams& p,
                          device const float* rows, device const WarpState& warp, bool aligned) {

@@ -245,16 +245,18 @@ def check_chroma(toe=0.0042):
         raw = [[0.018/wb[channel(x,y,red)] + rng.gauss(0,0.003*toe/0.0042)
                 for x in range(48)] for y in range(48)]
         def sensor(x,y):
-            return raw[y][x]
-        kernel = [1,4,6,4,1]
+            return raw[47-abs(47-abs(y))][47-abs(47-abs(x))]
+        kernel = [1,6,15,20,15,6,1] if red == 0 else [1,4,6,4,1]
+        radius = len(kernel)//2
+        assert sum(kernel[::2]) == sum(kernel[1::2])
         before = after = 0
-        for y in range(2,46):
-            for x in range(2,46):
+        for y in range(48):
+            for x in range(48):
                 sites = [0]*4
-                for j in range(-2,3):
-                    for i in range(-2,3):
+                for j in range(-radius,radius+1):
+                    for i in range(-radius,radius+1):
                         site = ((x+i)%2 + 2*((y+j)%2)) ^ red
-                        sites[site] += kernel[i+2]*kernel[j+2]*sensor(x+i,y+j)/64
+                        sites[site] += kernel[i+radius]*kernel[j+radius]*sensor(x+i,y+j)/sum(kernel[::2])**2
                 local = [sites[0]*wb[0],(sites[1]+sites[2])*wb[1]/2,sites[3]*wb[2]]
                 rgb = demosaic(sensor,x,y,red,wb)
                 p3 = [dot(row,rgb) for row in CCM]
@@ -264,7 +266,7 @@ def check_chroma(toe=0.0042):
                 d = [v-dot(delta,LUMA) for v in delta]
                 spread = max(abs(sensor(x+i,y+j)-sensor(x,y)) for i,j in [(2,0),(-2,0),(0,2),(0,-2)])
                 w = (1-smooth(4*toe,12*toe,spread))*(1-smooth(3*toe,9*toe,max(map(abs,d))))
-                base = 0.68 if red == 0 else 0.42
+                base = 0.86 if red == 0 else 0.42
                 w *= base+(1-base)*smooth(0.001875,0.0042,toe)
                 out = [a+w*b for a,b in zip(p3,d)]
                 assert abs(dot(out,LUMA)-dot(p3,LUMA)) < 1e-9

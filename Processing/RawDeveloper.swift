@@ -48,6 +48,10 @@ func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: MTLTextur
     let x = layout.dngGate.x + samples.prefixX, y = layout.dngGate.y + samples.prefixY
     log.notice("RAW activeDNG=\(x),\(y) sameOrigin=\(layout.sameOrigin) buffer=\(samples.prefix) DNG=\(reference)")
     let scale = try samples.scale(reference: reference, bits: profile.bits, white: profile.white, bayer: bayer)
+    let black = profile.black.max()
+    let safe = samples.fractionAbove(black + profile.safeClip*(profile.white-black),scale: scale.factor)
+    let clipped = samples.fractionAbove(black + profile.clip*(profile.white-black),scale: scale.factor)
+    log.notice("RAW active site fractions at safety knee=\(safe) physical clip=\(clipped)")
     log.notice("RAW scale=\(scale.factor) from \(scale.source) clip=\(profile.clip) " +
                "look=\(raw == nil ? "native" : shot.plan.look.rawValue)")
     let crop = shot.plan.ratio.crop(size)

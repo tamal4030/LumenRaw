@@ -67,7 +67,7 @@ workflows:
           [[ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" == com.lumenraw.app ]]
           [[ "$(plutil -extract MinimumOSVersion raw "$app/Info.plist")" == 27.0 ]]
           [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" == 2.0.2 ]]
-          [[ "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" == 10 ]]
+          [[ "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" == 11 ]]
           [[ "$(plutil -extract UIFileSharingEnabled raw "$app/Info.plist")" == true ]]
           [[ "$(plutil -extract LSSupportsOpeningDocumentsInPlace raw "$app/Info.plist")" == true ]]
           [[ ! -e "$app/Tools" && ! -e "$app/usb_test.ps1" ]]

@@ -63,6 +63,20 @@ uint64_t LRProcessFootprint(void) {
 // Objective-C exceptions from videoSettings must never cross a Swift frame.
 NSString *LRSetVideoOutput(AVCaptureVideoDataOutput *output, OSType code, BOOL discardLate) {
     @try {
+        // Only the viewfinder discards late frames. Let the ISP downscale
+        // that pool. Stream measurements and blends always use the full gate.
+        if (output.automaticallyConfiguresOutputBufferDimensions) {
+            output.automaticallyConfiguresOutputBufferDimensions = NO;
+        }
+        if (output.deliversPreviewSizedOutputBuffers != discardLate) {
+            @try {
+                output.deliversPreviewSizedOutputBuffers = discardLate;
+            } @catch (NSException *exception) {
+                if (!discardLate) { @throw; }
+                NSLog(@"Preview scaling unavailable, using full gate | %@", exception.reason);
+                output.deliversPreviewSizedOutputBuffers = NO;
+            }
+        }
         output.alwaysDiscardsLateVideoFrames = discardLate;
         output.videoSettings = @{
             (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(code),

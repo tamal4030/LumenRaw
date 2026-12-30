@@ -100,7 +100,12 @@ struct LongSettings: Sendable {
     func pacing(_ reading: Reading, controls: Controls, lens: RearLens, minimumFPS: Int,
                 thermalLimit: Int = 30) -> LongPace {
         let target = max(min(targetFPS,thermalLimit),minimumFPS)
-        let metered = reading.iso * reading.seconds
+        // A dark 30 fps preview can run out of shutter and gain before
+        // reaching the meter target. Carry that deficit into Auto Bulb.
+        // Leave settled AE, manually selected gain and video cadence alone.
+        let deficit = raw && controls.iso == nil && reading.seconds >= 0.03 && reading.offset < -0.5
+            ? min(-reading.offset,12) : 0
+        let metered = reading.iso * reading.seconds * exp2(deficit)
         let iso = metered / LongPace.exposure(target)
         let fps = !raw && style != .lowLightBulb && iso < lens.iso.lowerBound ? 30 : target
         let duration = LongPace.exposure(fps)
@@ -123,6 +128,12 @@ struct LongPace: Sendable {
 }
 
 enum LongMath {
+    // Timestamps are sensor times. Callback arrival can be batched.
+    static func validBracket(_ times: [Double], expected: Int) -> Bool {
+        guard expected > 1, times.count == expected, times.allSatisfy(\.isFinite) else { return false }
+        return zip(times,times.dropFirst()).allSatisfy { (0.98...1.5).contains($0.1 - $0.0) }
+    }
+
     static func displayScale(median: Float, frames: Int) -> Float {
         // Limit display exposure only when a single one-second frame
         // is already bright. For steady illumination the multiplier stays

@@ -9,6 +9,16 @@ struct SensorSamples {
     let prefix: [UInt16]
     let prefixX: Int
     let prefixY: Int
+    private let histogram: [Int]
+    private let count: Int
+
+    // The histogram excludes the optical margin and row padding. Use the
+    // highest site threshold for a conservative bound with unequal blacks.
+    func fractionAbove(_ level: Float, scale: Float) -> Double {
+        guard count > 0, level.isFinite, scale.isFinite, scale > 0 else { return 0 }
+        let first = Int(min(Float(histogram.count),max(0,level/scale)).rounded(.up))
+        return Double(histogram[first...].reduce(0,+)) / Double(count)
+    }
 
     /// Input pointers stay inside the pixel buffer lock. Never include the
     /// stride padding in the distribution or use a normalized texture read.
@@ -24,6 +34,8 @@ struct SensorSamples {
             }
         }
         usedBits = mask
+        self.histogram = histogram
+        self.count = width * height
         // Start at the first real gate code, even if a masked run crosses a row.
         var x = 0, y = 0
         while y < height && words[y * stride + x] == 0 {

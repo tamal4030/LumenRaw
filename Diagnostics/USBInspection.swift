@@ -21,6 +21,7 @@ struct USBImageMetrics: Encodable, Sendable {
     let gainMap: String?
     let whitePixels: Int
     let whiteFraction: Double
+    let brightFraction: Double
     let linearP3: LinearP3Stats?
 }
 
@@ -76,6 +77,7 @@ enum USBInspection {
             var bins = [Int](repeating: 0, count: 768)
             var gray = [Int](repeating: 0,count: 256)
             var white = 0
+            var bright = 0
             for i in 0..<n {
                 let offset = i * 4
                 let r = Int(pixels[offset]), g = Int(pixels[offset+1]), b = Int(pixels[offset+2])
@@ -84,6 +86,7 @@ enum USBInspection {
                 bins[256+g] += 1
                 bins[512+b] += 1
                 if min(r,g,b) >= 254 { white += 1 }
+                if min(r,g,b) >= 245 { bright += 1 }
             }
             let exif = tags[kCGImagePropertyExifDictionary as String] as? [String: Any]
             let modal = gray.max() ?? 0
@@ -99,7 +102,7 @@ enum USBInspection {
                 clippedChannels: [bins[255], bins[511], bins[767]],
                 modeCode: gray.firstIndex(of: modal) ?? 0, modeFraction: Double(modal)/Double(n),
                 gainMap: url.pathExtension == "heic" ? GainMap.read(source)?.label : nil, whitePixels: white,
-                whiteFraction: Double(white) / Double(n), linearP3: stats)
+                whiteFraction: Double(white) / Double(n), brightFraction: Double(bright) / Double(n), linearP3: stats)
             try write(metrics, to: folder.appending(path: "\(name).json"))
             return metrics
         }

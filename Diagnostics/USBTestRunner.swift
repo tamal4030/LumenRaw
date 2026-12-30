@@ -20,6 +20,11 @@ private struct USBStep: Encodable {
     var seconds = 0.0
     var peakFootprintMB = 0.0
     var idleFootprintMB: Double?
+    var postExportMB: Double?
+    var idlePreviewFrames: UInt64?
+    var idlePreviewWidth: Int?
+    var idlePreviewHeight: Int?
+    var idleSettleMS: Double?
     var peakFootprintMiB = 0.0
     var minAvailableMiB = 0.0
     var worstThermalLevel = 0
@@ -138,8 +143,8 @@ actor USBTestRunner {
             guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
                 throw CameraFailure("Camera access denied.")
             }
-            try await engine.start(.wide, controls: Controls(), surface: surface)
             if mode != .smoke {
+                try await engine.start(.wide, controls: Controls(), surface: surface)
                 await engine.stop()
                 try await probes()
             }
@@ -182,16 +187,30 @@ actor USBTestRunner {
         do { try await action() }
         catch { current.errors.append(error.localizedDescription) }
         if ["wide_flat","ultra_natural","trails","smooth","bulb_auto","bulb_iso35","pro_recovery"].contains(name) {
+            current.postExportMB = Double(LRProcessFootprint()) / 1_000_000
+            let idleStart = ProcessInfo.processInfo.systemUptime
             await engine.flushPreview()
+            let initial = surface.frameNumber
             // Let completed command handlers and ImageIO release their last references.
             for attempt in 0..<20 {
                 try await Task.sleep(for: .milliseconds(50))
-                if LRProcessFootprint() < 275_000_000 { break }
+                if surface.frameNumber > initial && LRProcessFootprint() < 275_000_000 { break }
                 if attempt == 1 || attempt == 8 { LRReleaseExportMemory() }
             }
             let idle = Double(LRProcessFootprint()) / 1_000_000
+            let preview = surface.delivery
+            current.idleSettleMS = (ProcessInfo.processInfo.systemUptime - idleStart)*1000
+            current.idlePreviewFrames = preview.count &- initial
+            current.idlePreviewWidth = preview.width
+            current.idlePreviewHeight = preview.height
+            if preview.count == initial || preview.width == 0 || preview.height == 0 {
+                current.errors.append("No fresh viewfinder buffer at the idle checkpoint.")
+            } else if preview.width >= 4032 && preview.height >= 3024 {
+                current.warnings.append("Viewfinder still receiving full-size buffers at idle.")
+            }
             current.idleFootprintMB = idle
             LogStore.shared.notice("USB \(name) idle footprint=\(idle) MB")
+            if idle <= 0 { current.errors.append("Missing process footprint.") }
             if idle >= 300 { current.errors.append("Idle footprint remains at or above 300 MB.") }
         }
         monitor.cancel()
@@ -355,7 +374,13 @@ actor USBTestRunner {
         current.frames = 1
         let latency = await engine.lastStillSettleMS
         current.settleMS = latency
-        current.dng = try autoreleasepool { try USBInspection.dng(still) }
+        // All four Wide exports share one immutable shutter release. Reuse
+        // its tag values without serializing another DNG for each sidecar.
+        if let source, source.photo === original.photo, let tags = report.steps.first(where: { $0.name == "wide_raw" })?.dng {
+            current.dng = tags
+        } else {
+            current.dng = try autoreleasepool { try USBInspection.dng(still) }
+        }
         let url = images.appending(path: "\(current.name).\(format.rawValue.lowercased())")
         _ = try await exporter.writeStill(still, to: url)
         let stats = await exporter.linearP3
@@ -373,6 +398,9 @@ actor USBTestRunner {
             current.errors.append("Unexpected depth, orientation, gate or EXIF in \(image.file).")
         }
         if image.whiteFraction > 0.05 { current.warnings.append("More than 5% near-white pixels in \(image.file).") }
+        if image.brightFraction > 0.05 && image.whiteFraction <= 0.05 {
+            current.warnings.append("Over 5% at RGB 245 or brighter. Check for lost highlight texture below the white cutoff.")
+        }
         if image.modeFraction > 0.20 {
             current.warnings.append("Over 20% of the preview at code \(image.modeCode). Check saturation or a uniform scene.")
         }
@@ -410,26 +438,33 @@ actor USBTestRunner {
                 current.errors.append("Expected three one-second 14-bit Wide Bayer frames.")
             }
             let times = metrics.rawTimestamps
-            if times.count != 3 || zip(times,times.dropFirst()).contains(where: { $0.1 <= $0.0 }) {
-                current.warnings.append("RAW photo timestamps cannot establish bracket cadence.")
+            if !LongMath.validBracket(times, expected: image.frames) {
+                current.errors.append("Missing or irregular one-second RAW bracket timestamps.")
             }
             let target = iso ?? metrics.requestedISO ?? 0
             if metrics.frameISO.count != 3 || !metrics.frameISO.allSatisfy({ LongSettings.matchesISO($0,target: target) }) {
                 current.errors.append("RAW EXIF does not confirm the requested ISO.")
             }
         } else {
-            if metrics.format == "420f" && metrics.gpuBatches != 30 {
-                current.errors.append("Expected thirty completed three-frame GPU batches.")
+            if metrics.format == "420f" {
+                if metrics.gpuBatches != 30 || metrics.queuedFrames != 0 || metrics.gpuSeconds <= 0 {
+                    current.errors.append("Expected thirty timed GPU batches and a fully drained video queue.")
+                }
+                if metrics.spilledFrames > 0 {
+                    current.warnings.append("Temporary video staging used for \(metrics.spilledFrames) frames. Check sustained throughput.")
+                }
             }
             if metrics.fps != 30 || image.frames != 90 || metrics.deliveredFrames != 90 ||
-                metrics.dropped != 0 || metrics.maxFrameGapMS > 50 ||
+                metrics.dropped != 0 || metrics.maxFrameGapMS > 50 || (metrics.minFrameGapMS ?? 0) < 1000.0/60 ||
                 abs(metrics.ptsSpanSeconds-89.0/30) > 0.025 {
                 current.errors.append("Expected 90 consecutive frames at 30 fps with no drops.")
             }
             if metrics.measuredFrames != image.frames || abs(metrics.measuredSeconds-image.effective) > 0.00001 {
                 current.errors.append("Accepted frame count and integrated time disagree.")
             }
-            if metrics.lockSamples == 0 || metrics.maxShutterDriftMS > 0.5 || metrics.maxISODrift > 1 ||
+            let requestedGain = metrics.requestedISO ?? 0
+            if metrics.lockSamples < 30 || metrics.maxShutterDriftMS > 0.5 || metrics.maxISODrift > 1 ||
+                requestedGain <= 0 || abs((metrics.measuredISO ?? 0) - requestedGain) > max(1,0.01*requestedGain) ||
                 abs((metrics.lockedShutter ?? 0)-LongPace.exposure(30)) > 0.0005 {
                 current.errors.append("Video exposure differs from the 30 fps shutter contract.")
             }
@@ -446,6 +481,9 @@ actor USBTestRunner {
         try await exporter.writeLong(image, to: url)
         try inspect(url, stats)
         guard let exported = current.image else { throw CameraFailure("Missing long exposure metrics.") }
+        if let excess = metrics.meterExcessEV, excess >= 1 {
+            current.warnings.append("Capture exceeded the meter by \(String(format: "%.2f",excess)) EV. Use a darker scene or physical ND.")
+        }
         if !image.validExposure(exported.exposureSeconds ?? 0) ||
             abs((exported.iso ?? 0) - image.shot.reading.iso) > 1 {
             current.errors.append("Long exposure metadata differs from the captured frames.")

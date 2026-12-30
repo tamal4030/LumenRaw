@@ -242,8 +242,6 @@ actor CameraEngine: StillCapturing {
         if device.activeFormat !== format { device.activeFormat = format }
         still.maxPhotoQualityPrioritization = .quality
         still.maxPhotoDimensions = maximum
-        video.automaticallyConfiguresOutputBufferDimensions = false
-        video.deliversPreviewSizedOutputBuffers = false
         if LRSetVideoOutput(video,StreamCode.full,true) != nil { throw CameraFailure("Preview unavailable.") }
         video.setSampleBufferDelegate(preview, queue: frames)
         // Keep both data paths in sensor order. Presentation and EXIF handle rotation.
@@ -782,10 +780,12 @@ extension CameraEngine {
         if excess >= 1 && !options.calibration {
             LogStore.shared.warning("LONG EXP exceeds meter by \(excess) EV at the selected cadence.")
         }
-        try manualLock(d,pace,plan.lens,bracket: options.raw)
         await detach(video)
         preview?.flush()
         if !options.raw { try videoCode(video,code,live: true) }
+        // Changing the video pool can reconfigure the connection. Lock
+        // only after the capture-size stream has been selected.
+        try manualLock(d,pace,plan.lens,bracket: options.raw)
         let latency = try await settle(raw: options.raw, control: control)
         control.configure(code: code, latency: latency, fps: pace.fps)
         guard control.exit == .running else { return nil }

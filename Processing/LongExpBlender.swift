@@ -680,7 +680,7 @@ final class MetalComputeEngine: @unchecked Sendable {
                 if checkpoint { snapshotFree.signal() }
                 return
             }
-            control.gpuBatch(command.gpuEndTime - command.gpuStartTime)
+            control.gpuBatch(start: command.gpuStartTime,end: command.gpuEndTime)
             for (index,sample) in observations.enumerated() {
                 if sample.aligned && slot.warp.contents().load(fromByteOffset: index*64+52, as: UInt32.self) != 0 {
                     control.drop("Registration rejected")
