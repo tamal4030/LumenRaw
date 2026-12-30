@@ -280,7 +280,10 @@ def verify_highlights():
     root = Path(__file__).resolve().parents[1]/'Metal'
     for name in ('Demosaic.metal', 'LongExpShaders.metal'):
         source = (root/name).read_text(encoding='utf-8')
-        assert 'bayer::mhc(' in source and 'bayer::recover(' in source and '.sample(' not in source
+        assert 'bayer::mhc(' not in source and 'bayer::recover(' not in source and '.sample(' not in source
+    assert 'demosaicBayer' in (root/'Demosaic.metal').read_text()
+    assert 'hdrPair' in (root/'LongExpShaders.metal').read_text()
+    print("Historical Build 12 reference vectors follow")
     check_detail()
     check_highlights()
     check_shadows()

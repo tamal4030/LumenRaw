@@ -14,6 +14,7 @@ struct BayerCalibration {
     let redSite: Int
     let bits: Int
     let metadata: String
+    var optics = OpticalParams()
 
     static let tags = [
         256: "width", 257: "height", 258: "BitsPerSample", 259: "compression",
@@ -22,7 +23,7 @@ struct BayerCalibration {
         50721: "ColorMatrix1", 50722: "ColorMatrix2", 50723: "CameraCalibration1",
         50724: "CameraCalibration2", 50727: "AnalogBalance", 50728: "AsShotNeutral",
         50730: "BaselineExposure", 50778: "Illuminant1", 50779: "Illuminant2",
-        50829: "ActiveArea", 50964: "ForwardMatrix1", 50965: "ForwardMatrix2"
+        50829: "ActiveArea", 50964: "ForwardMatrix1", 50965: "ForwardMatrix2", 51041: "NoiseProfile"
     ]
 
     init(dng: NativeDNG, bayer: Bayer, kelvin: Double, layout: SensorLayout) throws {
@@ -34,6 +35,7 @@ struct BayerCalibration {
             values[50724] = []
         }
         try self.init(values, bayer: bayer, kelvin: kelvin, layout: layout)
+        try optics.parse(dng.opcodeBytes(51022))
     }
 
     init(_ tags: [Int: [Double]], bayer: Bayer, kelvin: Double, layout: SensorLayout? = nil) throws {
@@ -77,7 +79,15 @@ struct BayerCalibration {
 
         func temperature(_ id: Int) -> Double? {
             switch tag(id).first {
-            case 17: 2856
+            case 1, 4, 9: 5500
+            case 2, 14: 4150
+            case 3, 17: 2856
+            case 10: 6500
+            case 11: 7500
+            case 12: 6400
+            case 13: 5000
+            case 15: 3450
+            case 24: 3200
             case 18: 4874
             case 19: 6774
             case 20: 5503
@@ -106,6 +116,26 @@ struct BayerCalibration {
         let balance = tag(50727).map { Float($0) }
         guard balance.isEmpty || (balance.count == 3 && balance.allSatisfy { $0 > 0 }) else { throw invalid }
         let ab = balance.isEmpty ? SIMD3<Float>(repeating: 1) : SIMD3(balance[0], balance[1], balance[2])
+        // DNG section 6. Interpolate CC and CM separately at each iterate.
+        // Start at D50 and use the external temperature only on failure.
+        if let a = temperature(50778), let b = temperature(50779), a != b,
+           let first = try matrix(50721), let second = try matrix(50722) {
+            let fallback = mix
+            let left = try matrix(50723) ?? matrix_identity_float3x3
+            let right = try matrix(50724) ?? matrix_identity_float3x3
+            var m = 1_000_000.0/5003
+            for pass in 0..<30 {
+                mix = Float(((m-1e6/a)/(1e6/b-1e6/a)).bounded(0...1))
+                let cc = left*(1-mix) + right*mix
+                let cm = first*(1-mix) + second*mix
+                let system = simd_float3x3(diagonal: ab) * cc * cm
+                guard abs(system.determinant) > 1e-7,
+                      let next = Self.mired(system.inverse * n) else { mix = fallback; break }
+                if abs(next-m) < 0.001 { break }
+                m = next
+                if pass == 29 { mix = fallback }
+            }
+        }
         let calibration = try pair(50723) ?? matrix_identity_float3x3
         let individual = simd_float3x3(diagonal: ab) * calibration
         guard abs(individual.determinant) > 1e-7 else { throw invalid }
@@ -144,8 +174,16 @@ struct BayerCalibration {
         let mapping = p3 * adapt * toXYZ
         let check = mapping * unit
         guard simd_length(check - unit) < 0.002 else { throw invalid }
-        transform = mapping * Float(exp2(baseline))
+        transform = mapping * (Float(exp2(baseline)) / n.max())
         metadata = Self.describe(tags) + " path=\(path) mix=\(mix) WB=\(gains) redSite=\(red)"
+        let noise = tag(51041)
+        if noise.count == 2 || noise.count == 6 {
+            let i = noise.count == 6 ? 2 : 0
+            if (0...1).contains(noise[i]), (0...1).contains(noise[i+1]) {
+                optics.noise.x = Float(noise[i])
+                optics.noise.y = Float(noise[i+1])
+            }
+        }
     }
 
     static func describe(_ tags: [Int: [Double]]) -> String {
@@ -159,17 +197,55 @@ struct BayerCalibration {
     }
 }
 
-/// CPU reference for a flat Bayer patch. Keep the transfer-independent shoulder
-/// in sync with Demosaic.metal. Input is black-subtracted sensor RGB, before WB.
+// Robertson isotemperature lines in CIE 1960 UCS. Distances are signed
+// perpendicular distances, interpolated in reciprocal megakelvin.
 extension BayerCalibration {
-    func constants(crop: Crop, scale: Float, look: ZeroProcessLook, iso: Double = 100) -> Calibration {
-        Calibration(black: black, reciprocalRange: SIMD4<Float>(repeating: 1) / (SIMD4(repeating: white) - black),
-                    gains: SIMD4(gains, scale), transform: transform,
-                    geometry: SIMD4(UInt32(crop.x), UInt32(crop.y), UInt32(redSite), look == .natural ? 1 : 0),
-                    limits: SIMD4(safeClip, clip, 2.5 * Self.readNoise(iso), white == 4095 ? clip : 1))
+    static func mired(_ xyz: SIMD3<Float>) -> Double? {
+        let q = SIMD3<Double>(xyz)
+        let d = q.x + 15*q.y + 3*q.z
+        guard d.isFinite, d > 0 else { return nil }
+        let u = 4*q.x/d, v = 6*q.y/d
+        let locus: [(Double,Double,Double,Double)] = [
+            (0,0.18006,0.26352,-0.24341),(10,0.18066,0.26589,-0.25479),
+            (20,0.18133,0.26846,-0.26876),(30,0.18208,0.27119,-0.28539),
+            (40,0.18293,0.27407,-0.30470),(50,0.18388,0.27709,-0.32675),
+            (60,0.18494,0.28021,-0.35156),(70,0.18611,0.28342,-0.37915),
+            (80,0.18740,0.28668,-0.40955),(90,0.18880,0.28997,-0.44278),
+            (100,0.19032,0.29326,-0.47888),(125,0.19462,0.30141,-0.58204),
+            (150,0.19962,0.30921,-0.70471),(175,0.20525,0.31647,-0.84901),
+            (200,0.21142,0.32312,-1.0182),(225,0.21807,0.32909,-1.2168),
+            (250,0.22511,0.33439,-1.4512),(275,0.23247,0.33904,-1.7298),
+            (300,0.24010,0.34308,-2.0637),(325,0.24792,0.34655,-2.4681),
+            (350,0.25591,0.34951,-2.9641),(375,0.26400,0.35200,-3.5814),
+            (400,0.27218,0.35407,-4.3633),(425,0.28039,0.35577,-5.3762),
+            (450,0.28863,0.35714,-6.7262),(475,0.29685,0.35823,-8.5955),
+            (500,0.30505,0.35907,-11.324),(525,0.31320,0.35968,-15.628),
+            (550,0.32129,0.36011,-23.325),(575,0.32931,0.36038,-40.770),
+            (600,0.33724,0.36051,-116.45)
+        ]
+        var last = 0.0, previous = 0.0
+        for (m,x,y,t) in locus {
+            let dist = (v-y-t*(u-x))/hypot(1,t)
+            if dist <= 0 { return m == 0 ? 0 : previous + (m-previous)*last/(last-dist) }
+            previous = m
+            last = dist
+        }
+        return 600
     }
 
-    // Conservative fallback until a measured read-noise intercept is available.
+    func constants(crop: Crop, scale: Float, look: ZeroProcessLook, iso: Double = 100) -> Calibration {
+        var o = optics
+        let rn = Self.readNoise(iso)
+        if o.noise.x <= 0 { o.noise.x = rn*0.1 }
+        if o.noise.y <= 0 { o.noise.y = rn*rn }
+        o.noise.z = Self.smooth(0,1,Float(log2(max(1,iso)/400)))
+        o.tangent.w = 1 - 0.5*Self.smooth(0,3,Float(log2(max(1,iso)/200)))
+        return Calibration(black: black, reciprocalRange: SIMD4<Float>(repeating: 1) / (SIMD4(repeating: white) - black),
+            gains: SIMD4(gains, scale), transform: transform,
+            geometry: SIMD4(UInt32(crop.x),UInt32(crop.y),UInt32(redSite),look.index),
+            limits: SIMD4(safeClip,clip,2.5*rn,white == 4095 ? clip : 1), optics: o)
+    }
+
     static func readNoise(_ iso: Double) -> Float {
         Float(min(0.012, 0.00075 * sqrt(max(1, iso / 100))))
     }
@@ -178,46 +254,70 @@ extension BayerCalibration {
         let t = min(1, max(0, (x-a)/(b-a)))
         return t*t*(3-2*t)
     }
+}
 
-    static func shoulder(_ y: Float, knee: Float) -> Float {
-        guard y > knee else { return y }
-        let room: Float = 1 - knee
-        let x = min(y, 2.20) - knee
-        return knee + room*x/(room + (1-room/(2.20-knee))*x)
-    }
+// Nine float4 lanes, identical to Metal. Coordinates are relative to the
+// already isolated active gate, never to the masked Ultra Wide margins.
+struct OpticalParams {
+    var k0 = SIMD4<Float>.zero, k1 = SIMD4<Float>.zero
+    var k2 = SIMD4<Float>.zero, k3 = SIMD4<Float>.zero
+    var warp = SIMD4<Float>.zero, tangent = SIMD4<Float>.zero
+    var radial = SIMD4<Float>.zero, vignette = SIMD4<Float>.zero
+    var noise = SIMD4<Float>.zero
 
-    static func naturalY(_ y: Float, toe: Float) -> Float {
-        let gain: Float = 0.64 + 0.36*smooth(0, min(0.015,max(0.010,4*toe)), y)
-            + 0.32*smooth(0.015,0.06,y)*(1-smooth(0.28,0.65,y))
-        if y <= 0.65 { return y*gain }
-        return shoulder(y, knee: 0.65)
-    }
-
-    func renderPatch(_ raw: SIMD3<Float>, look: ZeroProcessLook = .flat) -> SIMD3<Float> {
-        let rgb = transform * (raw * gains)
-        let light = simd_dot(rgb, SIMD3(0.2289746,0.6917385,0.0792869))
-        let sensor = Self.smooth(0.76*safeClip,0.99*safeClip,raw.max())
-        var keep = (1-0.99*sensor)*(1-Self.smooth(safeClip,clip,raw.max()))
-        keep *= 1-Self.smooth(0.54,0.91,light)
-        keep *= 1-Self.smooth(0.82,1.32,rgb.max())
-        let neutral = SIMD3(repeating: light)
-        let linear = (neutral+(rgb-neutral)*keep) / (white == 4095 ? clip : 1)
-        let y = simd_dot(linear, SIMD3(0.2289746,0.6917385,0.0792869))
-        guard y > 0 else { return .zero }
-        let natural = look == .natural
-        let mapped = natural ? Self.naturalY(y, toe: 2.5*Self.readNoise(100)) : Self.shoulder(y, knee: 0.78)
-        if mapped >= 1 { return SIMD3(repeating: 1) }
-        let saturation = (linear.max()-linear.min()) / max(linear.max(),1e-7)
-        let vibrance: Float = natural ? 1 + 0.22*max(0,1-saturation) : 1
-        let fade = Self.smooth(0,0.015,y)*(1-Self.smooth(0.56,0.93,y))
-        let chroma = (linear-SIMD3(repeating: y)) * (fade*vibrance*mapped/y)
-        let extent = max(chroma.max()/(1-mapped),-chroma.min()/mapped)
-        let scale: Float = extent > 0.8 ? (1-0.04/(extent-0.6))/extent : 1
-        return SIMD3(repeating: mapped) + chroma*scale
+    mutating func parse(_ data: Data) throws {
+        guard !data.isEmpty else { return }
+        let error = CameraFailure("Invalid or unsupported DNG lens correction.")
+        var pos = 0
+        func word() throws -> Int {
+            guard pos <= data.count-4 else { throw error }
+            defer { pos += 4 }
+            return Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: pos,as: UInt32.self).bigEndian })
+        }
+        func real() throws -> Float {
+            guard pos <= data.count-8 else { throw error }
+            defer { pos += 8 }
+            let bits = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: pos,as: UInt64.self).bigEndian }
+            let v = Float(Double(bitPattern: bits))
+            guard abs(v) <= 10000 else { throw error }
+            return v
+        }
+        func four() throws -> SIMD4<Float> { try SIMD4(real(),real(),real(),real()) }
+        let count = try word()
+        guard count <= 1024 else { throw error }
+        for _ in 0..<count {
+            let id = try word()
+            _ = try word() // Apple's id 14 carries version 1.3
+            let flags = try word(), bytes = try word()
+            guard bytes <= data.count-pos else { throw error }
+            switch id {
+            case 14:
+                guard bytes == 176, tangent.z == 0, vignette.w == 0, try word() == 1 else { throw error }
+                k0 = try four()
+                k1 = try four()
+                k2 = try four()
+                k3 = try SIMD4(real(),real(),real(),0)
+                tangent = try SIMD4(real(),real(),1,1)
+                let limits = try four()
+                warp = SIMD4(limits.z,limits.w,limits.x,limits.y)
+                let reciprocal = try word()
+                guard reciprocal <= 1, warp.z >= 0, warp.z <= warp.w, warp.w <= 1,
+                      (0...1).contains(warp.x), (0...1).contains(warp.y) else { throw error }
+                k3.w = Float(reciprocal)
+            case 3:
+                guard bytes == 56, vignette.w == 0 else { throw error }
+                radial = try four()
+                vignette = try SIMD4(real(),real(),real(),1)
+                guard (0...1).contains(vignette.y), (0...1).contains(vignette.z) else { throw error }
+            default:
+                guard flags & 1 != 0 else { throw error }
+                pos += bytes
+            }
+        }
+        guard pos == data.count else { throw error }
     }
 }
 
-/// Keep field order and 16-byte alignment in sync with Demosaic.metal.
 struct Calibration {
     let black: SIMD4<Float>
     let reciprocalRange: SIMD4<Float>
@@ -225,4 +325,5 @@ struct Calibration {
     let transform: simd_float3x3
     let geometry: SIMD4<UInt32>
     let limits: SIMD4<Float>
+    var optics = OpticalParams()
 }

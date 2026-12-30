@@ -411,7 +411,7 @@ private struct CameraDrawer: View {
                         Spacer(minLength: 8)
                         Picker("Look", selection: $model.plan.look) {
                             ForEach(ZeroProcessLook.allCases, id: \.self) { look in Text(look.rawValue).tag(look) }
-                        }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 184)
+                        }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 184)
                             .disabled(!model.plan.rendersBayer)
                     }
                     HStack(spacing: 0) {
@@ -435,10 +435,13 @@ private struct CameraDrawer: View {
                     }
                 }
                 HStack(spacing: 0) {
-                    Text("Zebras")
+                    Text("RAW zebras")
                     InfoButton(.zebras)
                     Spacer()
+                    Button("RAW ETTR") { model.ettr() }
+                        .disabled(model.longMode || model.plan.high || model.locked)
                     Toggle("Zebras", isOn: $model.zebras).labelsHidden()
+                        .disabled(model.longMode || model.plan.high)
                 }
                 HStack(spacing: 0) {
                     Text("Focus peaking")
@@ -453,8 +456,10 @@ private struct CameraDrawer: View {
                     InfoButton(.histogram)
                     Spacer()
                     Picker("Histogram", selection: $model.scope) {
-                        ForEach(ScopeMode.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
-                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 170)
+                        ForEach(ScopeMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode).disabled(mode.sensor && (model.longMode || model.plan.high))
+                        }
+                    }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 170)
                 }
                 Toggle(isOn: $model.geotag) {
                     HStack {

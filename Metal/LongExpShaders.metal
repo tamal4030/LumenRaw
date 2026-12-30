@@ -381,7 +381,7 @@ kernel void longexp_bulb_accumulate_ds(FRead rawLin [[texture(0)]], FRead darkSm
 }
 
 struct ResolveParams {
-    uint4 flags; // style, RAW, rotation, red site
+    uint4 flags; // style, display look, rotation, red site
     float4 gains;
     float3x3 matrix;
     float4 limits;
@@ -390,10 +390,6 @@ static_assert(sizeof(ResolveParams)==96, "ResolveParams stride");
 static_assert(__builtin_offsetof(ResolveParams, matrix)==32, "ResolveParams matrix");
 static_assert(__builtin_offsetof(ResolveParams, limits)==80, "ResolveParams limits");
 
-inline float mosaic(FRead hi, FRead lo, int2 q, uint2 dim) {
-    uint2 p=bayer::reflectSite(q,int2(dim)-1);
-    return hi.read(p).x+lo.read(p).x;
-}
 inline float3 resolve(FRead a, FRead b, FRead c, FRead d, uint2 g, constant ResolveParams& p) {
     float4 base=a.read(g);
     if (p.flags.x==0) {
@@ -405,20 +401,15 @@ inline float3 resolve(FRead a, FRead b, FRead c, FRead d, uint2 g, constant Reso
         return min(mix(base.rgb,streak,smoothstep(base.a,2.5f*base.a,dy)),float3(8.0f));
     }
     if (p.flags.x==1) return base.rgb;
-    int2 q=int2(g), x(1,0), y(0,1);
-    uint2 size(a.get_width(),a.get_height());
-    bayer::Stencil tile = {
-        base.x+b.read(g).x,
-        float4(mosaic(a,b,q-x,size),mosaic(a,b,q+x,size),mosaic(a,b,q-y,size),mosaic(a,b,q+y,size)),
-        float4(mosaic(a,b,q-x-y,size),mosaic(a,b,q+x+y,size),mosaic(a,b,q+x-y,size),mosaic(a,b,q-x+y,size)),
-        float4(mosaic(a,b,q-2*x,size),mosaic(a,b,q+2*x,size),mosaic(a,b,q-2*y,size),mosaic(a,b,q+2*y,size))
-    };
-    float3 rgb=bayer::mhc(tile,bayer::site(q)^p.flags.w,p.gains.xyz);
-    // White-balance/matrix highlight thresholds describe ONE exposure.
-    // A bright sum of several clean samples is not a clipped color.
-    // Keep the separate peak plane for a transient sensor clip.
-    float n=max(c.read(g).r,1.0f);
-    return n*bayer::recover((p.matrix*rgb)/n,d.read(g).r,p.limits.xy);
+    // Developing preview only. Sum a complete CFA cell, preserving
+    // each color. Final and checkpoint resolves use demosaicBayer.
+    uint2 q=g & ~uint2(1u);
+    float4 cell(0.0f);
+    for (uint i=0u;i<4u;i++) {
+        uint2 k=q+uint2(i&1u,i>>1);
+        cell[i^p.flags.w]=a.read(k).x+b.read(k).x;
+    }
+    return p.matrix*(float3(cell.x,0.5f*(cell.y+cell.z),cell.w)*p.gains.xyz);
 }
 kernel void resolve_snapshot(FRead a [[texture(0)]], FRead b [[texture(1)]], FRead c [[texture(2)]],
     FRead d [[texture(3)]], device float4* out [[buffer(0)]], constant ResolveParams& p [[buffer(1)]],
@@ -434,17 +425,21 @@ fragment half4 developing(LongVertex v [[stage_in]], FRead a [[texture(0)]], FRe
     if (p.flags.z==3) t=float2(1-t.y,t.x);
     uint2 dim(a.get_width(),a.get_height());
     uint2 g=min(uint2(saturate(t)*float2(dim)),dim-1);
-    float3 rgb=bayer::longDisplay(resolve(a,b,c,d,g,p));
+    float3 rgb=bayer::tone(resolve(a,b,c,d,g,p),p.flags.y,float2(0));
     float3 s=float3x3(float3(1.22494f,-0.042057f,-0.019638f),
                       float3(-0.22494f,1.042057f,-0.078636f),float3(0,0,1.098274f))*rgb;
     return half4(half3(select(1.055f*pow(max(s,0.0f),float3(1.0f/2.4f))-0.055f,12.92f*s,s<=0.0031308f)),1);
 }
 kernel void long_master(device const float4* src [[buffer(0)]], device ushort4* pixels [[buffer(1)]],
-    constant uint4& crop [[buffer(2)]], constant float& displayScale [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
+    constant uint4& crop [[buffer(2)]], constant float4& style [[buffer(3)]],
+    device half4* hdr [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x>=crop.z || g.x+crop.x>=crop.w || g.y+crop.y>=LR_WIDE_HEIGHT) return;
-    float3 rgb=bayer::longDisplay(src[(g.y+crop.y)*crop.w+g.x+crop.x].rgb*displayScale);
+    uint i=g.y*crop.z+g.x;
+    float3 scene=src[(g.y+crop.y)*crop.w+g.x+crop.x].rgb*style.x;
+    float3 rgb=bayer::tone(scene,uint(style.y),style.zw);
     float3 encoded=bayer::encodeP3(rgb);
-    pixels[g.y*crop.z+g.x]=ushort4(ushort3(round(saturate(encoded)*65535.0f)),65535);
+    pixels[i]=ushort4(ushort3(round(saturate(encoded)*65535.0f)),65535);
+    if (hdr!=nullptr) hdr[i]=half4(half3(bayer::hdrPair(scene,rgb)),1.0h);
 }
 
 kernel void gyro_luma(FRead y [[texture(0)]], FWrite dst [[texture(1)]],

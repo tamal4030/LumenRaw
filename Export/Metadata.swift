@@ -132,7 +132,7 @@ struct NativeDNG {
     private static func values(_ bytes: Data, _ entry: Data, _ little: Bool, prefix: Int? = nil) throws -> [Double] {
         let type = try number(entry, 2, 2, little)
         let count = try number(entry, 4, 4, little)
-        guard count <= 256 || prefix != nil, let width = [1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 10: 8, 13: 4][type] else {
+        guard count <= 256 || prefix != nil, let width = [1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 10: 8, 12: 8, 13: 4][type] else {
             throw invalid
         }
         let inline = count * width <= 4
@@ -142,6 +142,11 @@ struct NativeDNG {
             let at = start + index * width
             let n = try number(storage, at, min(width, 4), little)
             guard width == 8 else { return Double(n) }
+            if type == 12 {
+                guard at <= storage.count-8 else { throw invalid }
+                let word = storage.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: at, as: UInt64.self) }
+                return Double(bitPattern: little ? word.littleEndian : word.bigEndian)
+            }
             let d = try number(storage, at + 4, 4, little)
             guard d != 0 else { throw invalid }
             if type == 10 {

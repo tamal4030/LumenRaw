@@ -3,7 +3,8 @@ import MetalKit
 import os
 
 enum ScopeMode: String, CaseIterable, Sendable {
-    case off = "Off", rgb = "RGB", luma = "Luma"
+    case off = "Off", rgb = "RGB", luma = "Luma", raw = "RAW RGB", wave = "RAW Wave"
+    var sensor: Bool { self == .raw || self == .wave }
 }
 
 struct OverlaySettings: Sendable {
@@ -43,6 +44,20 @@ final class PreviewSurface: Sendable {
     var delivery: Delivery { frames.withLock { $0 } }
     var frameNumber: UInt64 { delivery.count }
 
+    struct ClipMask: Sendable {
+        let data: [UInt8]
+        let expires: ContinuousClock.Instant
+    }
+    private let clips = OSAllocatedUnfairLock<ClipMask?>(initialState: nil)
+    func publishMask(_ data: [UInt8]?) {
+        clips.withLock { $0 = data.map { ClipMask(data: $0,expires: .now.advanced(by: .seconds(2))) } }
+    }
+    func mask() -> ClipMask? {
+        clips.withLock { value in
+            guard let value, value.expires > .now else { return nil }
+            return value
+        }
+    }
     private let bins = OSAllocatedUnfairLock(initialState: [UInt32]())
     // The main actor is the only writer. Assemble the immutable snapshot
     // there, so the lock's Sendable closure never captures a UIKit layer.
@@ -87,6 +102,10 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
     private let counters: [MTLBuffer]
     private var frame = 0
     private var lastPeaking = false
+    // Accessed only from the serial video output queue. Committed
+    // command buffers retain the old allocation until drawing finishes.
+    private var clipExpires: ContinuousClock.Instant?
+    private var clipBuffer: MTLBuffer?
 
     init(surface: PreviewSurface) throws {
         var textureCache: CVMetalTextureCache?
@@ -135,14 +154,21 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
             let flags = state.flags
             let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
             let is601 = matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String)
-            var params = SIMD4<UInt32>(flags.rotation, flags.zebra ? 1 : 0, flags.peak ? 1 : 0, is601 ? 1 : 0)
+            let mask = flags.zebra ? surface.mask() : nil
+            if mask?.expires != clipExpires {
+                clipExpires = mask?.expires
+                clipBuffer = mask?.data.withUnsafeBytes { bytes in
+                    queue.device.makeBuffer(bytes: bytes.baseAddress!,length: bytes.count,options: .storageModeShared)
+                }
+            }
+            var params = SIMD4<UInt32>(flags.rotation, clipBuffer == nil ? 0 : 1, flags.peak ? 1 : 0, is601 ? 1 : 0)
             if lastPeaking != flags.peak {
                 lastPeaking = flags.peak
                 LogStore.shared.notice("Viewfinder focus peaking \(flags.peak ? "on" : "off")")
             }
             frame = (frame + 1) % 9
             var bins: MTLBuffer?
-            if flags.scope != .off, frame.isMultiple(of: 3),
+            if flags.scope != .off, !flags.scope.sensor, frame.isMultiple(of: 3),
                let compute = cmd.makeComputeCommandEncoder() {
                 let counts = counters[frame / 3]
                 memset(counts.contents(), 0, counts.length)
@@ -175,6 +201,7 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
                 render.setFragmentTexture(luma, index: 0)
                 render.setFragmentTexture(chroma, index: 1)
                 render.setFragmentBytes(&options, length: 16, index: 0)
+                render.setFragmentBuffer(clipBuffer ?? counters[0],offset: 0,index: 2)
                 render.setFragmentBytes(&viewport, length: 16, index: 1)
                 render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 render.endEncoding()

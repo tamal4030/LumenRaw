@@ -1,112 +1,209 @@
 #include "BayerPipeline.h"
 using namespace metal;
 
-struct Calibration {
-    float4 black;
-    float4 reciprocalRange; // 1 / (DNG white - site black)
-    float4 gains; // RGB neutral multipliers, UInt16 to DNG scale
-    float3x3 transform;
-    uint4 geometry; // crop origin, red parity, Natural look
-    float4 limits; // measured pre-WB saturation knee and clip
-};
-
-static_assert(sizeof(Calibration)==128, "Calibration stride");
-static_assert(__builtin_offsetof(Calibration, geometry)==96, "Calibration geometry");
-
-using Mosaic = texture2d<ushort, access::read>;
-inline float sensorCode(Mosaic raw, int2 p, constant Calibration& c) {
-    uint i = bayer::site(p);
-    uint2 q = bayer::reflectSite(p,int2(raw.get_width(),raw.get_height())-1);
-    return (float(raw.read(q).r)*c.gains.w-c.black[i])*c.reciprocalRange[i];
+using Mosaic = texture2d<uint,access::read>;
+inline float codeAtSite(Mosaic raw,int2 p,constant Calibration& c) {
+    int2 last=int2(raw.get_width(),raw.get_height())-1;
+    uint i=bayer::site(p);
+    return (float(raw.read(bayer::reflectSite(p,last)).r)*c.gains.w-c.black[i])*c.reciprocalRange[i];
 }
 
-// Estimate local color differences from phase-balanced CFA samples.
-// Keep the signed MHC luminance exactly. Only blend chroma within the
-// sensor noise envelope, tapering to zero across edges and highlights.
-inline float3 cleanChroma(Mosaic raw, int2 p, constant Calibration& c,
-                          bayer::Stencil tile, float3 linear) {
-    float noise=c.limits.z;
-    float spread=bayer::largestTap(abs(tile.cross2-tile.center));
-    // At base ISO the read-noise estimate is at the old zero-weight
-    // endpoint. Allow a modest correction even there, strongest on UW.
-    bool ultra=c.geometry.z==0u;
-    float base=ultra ? 0.86f : 0.42f;
-    float weight=mix(base,1.0f,smoothstep(0.001875f,0.0042f,noise)) *
-        (1.0f-smoothstep(4.0f*noise,12.0f*noise,spread)) *
-        (1.0f-smoothstep(0.12f,0.4f,bayer::evidence(tile)));
-    if (weight<=0.0f) return linear;
-    // Phase-balanced binomials. Widen only the UW shadow chroma estimate.
-    // Each parity sums to 8 (5 taps) or 32 (7 taps) per axis.
-    bool wideKernel=ultra;
-    int radius=wideKernel ? 3 : 2;
-    constexpr float smallWeights[7]={0.0f,1.0f,4.0f,6.0f,4.0f,1.0f,0.0f};
-    constexpr float largeWeights[7]={1.0f,6.0f,15.0f,20.0f,15.0f,6.0f,1.0f};
-    float4 sites(0);
-    for (int j=-radius;j<=radius;++j) for (int i=-radius;i<=radius;++i) {
-        int2 q=p+int2(i,j);
-        float k=wideKernel ? largeWeights[i+3]*largeWeights[j+3] : smallWeights[i+3]*smallWeights[j+3];
-        sites[bayer::site(q)^c.geometry.z]+=sensorCode(raw,q,c)*k;
+// The center is the actual CFA observation. Each other channel is the
+// phase-balanced 3x3 mean. Clip before averaging so a hot site cannot
+// dominate either of the opposed estimates.
+inline float3 neighborhood(Mosaic raw,int2 p,constant Calibration& c) {
+    float3 total(0),n(0);
+    uint own=bayer::channel(p,c.geometry.z);
+    for (int y=-1;y<=1;y++) for (int x=-1;x<=1;x++) {
+        int2 q=p+int2(x,y);
+        uint k=bayer::channel(q,c.geometry.z);
+        if (k==own && (x || y)) continue;
+        total[k]+=clamp(codeAtSite(raw,q,c),0.0f,c.limits.y);
+        n[k]+=1.0f;
     }
-    float divisor=wideKernel ? 1024.0f : 64.0f;
-    float3 localP3=c.transform*(float3(sites.x,0.5f*(sites.y+sites.z),sites.w)*c.gains.xyz/divisor);
-    float baseline=dot(c.transform*float3(1.0f),bayer::p3Luma);
-    float bound=max(0.0001f,noise*baseline);
-    // Near-neutral patches whose color is below the local read-noise
-    // floor should not acquire random red/blue flecks from WB gain.
-    float confidence=smoothstep(bound,3.0f*bound,bayer::high(localP3)-bayer::low(localP3));
-    float3 delta=mix(float3(dot(localP3,bayer::p3Luma)),localP3,confidence)-linear;
-    delta-=float3(dot(delta,bayer::p3Luma));
-    weight*=1.0f-smoothstep(3.0f*bound,9.0f*bound,bayer::high(abs(delta)));
-    return linear+weight*delta;
+    return total/n;
+}
+inline float inpaint(Mosaic raw,int2 p,float v,constant Calibration& c) {
+    float clip=c.limits.y;
+    if (v<clip) return v;
+    uint k=bayer::channel(p,c.geometry.z),a=(k+1u)%3u,b=(k+2u)%3u;
+    float3 u=neighborhood(raw,p,c),wb=c.gains.xyz;
+    bool ca=u[a]>=clip-1e-6f, cb=u[b]>=clip-1e-6f;
+    if (ca && cb) return clip*bayer::high(wb)/wb[k];
+    float ref=ca ? u[b]*wb[b] : (cb ? u[a]*wb[a] : bayer::opposed(u[a]*wb[a],u[b]*wb[b]));
+    // Local opposed offset from the nearest well exposed boundary on
+    // each ray. Avoid global color transfer between unrelated highlights.
+    float sum=0.0f,weight=0.0f;
+    constexpr int2 rays[4]={int2(1,0),int2(-1,0),int2(0,1),int2(0,-1)};
+    int2 last=int2(raw.get_width(),raw.get_height())-1;
+    for (uint i=0u;i<4u;i++) for (int r=2;r<=16;r*=2) {
+        int2 q=p+r*rays[i];
+        if (any(q<0) || any(q>last)) break;
+        float m=codeAtSite(raw,q,c);
+        if (m>=c.limits.x || m<0.25f*clip) continue;
+        float3 t=neighborhood(raw,q,c);
+        if (bayer::high(t)>=c.limits.x) continue;
+        float s=ca ? t[b]*wb[b] : (cb ? t[a]*wb[a] : bayer::opposed(t[a]*wb[a],t[b]*wb[b]));
+        float w=1.0f/(float(r)*(0.03f+abs(ref-s)));
+        weight+=w;
+        sum+=w*(m*wb[k]-s);
+        break;
+    }
+    return max(v,(ref+sum/max(weight,1e-8f))/wb[k]);
 }
 
-kernel void developBayer(Mosaic raw [[texture(0)]], texture2d<float, access::write> target [[texture(1)]],
-                         constant Calibration& c [[buffer(0)]], device float4* samples [[buffer(1)]],
-                         uint2 at [[thread_position_in_grid]]) {
-    constexpr int2 x(1,0), y(0,1);
-    int2 p = int2(at+c.geometry.xy);
-    bayer::Stencil tile = {
-        sensorCode(raw,p,c),
-        float4(sensorCode(raw,p-x,c), sensorCode(raw,p+x,c), sensorCode(raw,p-y,c), sensorCode(raw,p+y,c)),
-        float4(sensorCode(raw,p-x-y,c), sensorCode(raw,p+x+y,c), sensorCode(raw,p+x-y,c), sensorCode(raw,p-x+y,c)),
-        float4(sensorCode(raw,p-2*x,c), sensorCode(raw,p+2*x,c), sensorCode(raw,p-2*y,c), sensorCode(raw,p+2*y,c))
-    };
-    float3 rgb = bayer::mhc(tile,bayer::site(p)^c.geometry.z,c.gains.xyz);
-    float3 balanced = cleanChroma(raw,p,c,tile,c.transform*rgb);
-    float3 linear = bayer::recover(balanced,bayer::evidence(tile),c.limits.xy);
-    // Purple fringe on the dark side of a bright edge. Require both
-    // red and blue excess, nearby sensor saturation and a steep gradient.
-    // Preserve signed luminance, even for negative MHC lobes.
-    float neighbor = max(bayer::largestTap(tile.corners),
-                         max(bayer::largestTap(tile.cross1),bayer::largestTap(tile.cross2)));
-    float purple = min(linear.r,linear.b)-linear.g;
-    float luma = dot(linear,bayer::p3Luma);
-    float mask = smoothstep(0.015f,0.09f,purple/max(0.05f,luma));
-    // The UW fringe can extend past the MHC footprint. Require a bright
-    // pair on the same ray so an isolated hot pixel cannot desaturate it.
-    if (mask>0.0f && c.geometry.z==0u && neighbor<c.limits.y) {
-        constexpr int2 rays[4]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
-        for (uint i=0u;i<4u;++i) {
-            float nearCode=sensorCode(raw,p+3*rays[i],c);
-            float farCode=sensorCode(raw,p+4*rays[i],c);
-            neighbor=max(neighbor,min(nearCode,farCode));
+kernel void prepareBayer(Mosaic raw [[texture(0)]], texture2d<float,access::write> dst [[texture(1)]],
+    constant Calibration& c [[buffer(0)]],uint2 g [[thread_position_in_grid]]) {
+    float v=codeAtSite(raw,int2(g),c);
+    dst.write(float4(inpaint(raw,int2(g),v,c)),g);
+}
+
+// Tile stride 26. A five-site halo includes the chroma neighbor,
+// two samples for directional statistics and two for the Laplacian.
+inline float lowPass(threadgroup const float* t,int i) {
+    return (4.0f*t[i]+2.0f*(t[i-1]+t[i+1]+t[i-26]+t[i+26])+
+            t[i-27]+t[i+27]+t[i-25]+t[i+25])*0.0625f;
+}
+inline float ratioTap(float g,float base,float nearLP,float eps) {
+    return g*(1.0f+clamp((base-nearLP)/max(abs(base)+abs(nearLP),eps),-0.5f,0.5f));
+}
+inline float2 direction(threadgroup const float* t,int i,int d,float crossISO,float variance) {
+    float a=t[i-d],b=t[i+d],center=t[i];
+    float diff=abs(a-b)+abs(t[i-2*d]-center)+abs(t[i+2*d]-center);
+    float estimate=0;
+    float eps=sqrt(variance);
+    float risk=0;
+    if (crossISO<1.0f) {
+        float lp=lowPass(t,i);
+        float l=ratioTap(a,lp,lowPass(t,i-d),eps);
+        float r=ratioTap(b,lp,lowPass(t,i+d),eps);
+        float dl=abs(center-t[i-2*d])+eps,dr=abs(center-t[i+2*d])+eps;
+        estimate=(dr*l+dl*r)/(dl+dr);
+    }
+    if (crossISO>0.0f) {
+        // Directional LMMSE on signed G-C differences. The five
+        // alternating observations estimate the local mean and power.
+        float mean=0,energy=0,delta=0;
+        for (int j=-2;j<=2;j++) {
+            int k=i+j*d;
+            float z=0.5f*(t[k-d]+t[k+d]-t[k])-0.25f*(t[k-2*d]+t[k+2*d]);
+            if ((j&1)!=0) z=-z;
+            if (j==0) delta=z;
+            mean+=z;
+            energy+=z*z;
         }
+        mean*=0.2f;
+        float power=max(0.0f,0.2f*energy-mean*mean-0.875f*variance);
+        float shrink=power/(power+0.875f*variance);
+        risk=shrink*variance;
+        estimate=mix(estimate,center+mean+shrink*(delta-mean),crossISO);
     }
-    float edge = smoothstep(0.75f*c.limits.x,c.limits.y,neighbor) *
-                 smoothstep(0.22f,0.55f,neighbor-tile.center);
-    linear = mix(linear,float3(luma),0.88f*mask*edge);
-    if (at.x % 15 == 0 && at.y % 15 == 0) {
-        uint stride = (target.get_width()+14)/15;
-        samples[(at.y/15)*stride+at.x/15] = float4(linear,1);
+    return float2(estimate,diff*diff+variance+risk);
+}
+inline float greenAt(threadgroup const float* t,int i,float iso,float variance) {
+    float2 h=direction(t,i,1,iso,variance),v=direction(t,i,26,iso,variance);
+    float w=h.y/(h.y+v.y);
+    float g=mix(h.x,v.x,w*w/(w*w+(1-w)*(1-w)));
+    float lo=min(min(t[i-1],t[i+1]),min(t[i-26],t[i+26]));
+    float hi=max(max(t[i-1],t[i+1]),max(t[i-26],t[i+26]));
+    // A diagonal two-level neutral step has no flat interpolation
+    // axis. Snap only the green estimate, and only with independent
+    // green AND opposite-color measurements supporting the same level.
+    float c=t[i],span=hi-lo;
+    float greenError=min(abs(c-lo),abs(c-hi));
+    float oppositeError=min(min(abs(t[i-27]-c),abs(t[i+27]-c)),
+                            min(abs(t[i-25]-c),abs(t[i+25]-c)));
+    // The two directional estimates share the same noisy center.
+    // In stationary regions use the BLUE of four independent green
+    // observations to avoid counting that center twice.
+    float same=max(max(abs(c-t[i-2]),abs(c-t[i+2])),max(abs(c-t[i-52]),abs(c-t[i+52])));
+    float sigma=sqrt(variance);
+    float stationary=1.0f-smoothstep(3.0f*sigma,6.0f*sigma,max(same,span));
+    float mean=0.25f*(t[i-1]+t[i+1]+t[i-26]+t[i+26]);
+    g=mix(g,mean,iso*stationary);
+    float tolerance=min(0.02f*span,2.0f*sigma);
+    float agree=1.0f-smoothstep(tolerance,max(tolerance*2.0f,1e-7f),max(greenError,oppositeError));
+    float stepWeight=smoothstep(0.01f,0.05f,span)*agree*(1.0f-stationary);
+    return mix(clamp(g,lo,hi),c,stepWeight);
+}
+inline float2 differencePair(threadgroup const float* t,threadgroup const float* green,
+                             int i,int d,float eps) {
+    float l=green[i-d],r=green[i+d],g=green[i];
+    float a=eps+abs(g-l),b=eps+abs(g-r);
+    float w=a/(a+b);
+    w=w*w/(w*w+(1-w)*(1-w));
+    return float2(mix(t[i-d]-l,t[i+d]-r,w),abs(l-r)+abs(t[i-d]-t[i+d])+eps);
+}
+
+kernel void demosaicBayer(texture2d<float,access::read> hi [[texture(0)]],
+    texture2d<float,access::read> lo [[texture(1)]],texture2d<float,access::write> rgb [[texture(2)]],
+    constant Calibration& c [[buffer(0)]],constant float& frames [[buffer(1)]],
+    uint2 g [[thread_position_in_grid]],uint2 tid [[thread_position_in_threadgroup]],
+    uint2 size [[threads_per_threadgroup]]) {
+    threadgroup float t[676],green[676];
+    int2 origin=int2(g-tid)-5;
+    int2 last=int2(hi.get_width(),hi.get_height())-1;
+    uint id=tid.x+tid.y*size.x,stepCount=size.x*size.y;
+    for (uint j=id;j<676u;j+=stepCount) {
+        int2 q=origin+int2(j%26u,j/26u);
+        // The last non-uniform threadgroup on small test gates
+        // only uses its own five-pixel halo.
+        q=clamp(q,-last,2*last);
+        uint2 at=bayer::reflectSite(q,last);
+        float value=hi.read(at).r;
+        if (frames>0.0f) value=(value+lo.read(at).r)/frames;
+        t[j]=value*c.gains[bayer::channel(q,c.geometry.z)];
     }
-    float3 display = bayer::proDisplay(linear/c.limits.w,c.geometry.w != 0u,c.limits.z);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 noise=c.optics.noise.xy/max(1.0f,frames);
+    for (uint j=id;j<324u;j+=stepCount) {
+        int2 q=int2(j%18u,j/18u)+4;
+        int i=q.y*26+q.x;
+        float variance=max(1e-12f,noise.y+noise.x*max(t[i],0.0f));
+        green[i]=bayer::channel(origin+q,c.geometry.z)==1u ? t[i] :
+            greenAt(t,i,c.optics.noise.z,variance);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int i=(int(tid.y)+5)*26+int(tid.x)+5;
+    uint site=bayer::site(int2(g))^c.geometry.z;
+    float G=green[i];
+    float eps=max(1e-6f,sqrt(noise.y+noise.x*max(G,0.0f)));
+    float3 out;
+    if (site==1u || site==2u) {
+        float h=G+differencePair(t,green,i,1,eps).x;
+        float v=G+differencePair(t,green,i,26,eps).x;
+        out=site==1u ? float3(h,G,v) : float3(v,G,h);
+    } else {
+        float2 a=differencePair(t,green,i,27,eps),b=differencePair(t,green,i,25,eps);
+        float opposite=G+mix(a.x,b.x,a.y/(a.y+b.y));
+        out=site==0u ? float3(t[i],G,opposite) : float3(opposite,G,t[i]);
+    }
+    rgb.write(float4(out*max(frames,1.0f),1),g);
+}
+
+kernel void developBayer(texture2d<float,access::read> camera [[texture(0)]],
+    texture2d<float,access::write> target [[texture(1)]],constant Calibration& c [[buffer(0)]],
+    device float4* samples [[buffer(1)]],uint2 at [[thread_position_in_grid]]) {
+    float3 linear=c.transform*bayer::lens(camera,at+c.geometry.xy,c.optics);
+    if (at.x%15u==0u && at.y%15u==0u) {
+        uint stride=(target.get_width()+14u)/15u;
+        samples[(at.y/15u)*stride+at.x/15u]=float4(linear,1);
+    }
+    float scale=dot(c.transform*float3(1),bayer::p3Luma)/c.limits.w;
+    float2 noise=c.optics.noise.xy*float2(scale,scale*scale);
+    float3 display=bayer::tone(linear/c.limits.w,c.geometry.w,noise);
     target.write(float4(bayer::encodeP3(display),1),at);
 }
 
-kernel void highlightRamp(device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-    float x = float(i)/8191.0f;
-    float3 rgb = x*float3(2.28f,1.0f,1.88f);
-    float3 p = bayer::recover(rgb,x,float2(0.78353f,0.83354f));
-    out[i] = float4(bayer::naturalY(2.20f*x,0.001875f),dot(p,bayer::p3Luma),
-                    dot(rgb,bayer::p3Luma),bayer::high(p));
+kernel void resolveBayer(texture2d<float,access::read> camera [[texture(0)]],
+    device float4* out [[buffer(0)]],constant Calibration& c [[buffer(1)]],
+    uint2 g [[thread_position_in_grid]]) {
+    float3 linear=c.transform*bayer::lens(camera,g,c.optics);
+    out[g.y*camera.get_width()+g.x]=float4(linear,1);
+}
+
+kernel void highlightRamp(device float4* out [[buffer(0)]],uint i [[thread_position_in_grid]]) {
+    float x=float(i)/8191.0f;
+    float3 v=bayer::tone(float3(exp2(16.5f*x-12.47393f)),1u,float2(0));
+    out[i]=float4(v,bayer::opposed(x,x));
 }

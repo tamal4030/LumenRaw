@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftUI
+import ImageIO
 
 typealias ProbeRow = [String:String]
 
@@ -26,7 +27,7 @@ private struct ProbeFrame {
     let raw: [Double]
     let bands: [Distribution]
 
-    init(_ still: CapturedStill) throws {
+    init(_ still: CapturedStill, overscan: Bool = true) throws {
         guard let b = still.photo.pixelBuffer, let data = still.photo.fileDataRepresentation(),
               CVPixelBufferLockBaseAddress(b,.readOnly) == kCVReturnSuccess else { throw CameraFailure("Missing probe data.") }
         defer { CVPixelBufferUnlockBaseAddress(b,.readOnly) }
@@ -73,7 +74,7 @@ private struct ProbeFrame {
         }
         raw = patch
         var areas = [Distribution](repeating: Distribution(),count: 3)
-        if w == 4224 {
+        if w == 4224 && overscan {
             for y in 0..<h {
                 for x in 0..<w {
                     areas[x<96 ? 0 : (x<4128 ? 1 : 2)].add(Double(p[y*layout.stride+x])*Double(multiplier.factor))
@@ -115,9 +116,11 @@ actor CalibrationLab {
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
     private let engine = CameraEngine()
     private var masked: [Distribution]?
+    private var dark = [String: [Double]]()
 
     func run(_ step: Int, automated: Bool = false) async throws -> [ProbeRow] {
         var rows = [ProbeRow]()
+        if step == 6 { dark.removeAll() }
         do {
             for lens in RearLens.allCases {
                 try Task.checkCancellation()
@@ -141,7 +144,20 @@ actor CalibrationLab {
                         rows.append(["probe":"4","covered":automated ? "unverified" : "true","left":f.bands[0].summary,
                                      "active":f.bands[1].summary,"right":f.bands[2].summary])
                     }
-                case 1: rows += try await ramp(lens)
+                case 1:
+                    // Keep the overscan cross-check independent of the controlled PTC.
+                    let flat = try ProbeFrame(await engine.probeStill(iso: minimum,shutter: 0.01))
+                    if lens == .ultraWide, let masked {
+                        let rise = flat.bands[1].mean-masked[1].mean
+                        let side = max(abs(flat.bands[0].mean-masked[0].mean),abs(flat.bands[2].mean-masked[2].mean))
+                        let verdict = flat.bands[0].n == 0 || rise < 100 ? "inconclusive" :
+                            (side < 0.02*rise ? "shielded candidate" : "illuminated")
+                        rows.append(["probe":"4","shielding":verdict,"covered":"false"])
+                    }
+                    if automated {
+                        rows.append(["probe":"5","status":"Inconclusive. Run capped and DC LED passes in Diagnostics."])
+                    } else { rows += try await sweep(lens,covered: false) }
+                case 6: rows += try await sweep(lens,covered: true)
                 case 2: rows.append(try await engine.measureStream(fps: 30,seconds: 7,pan: true, saveFit: !automated))
                 default:
                     let start = await MainActor.run { UIDevice.current.batteryLevel }
@@ -155,68 +171,111 @@ actor CalibrationLab {
                 await engine.stop()
             }
         } catch {
+            if step == 6 { dark.removeAll() }
             await engine.stop()
             throw error
         }
         return rows
     }
 
-    private func ramp(_ lens: RearLens) async throws -> [ProbeRow] {
+    private func patch(_ iso: Double, _ t: Double) async throws -> [Double] {
+        try Task.checkCancellation()
+        guard CapturePressure.current.rawValue < CapturePressure.serious.rawValue else {
+            throw CameraFailure("Probe 5 paused by thermal or memory pressure. Cool the phone and retry.")
+        }
+        let still = try await engine.probeStill(iso: iso,shutter: t)
+        let exif = still.photo.metadata[kCGImagePropertyExifDictionary as String] as? [String:Any]
+        guard let sensitivity = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first,
+              let duration = exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber,
+              LongSettings.matchesISO(sensitivity.doubleValue,target: iso),
+              abs(duration.doubleValue-t) <= max(0.00002,t*0.03) else {
+            throw CameraFailure("Probe 5 exposure did not settle.")
+        }
+        return try autoreleasepool { try ProbeFrame(still,overscan: false).raw }
+    }
+
+    private func sweep(_ lens: RearLens, covered: Bool) async throws -> [ProbeRow] {
+        let clip = lens == .wide ? 0.83354 : 0.87716
+        let levels: [Double] = [18,35,50,64,100,200,320,400,500,640,800,1000,1250,1600,3200,6400,7840]
         var rows = [ProbeRow]()
-        var gains = [(Double,Double)]()
-        let base = (await engine.read()) ?? Reading()
-        let levels: [Double] = [18,35,50,64,100,200,400,800,1600,3200,7840]
+        var previous: (iso: Double, normalized: Double, read: Double)?
         for iso in levels.filter(lens.iso.contains) {
-            var signals = [[Double]](repeating: [],count: 3)
-            var noise = signals
-            for factor in [0.25,1.0,2.0] {
-                try Task.checkCancellation()
-                let time = (base.seconds*base.iso/iso*factor).bounded(0.000015...0.033)
-                let a = try ProbeFrame(await engine.probeStill(iso: iso,shutter: time))
-                let b = try ProbeFrame(await engine.probeStill(iso: iso,shutter: time))
-                if lens == .ultraWide && factor == 1 && iso == 18 && masked == nil {
-                    rows.append(["probe":"4","shielding":"inconclusive without a dark reference",
-                                 "left":a.bands[0].summary,"active":a.bands[1].summary,"right":a.bands[2].summary])
+            let key = lens.title + String(iso)
+            var row: ProbeRow = ["probe":"5","iso":String(iso),"stage":covered ? "dark" : "DC LED"]
+            if covered {
+                dark[key] = nil
+                var sum = [Double](repeating: 0,count: 4)
+                var offset = 0.0
+                for pair in 0..<16 {
+                    let t = 0.000015*pow(0.001/0.000015,Double(pair)/15)
+                    let a = try await patch(iso,t), b = try await patch(iso,t)
+                    for phase in 0..<4 {
+                        let p = PhotonTransfer(a,b,phase: phase,dark: true)
+                        guard p.variance > 0, abs(p.mean) < 0.015, p.n > 3500 else {
+                            throw CameraFailure("Invalid dark pair. Cover both lenses and repeat Probe 5.")
+                        }
+                        sum[phase] += p.variance/16
+                        offset = max(offset,abs(p.mean))
+                        row["pair\(pair)_\(phase)"] = "\(t),\(p.mean),\(p.variance),\(p.n)"
+                    }
                 }
-                if lens == .ultraWide && factor == 1 && iso == 18, let masked {
-                    let area = a.bands
-                    let rise = area[1].mean-masked[1].mean
-                    let side = max(abs(area[0].mean-masked[0].mean),abs(area[2].mean-masked[2].mean))
-                    let verdict = area[0].n == 0 || rise < 100 ? "inconclusive" :
-                        (side < 0.02*rise ? "shielded candidate" : "illuminated")
-                    rows.append(["probe":"4","covered":"false","left":area[0].summary,"active":area[1].summary,
-                                 "right":area[2].summary,"shielding":verdict])
+                dark[key] = sum
+                row["darkVariance"] = String(describing: sum)
+                row["maxOffset"] = String(offset)
+                row["status"] = "16 dark pairs"
+            } else {
+                guard let floor = dark[key] else { throw CameraFailure("Run the capped Probe 5 pass first.") }
+                // Meter the flat on the sensor. Automatic video metering includes
+                // an ISP tone curve and is unsuitable for choosing PTC steps.
+                var time = (0.002*100/iso).bounded(Controls.seconds)
+                for _ in 0..<4 {
+                    let pilot = try await patch(iso,time)
+                    let green = PhotonTransfer(pilot,pilot,phase: 1,dark: false).mean
+                    if (0.12...0.28).contains(green) { time *= 0.18/green; break }
+                    time = (time*(0.18/max(green,0.001)).bounded(0.125...8)).bounded(Controls.seconds)
                 }
-                var mean = [Distribution](repeating: Distribution(),count: 3), differences = mean
-                for i in a.raw.indices {
-                    let parity = ((i/128)%2*2+i%2)^lens.bayer.redSite
-                    let channel = parity == 3 ? 2 : min(1,parity)
-                    mean[channel].add((a.raw[i]+b.raw[i])*0.5)
-                    differences[channel].add(a.raw[i]-b.raw[i])
+                var series = [[PhotonTransfer]](repeating: [],count: 4)
+                let targets = [0.024,0.045,0.08,0.13,0.20,0.30,0.42,0.54]
+                for (index,target) in targets.enumerated() {
+                    let t = time*target/0.18
+                    guard Controls.seconds.contains(t) else { continue }
+                    let a = try await patch(iso,t), b = try await patch(iso,t)
+                    for phase in 0..<4 {
+                        let p = PhotonTransfer(a,b,phase: phase,dark: false)
+                        row["flat\(index)_\(phase)"] = "\(t),\(p.mean),\(p.variance),\(p.rhoX),\(p.rhoY),\(p.drift)"
+                        if p.valid(clip: clip) { series[phase].append(p) }
+                    }
                 }
-                for c in 0..<3 where (0.003...0.75).contains(mean[c].mean) {
-                    signals[c].append(mean[c].mean)
-                    noise[c].append(differences[c].variance/2)
+                var green = [Double]()
+                for phase in 0..<4 {
+                    guard let fit = PhotonTransfer.fit(series[phase],floor: floor[phase]) else {
+                        row["phase\(phase)"] = "Inconclusive. Check range, correlation, flicker or linearity."
+                        continue
+                    }
+                    row["phase\(phase)"] = "S=\(fit) O=\(floor[phase]) inputRead=\(sqrt(floor[phase])/fit)"
+                    if phase == 1 || phase == 2 { green.append(fit) }
                 }
-            }
-            var row: ProbeRow = ["probe":"5","iso":String(iso)]
-            for c in 0..<3 {
-                let x = signals[c], y = noise[c]
-                guard x.count >= 2 else { row["channel\(c)"] = "insufficient unsaturated flats"; continue }
-                let mx = x.reduce(0,+)/Double(x.count), my = y.reduce(0,+)/Double(y.count)
-                var xy = 0.0, xx = 0.0
-                for j in x.indices { xy += (x[j]-mx)*(y[j]-my); xx += (x[j]-mx)*(x[j]-mx) }
-                guard xx > 1e-8 else { continue }
-                let slope = xy/xx
-                row["channel\(c)"] = "S=\(slope) O=\(my-mx*slope)"
-                if c == 1 && slope > 0 { gains.append((iso,slope)) }
+                if green.count == 2 {
+                    let slope = (green[0]+green[1])*0.5
+                    let normalized = slope/iso
+                    let read = sqrt((floor[1]+floor[2])*0.5)/slope
+                    row["S_G/ISO"] = String(normalized)
+                    row["inputRead"] = String(read)
+                    row["status"] = "Valid green PTC"
+                    if let previous {
+                        row["previousISO"] = String(previous.iso)
+                        row["readRatio"] = String(read/previous.read)
+                        if read <= 0.75*previous.read && abs(normalized/previous.normalized-1) <= 0.1 {
+                            row["status"] = "Candidate read-noise drop. Repeat both passes independently."
+                        }
+                    }
+                    previous = (iso,normalized,read)
+                } else {
+                    row["status"] = "Inconclusive green PTC"
+                    previous = nil
+                }
             }
             rows.append(row)
-        }
-        if let a = gains.first, let b = gains.dropFirst().first, a.0 == lens.iso.lowerBound {
-            let ratio = (a.1/a.0)/(b.1/b.0)
-            rows.append(["probe":"5","lowISO":String(a.0),"normalizedSlopeRatio":String(ratio),
-                         "knee":(0.8...1.2).contains(ratio) ? "consistent with analog gain" : "possible extended gain"])
         }
         return rows
     }
@@ -237,18 +296,19 @@ struct DeviceProbeRunner: View {
     @State private var watts = ""
     private let instructions = [
         "Cover both rear lenses. Record packing, black levels, Format 54, overscan and DNG opcodes.",
-        "Uncover both lenses and aim at an evenly lit flat field. Hold still for paired ISO ramps.",
+        "Probe 5 flats. Run the capped sweep first. Illuminate a uniform diffuser with a flicker-free DC LED. Avoid PWM. Keep steady through both lenses.",
         "Pan left and right across one vertical high-contrast edge for 14 seconds. Keep the phone in landscape.",
         "Unplug the charger. Run 30 fps for two minutes on each lens.",
         "Repeat at 15 fps for two minutes on each lens.",
-        "Test screen dimming and brightness restoration. You can also lock the screen during this test."
+        "Test screen dimming and brightness restoration. You can also lock the screen during this test.",
+        "Probe 5 dark sweep. Cap both lenses tightly. Keep the phone cool for 16 pairs per ISO. Then run the DC LED flats in pass 2."
     ]
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading,spacing: 16) {
                 Text("Day 1 calibration").font(.title.bold())
-                Text("Pass \(step+1) of 6 · Both lenses").foregroundStyle(.mint)
+                Text("Pass \(step+1) of 7 · Both lenses").foregroundStyle(.mint)
                 Text(instructions[step])
                 if step == 3 || step == 4 {
                     Text("iOS reports battery level only. Enter an external meter reading after the pass if available.")
@@ -265,7 +325,10 @@ struct DeviceProbeRunner: View {
                     HStack {
                         Button("Previous") { step -= 1 }.disabled(step == 0)
                         Spacer()
-                        Button("Next") { step += 1 }.disabled(step == 5)
+                        Button("Next") { step += 1 }.disabled(step == 6)
+                    }
+                    if step == 1 || step == 6 {
+                        Button(step == 1 ? "Go to capped sweep" : "Go to DC LED flats") { step = step == 1 ? 6 : 1 }
                     }
                 } else {
                     ProgressView()

@@ -78,15 +78,17 @@ struct LongSettings: Sendable {
                 registration += (4032/div) * ((3024+div-1)/div) * 2 * 2
             }
         }
-        // Reserve the largest RAW bracket plus per-photo DNG inspection.
-        let photos = raw ? 4224*3024 * (2*bracketLimit + 2) : 0
-        return frame + blend + registration + photos + (raw ? 288 : 112)*1024*1024
+        // One delivered bracket plus at most one acquiring bracket. The
+        // full precision demosaic surface is reused for every checkpoint.
+        let retained = calibration ? 5 : min(8, seconds == 0 ? 8 : seconds)
+        let photos = raw ? 4224*3024 * (2*retained + 2) : 0
+        let optics = raw && !calibration ? pixels*16 : 0
+        let burst = !raw && reusesSnapshot ? Self.shortReserve*pixels*3/2 : 0
+        return frame + blend + registration + photos + optics + burst + (raw ? 288 : 112)*1024*1024
     }
 
-    // AVFoundation delivers a bracket as a group. Use the open-Bulb
-    // cadence for minute-plus stacks so every one-second exposure reaches
-    // the developing preview before the next request, even on a tripod.
-    var bracketLimit: Int { calibration ? 5 : (longRun ? 1 : min(8,seconds)) }
+    static let shortReserve = 3
+    var bracketLimit: Int { calibration ? 5 : (seconds == 0 ? 4 : min(4,seconds)) }
 
     func fitsMemory(footprint: UInt64, available: Int) -> Bool {
         let delta = captureBytes

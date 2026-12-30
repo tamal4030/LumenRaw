@@ -61,7 +61,16 @@ enum OutputKind: String, CaseIterable, Sendable {
 }
 
 enum ZeroProcessLook: String, CaseIterable, Sendable {
-    case natural = "Natural", flat = "Flat"
+    case natural = "Natural", soft = "Natural-Soft", chrome = "Classic Chrome", flat = "Flat"
+
+    var index: UInt32 {
+        switch self {
+        case .flat: 0
+        case .natural: 1
+        case .soft: 2
+        case .chrome: 3
+        }
+    }
 }
 
 struct CapturePlan: Equatable, Sendable {

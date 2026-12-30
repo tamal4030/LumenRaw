@@ -23,16 +23,18 @@ inline float3 videoRGB(float y, float2 cbcr, uint sd) {
 
 fragment half4 viewPixel(Vertex v [[stage_in]], texture2d<half> y [[texture(0)]],
                          texture2d<half> uv [[texture(1)]], constant uint4& p [[buffer(0)]],
-                         constant float4& viewport [[buffer(1)]]) {
+                         constant float4& viewport [[buffer(1)]], device const uchar* mask [[buffer(2)]]) {
     float2 t = viewport.xy + (v.uv - 0.5f) * viewport.zw;
     if (p.x == 1) t = float2(t.y, 1 - t.x);
     if (p.x == 2) t = 1 - t;
     if (p.x == 3) t = float2(1 - t.y, t.x);
     float l = y.sample(linearPlane, t).r;
     float3 rgb = videoRGB(l, float2(uv.sample(linearPlane, t).rg), p.w);
-    if (p.y && l > 0.98f) {
+    uint2 cell=min(uint2(saturate(t)*float2(504,378)),uint2(503,377));
+    uchar level=p.y ? mask[cell.y*504u+cell.x] : uchar(0);
+    if (level!=0) {
         float stripe = fract((v.position.x + v.position.y) / 24.0f);
-        rgb = mix(rgb, float3(stripe < 0.5f ? 0.02f : 1.0f), 0.85f);
+        rgb = mix(rgb, stripe < 0.5f ? float3(0.02f) : (level==2 ? float3(1) : float3(1,0.65f,0)), 0.85f);
     }
     if (p.z != 0) {
         // One drawable pixel per tap, even when the 12 MP feed is downsampled

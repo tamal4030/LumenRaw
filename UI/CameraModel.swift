@@ -68,7 +68,9 @@ final class CameraModel {
     private let power = ExposurePower()
     var plan = CapturePlan()
     var controls = Controls()
-    var scope = ScopeMode.off
+    var scope = ScopeMode.off {
+        didSet { if oldValue != scope { live.histogram = []; nextRAW = .now } }
+    }
     var peaking = Peaking.auto
     var trimming = false
     var loupe = false
@@ -76,7 +78,11 @@ final class CameraModel {
     var lockConfirmed = false
     var rotation: UInt32 = 1
     private var loupeTask: Task<Void, Never>?
-    var zebras = false
+    var zebras = false {
+        didSet { surface.publishMask(nil); nextRAW = .now }
+    }
+    private var meteringRAW = false
+    private var nextRAW = ContinuousClock.now
     var grid = false
     var level = false
     var geotag = false
@@ -105,6 +111,8 @@ final class CameraModel {
 
     func connect(_ enabled: Bool, usb: USBMode?) async {
         active = false
+        surface.publishMask(nil)
+        live.histogram = []
         cameraReleased = false
         controls.hold = false
         lockConfirmed = false
@@ -164,13 +172,74 @@ final class CameraModel {
                         misses = 0
                     }
                 }
-                if scope != .off && !recording { live.histogram = surface.histogram() }
+                if scope != .off && !scope.sensor && !recording { live.histogram = surface.histogram() }
+                if !locked && !recording && !longMode && !plan.high && reticle == nil && (zebras || scope.sensor) &&
+                   !drawer && !trimming && !meteringRAW && ContinuousClock.now >= nextRAW {
+                    await refreshRAW()
+                }
                 try await Task.sleep(for: .milliseconds(100))
             }
         } catch {
             guard !Task.isCancelled else { return }
             active = false
             problem = error.localizedDescription
+        }
+    }
+
+    private func refreshRAW() async {
+        let requested = plan, settings = controls, angle = rotation
+        meteringRAW = true
+        defer {
+            meteringRAW = false
+            nextRAW = .now.advanced(by: .milliseconds(850))
+        }
+        do {
+            let m = try await engine.measureRAW(requested,controls: settings,rotation: angle)
+            guard !Task.isCancelled, active, requested == plan, settings == controls, angle == rotation else { return }
+            surface.publishMask(zebras ? m.mask : nil)
+            if scope.sensor { live.histogram = scope == .wave ? m.wave : m.bins }
+        } catch {
+            if !Task.isCancelled {
+                surface.publishMask(nil)
+                if scope.sensor { live.histogram = [] }
+                LogStore.shared.warning("RAW meter | \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func ettr() {
+        guard active, !locked, !longMode, !plan.high else { return }
+        busy = true
+        cancelTuning()
+        reticleTask?.cancel()
+        reticle = nil
+        drawer = false
+        Task {
+            defer { busy = false; nextRAW = .now }
+            do {
+                while meteringRAW { try await Task.sleep(for: .milliseconds(20)) }
+                for pass in 0...4 {
+                    guard active, panel == nil else { return }
+                    let m = try await engine.measureRAW(plan,controls: controls,rotation: rotation)
+                    guard active, panel == nil else { return }
+                    if pass == 4 || (pass > 0 && !m.clipped && abs(m.correction) < 0.12) {
+                        surface.publishMask(zebras ? m.mask : nil)
+                        if abs(m.correction) >= 0.12 { notice = "ETTR reached an exposure limit. Check RAW highlights." }
+                        return
+                    }
+                    let target = m.iso*m.seconds*exp2(m.correction)
+                    // Prefer optical exposure over gain within the motion
+                    // budget. An existing slow manual shutter extends it.
+                    let ceiling = max(controls.shutter ?? 0,plan.lens == .wide ? 1.0/30 : 1.0/15)
+                    let time = min(ceiling,target/plan.lens.iso.lowerBound).bounded(Controls.seconds)
+                    controls.hold = false
+                    lockConfirmed = false
+                    controls.ev = 0
+                    controls.shutter = time
+                    controls.iso = (target/time).bounded(plan.lens.iso)
+                    try await engine.apply(controls)
+                }
+            } catch { if active { notice = error.localizedDescription } }
         }
     }
 
@@ -215,6 +284,7 @@ final class CameraModel {
         }
         calibratedReading = nil
         controls = next
+        surface.publishMask(nil)
         tick.selectionChanged()
         scheduleControls()
     }
@@ -227,6 +297,7 @@ final class CameraModel {
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(for: .milliseconds(16))
+                    if meteringRAW { continue }
                     let latest = controls
                     try await engine.apply(latest)
                     if latest == controls { break }
@@ -283,6 +354,7 @@ final class CameraModel {
         reticleTask = Task {
             do {
                 try Task.checkCancellation()
+                while meteringRAW { try await Task.sleep(for: .milliseconds(15)) }
                 try await engine.apply(requested, point: sensor)
                 if hold {
                     let deadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -352,6 +424,9 @@ final class CameraModel {
             }
             guard !Task.isCancelled else { return }
             countdown = nil
+            while meteringRAW {
+                do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
+            }
             guard active, !busy, panel == nil else { return }
             if longMode {
                 busy = true
@@ -411,7 +486,10 @@ extension CameraModel {
         let previousPlan = plan
         let previousControls = controls
         plan = alternatePlan
+        plan.look = previousPlan.look
         alternatePlan = previousPlan
+        live.histogram = []
+        surface.publishMask(nil)
         plan.lens = lens
         plan.constrain()
         controls = alternateControls

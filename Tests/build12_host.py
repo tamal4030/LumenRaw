@@ -185,7 +185,7 @@ def queue(frames, fps, service, slots, write=.012, disk=60, adaptive=False):
         if now >= duration-.5/fps:
             break
         released = [t for t in released if t > now]
-        memory = 6 if slots == 1 else 7
+        memory = 6 if slots == 1 else 10
         if len(released) >= memory+2:
             return 'RAM full',spills,peak
         start = max(now,worker)
@@ -221,7 +221,7 @@ def queue(frames, fps, service, slots, write=.012, disk=60, adaptive=False):
 
 
 def streaming():
-    for seconds,fps,service in [(3,30,.206414),(5,30,.206414),(9,15,.35),(15,15,.35),
+    for seconds,fps,service in [(3,30,.228474),(5,30,.206414),(9,15,.35),(15,15,.35),
                                 (30,15,.35),(60,10,.45),(120,5,.9),(600,2,.65),(30,1,.45)]:
         result = queue(seconds*fps,fps,service,2 if seconds < 9 else 1)
         assert result[:2] == ('drained',0),result
@@ -241,10 +241,10 @@ def streaming():
     assert queue(450,15,.8,1,disk=0)[0] == 'disk full'
     # Worst state is Trails. Include staging, queue storage and both pyramids.
     pyramid = sum(4032//2**i*ceil(3024/2**i)*4 for i in range(1,6))
-    for copies in [12,15]:
+    for copies in [15]:
         delta = 4032*3024*(64+copies*1.5)+pyramid+112*2**20
         assert delta+311_118_000 < 1450*2**20
-    raw = 4032*3024*38+4224*3024*(2*8+2)+288*2**20
+    raw = 4032*3024*54+4224*3024*(2*8+2)+288*2**20
     assert raw+311_118_000 < 1450*2**20
     print('PASS eight-frame RAW reserve %.2f MiB' % (raw/2**20))
     print('PASS FIFO partial flush, %d stress spills, bounded exhaustion, %.2f MiB long-run reserve' %

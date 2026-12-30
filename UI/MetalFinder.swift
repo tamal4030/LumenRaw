@@ -110,7 +110,7 @@ struct FinderView: View {
         GeometryReader { geo in
             let size = geo.size
             let rotation = model.rotation
-            let flags = OverlaySettings(rotation: rotation, zebra: model.zebras,
+            let flags = OverlaySettings(rotation: rotation, zebra: model.zebras && !model.longMode && !model.plan.high,
                                         peak: model.peaking.visible(model.plan.lens, adjusting: model.trimming),
                                         loupePeak: model.peaking.visible(model.plan.lens, adjusting: model.trimming),
                                         scope: model.scope, ratio: model.plan.ratio)
@@ -170,7 +170,7 @@ struct FinderView: View {
                 .font(.caption.bold()).padding(.bottom, size.width > size.height && model.dial != nil ? 102 : 12).allowsHitTesting(false)
             }
             .overlay(alignment: .topLeading) {
-                if model.scope != .off && !model.recording && !(model.longMode && model.long.raw && model.suggestDark) {
+                if model.scope != .off && (!model.scope.sensor || (!model.longMode && !model.plan.high)) && !model.recording && !(model.longMode && model.long.raw && model.suggestDark) {
                     LiveHistogram(live: model.live, mode: model.scope)
                         .frame(width: 122, height: 58).padding(7)
                         .background(.black.opacity(0.53), in: .rect(cornerRadius: 12)).padding(12)
@@ -243,7 +243,16 @@ struct Histogram: View {
     let mode: ScopeMode
     var body: some View {
         Canvas { context, size in
-            let channels = mode == .rgb ? [0, 1, 2] : [3]
+            if mode == .wave {
+                guard bins.count == 128*64 else { return }
+                let w = size.width/128, h = size.height/64
+                for i in bins.indices where bins[i] > 0 {
+                    let rect = CGRect(x: CGFloat(i%128)*w,y: CGFloat(i/128)*h,width: w,height: h)
+                    context.fill(Path(rect),with: .color(.mint.opacity(min(1,0.15+Double(bins[i])/120))))
+                }
+                return
+            }
+            let channels = mode == .rgb || mode == .raw ? [0, 1, 2] : [3]
             guard let last = channels.last, bins.count >= (last + 1) * 256 else { return }
             let colors: [Color] = [.red, .green, .blue, .white]
             let ceiling = CGFloat(max(1, bins[(channels[0] * 256)..<((last + 1) * 256)].max() ?? 1))
@@ -267,7 +276,12 @@ struct Histogram: View {
 private struct LiveHistogram: View {
     let live: LiveReadings
     let mode: ScopeMode
-    var body: some View { Histogram(bins: live.histogram, mode: mode) }
+    var body: some View {
+        Histogram(bins: live.histogram, mode: mode)
+            .overlay(alignment: .topTrailing) {
+                if mode.sensor { Text("RAW").font(.caption2.bold()).foregroundStyle(.white) }
+            }
+    }
 }
 
 private struct RecordingHUD: View {

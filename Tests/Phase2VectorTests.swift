@@ -10,7 +10,7 @@ enum Phase2VectorTests {
     }
 
     static func run() throws {
-        precondition(MemoryLayout<Calibration>.stride == 128)
+        precondition(MemoryLayout<Calibration>.stride == 272)
         precondition(MemoryLayout<Calibration>.offset(of: \.geometry) == 96)
         precondition(MemoryLayout<simd_float3x3>.stride == 48)
         precondition(MemoryLayout<LrawGyroSample>.stride == 96)
@@ -99,7 +99,7 @@ enum Phase2VectorTests {
         options.tripod = false
         for duration in LongSettings.durations {
             options.seconds = duration
-            if duration == 0 || duration >= 60 { precondition(options.bracketLimit == 1) }
+            if duration == 0 || duration >= 60 { precondition(options.bracketLimit == 4) }
             if duration == 3 { precondition(options.bracketLimit == 3) }
             let pace = options.pacing(low, controls: Controls(iso: 35), lens: .wide, minimumFPS: 1)
             precondition(options.raw && pace.fps == 1 && pace.seconds == 1 && pace.iso == 35)
@@ -157,7 +157,7 @@ enum Phase2VectorTests {
         precondition(options.pacing(base,controls: Controls(),lens: .wide,minimumFPS: 1).excessStops > 9)
         precondition(options.pacing(low,controls: Controls(),lens: .wide,minimumFPS: 1).excessStops == 0)
         options.seconds = 9
-        precondition(options.bracketLimit == 8 && options.stallTimeout == 16)
+        precondition(options.bracketLimit == 4 && options.stallTimeout == 10)
         precondition(options.fitsMemory(footprint: 311_118_000,available: 2_803_349_160))
         for lens in RearLens.allCases {
             let floorISO = lens.iso.lowerBound

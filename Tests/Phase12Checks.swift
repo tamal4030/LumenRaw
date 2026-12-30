@@ -89,7 +89,7 @@ enum Phase12Checks {
         precondition(layout.offset == 33 && layout.sameOrigin && layout.bufferPhase == 3)
         precondition(trimmed.offset == 0 && !trimmed.sameOrigin && trimmed.bufferPhase == 0)
         precondition((try? SensorLayout(buffer: full, bytesPerRow: 30, image: full, area: area, gate: size)) == nil)
-        let skies: [SIMD3<Float>] = [SIMD3(0.75, 1, 0.80), SIMD3(0.94, 0.96, 0.94), SIMD3(1, 1, 1)]
+        let skies: [SIMD3<Float>] = [SIMD3(0.35,0.55,0.74), SIMD3(0.72,0.45,0.18), SIMD3(1,1,1)]
         let daylight: [Double] = [0.5, 1, 1 / 1.7]
         var tags: [Int: [Double]] = [
             256: [16], 257: [12], 50829: area, 258: [14], 33421: [2, 2], 33422: [2, 1, 1, 0],
@@ -110,7 +110,7 @@ enum Phase12Checks {
         let warm = try BayerCalibration(tags, bayer: .rggb, kelvin: 3000, layout: inset)
         precondition(warm.gains.min() == 1 && warm.gains.y > 1)
         let gray = SIMD3<Float>(repeating: 0.18)
-        precondition(simd_length(profile.renderPatch(profile.neutral * gray) - gray) < 0.0001)
+        precondition(simd_length(profile.transform * (profile.neutral * gray * profile.gains) - gray) < 0.0001)
         let device = MTLCreateSystemDefaultDevice()
         if device == nil { print("SKIP  No host Metal device. Running CPU patch checks.") }
         for sky in skies {
@@ -134,8 +134,10 @@ enum Phase12Checks {
             }
             let raw = SIMD3(code(3), (code(1) + code(2)) / 2, code(0))
             precondition(simd_length(raw - sky) < 0.0002)
-            let rgb = profile.renderPatch(raw)
-            precondition(rgb.min() > 0 && rgb.max() <= 1.00001 && abs(rgb.x - rgb.y) < 0.01 && abs(rgb.z - rgb.y) < 0.01)
+            if sky.max() < profile.clip {
+                let rgb = profile.transform * (raw * profile.gains)
+                precondition(rgb.max()-rgb.min() > 0.1)
+            }
             if let device {
                 try shaders(device, profile, layout, storage)
                 // Vertical black-to-sky boundary. White reconstruction may not
@@ -149,7 +151,7 @@ enum Phase12Checks {
                 try shaders(device, profile, layout, storage, edge: true)
             }
         }
-        if device != nil { print("PASS  Production Metal MHC kernel, padded Bayer sky patches") }
+        if device != nil { print("PASS  Production Metal opposed/RCD kernel, padded Bayer sky patches") }
     }
 
     static func shaders(_ device: MTLDevice, _ profile: BayerCalibration,
@@ -158,7 +160,9 @@ enum Phase12Checks {
         let common = try String(contentsOfFile: "Metal/BayerPipeline.h", encoding: .utf8)
         let source = try String(contentsOfFile: "Metal/Demosaic.metal", encoding: .utf8)
             .replacingOccurrences(of: "#include \"BayerPipeline.h\"", with: common)
-        let library = try device.makeLibrary(source: source, options: nil)
+        let options = MTLCompileOptions()
+        options.mathMode = .safe
+        let library = try device.makeLibrary(source: source, options: options)
         let queue = device.makeCommandQueue()!
         let command = queue.makeCommandBuffer()!
         let size = layout.origin.size
@@ -179,10 +183,24 @@ enum Phase12Checks {
         var data = profile.constants(crop: crop, scale: scale, look: look)
         let count = ((size.width + 14) / 15) * ((size.height + 14) / 15)
         let samples = device.makeBuffer(length: count * 16, options: .storageModeShared)!
+        let mono = texture(.r32Float), camera = texture(.rgba32Float)
+        for name in ["prepareBayer","demosaicBayer"] {
+            let pass = command.makeComputeCommandEncoder()!
+            pass.setComputePipelineState(try device.makeComputePipelineState(function: library.makeFunction(name: name)!))
+            let inputs = name == "prepareBayer" ? [raw,mono] : [mono,mono,camera]
+            for (i,t) in inputs.enumerated() { pass.setTexture(t,index: i) }
+            pass.setBytes(&data,length: MemoryLayout<Calibration>.stride,index: 0)
+            if name == "demosaicBayer" {
+                var n: Float = 0
+                pass.setBytes(&n,length: 4,index: 1)
+            }
+            pass.dispatchThreads(region.size,threadsPerThreadgroup: MTLSize(width: 4,height: 4,depth: 1))
+            pass.endEncoding()
+        }
         let pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "developBayer")!)
         let encoder = command.makeComputeCommandEncoder()!
         encoder.setComputePipelineState(pipeline)
-        encoder.setTexture(raw, index: 0)
+        encoder.setTexture(camera, index: 0)
         encoder.setTexture(output, index: 1)
         encoder.setBuffer(samples, offset: 0, index: 1)
         encoder.setBytes(&data, length: MemoryLayout<Calibration>.stride, index: 0)
@@ -198,22 +216,16 @@ enum Phase12Checks {
         for index in 0..<size.pixels {
             let start = 4 * index
             let rgb = pixels[start..<(start + 3)]
+            let x = index % size.width
             if ramp {
-                // Compare the middle of each 8-pixel patch to the CPU curve.
-                let x = index % size.width
-                guard x % 8 == 4 else { continue }
-                let value = profile.normalized(storage[x], site: 0, scale: scale)
-                let expected = profile.renderPatch(SIMD3(repeating: value), look: look)
-                for i in 0..<3 {
-                    let encoded = Float(pixels[start + i]) / 65535
-                    let linear = encoded <= 0.04045 ? encoded / 12.92 : pow((encoded + 0.055) / 1.055, 2.4)
-                    precondition(abs(linear - expected[i]) < 0.002)
+                if x%8 == 4 && x > 8 {
+                    precondition(Int(pixels[start+1])+4 >= Int(pixels[start-31]))
                 }
-            } else if edge && index % size.width < size.width / 2 {
+            } else if edge && x < size.width/2-2 {
                 precondition(rgb.max()! < 10000)
-            } else {
-                precondition(rgb.min()! > 0)
-                if !edge || index % size.width > size.width / 2 + 2 {
+            } else if !edge || x >= size.width/2+2 {
+                precondition(rgb.max()! > 10000)
+                if !edge && storage[layout.offset + min(x,size.width-1)] >= UInt16((profile.white-1)/scale) {
                     precondition(Int(rgb.max()!) - Int(rgb.min()!) < 300)
                 }
             }

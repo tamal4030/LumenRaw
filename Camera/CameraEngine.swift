@@ -44,8 +44,16 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate, @unc
         if resume { continuation.resume(throwing: CameraFailure("Camera stopped delivering photos. Please retry.")) }
     }
 
+    nonisolated func photoOutput(_ output: AVCapturePhotoOutput,
+                                 willCapturePhotoFor settings: AVCaptureResolvedPhotoSettings) {
+        if control != nil { LogStore.shared.notice("RAW willCapture id=\(settings.uniqueID)") }
+    }
+
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
+        if control != nil {
+            LogStore.shared.notice("RAW processed id=\(photo.resolvedSettings.uniqueID) pts=\(photo.timestamp.seconds)")
+        }
         control?.receivedPhoto()
         let raw = photo.isRawPhoto
         let still = CapturedStill(photo: photo, shot: shot)
@@ -643,6 +651,7 @@ extension CameraEngine {
         settings.photoQualityPrioritization = .speed
         settings.maxPhotoDimensions = CMVideoDimensions(width: 4032,height: 3024)
         defer { receiver = nil }
+        LogStore.shared.notice("RAW trigger id=\(settings.uniqueID) count=\(count)")
         return try await capture(output,settings,shot,expected: count)
     }
 
@@ -767,7 +776,7 @@ extension CameraEngine {
             }
             guard !session.isInterrupted else { throw CameraFailure("Session interrupted during restoration.") }
             try restorePreview(d, controls, hdr: oldHDR, hdrValue: oldHDRValue, boost: oldBoost, smoothFocus: oldFocus)
-            let deadline = ContinuousClock.now.advanced(by: .milliseconds(options.raw ? 1200 : 500))
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(options.raw ? 3200 : 500))
             repeat {
                 // Dispatch delay also runs when the parent task was cancelled.
                 await withCheckedContinuation { done in
@@ -894,18 +903,30 @@ extension CameraEngine {
         do {
             try await withTaskCancellationHandler {
                 if options.raw {
-                    while control.exit == .running {
-                        let total = options.calibration ? 5 : options.seconds
-                        let remaining = total > 0 ? min(options.bracketLimit,total-control.progress.count) : 1
-                        let batch = try await bulbBracket(shot,remaining: remaining)
+                    let total = options.calibration ? 5 : options.seconds
+                    var requested = 0
+                    func requestSize() -> Int {
+                        let limit = CapturePressure.current == .nominal || options.calibration ? options.bracketLimit : 2
+                        return total == 0 ? limit : min(limit,total-requested)
+                    }
+                    var batch = try await bulbBracket(shot,remaining: requestSize())
+                    while !batch.isEmpty {
+                        requested += batch.count
+                        let next = requestSize()
+                        // One AVF delegate at a time. Structured concurrency
+                        // drains the outstanding request even on a stack error.
+                        let overlap = next > 0 && control.exit == .running && CapturePressure.current == .nominal
+                        async let incoming: [CapturedStill] = overlap ? bulbBracket(shot,remaining: next) : []
                         for still in batch {
                             guard control.exit == .running || control.exit == .stop else { break }
                             try await gpu.consume(still: still)
                         }
-                        if !options.calibration && options.seconds > 0 && control.progress.count >= options.seconds {
-                            control.end(.stop)
-                        }
-                        if CapturePressure.current == .serious { try await Task.sleep(for: .milliseconds(250)) }
+                        batch.removeAll()
+                        let delivered = try await incoming
+                        if next == 0 { control.end(.stop) }
+                        guard control.exit == .running else { break }
+                        if overlap { batch = delivered }
+                        else { batch = try await bulbBracket(shot,remaining: requestSize()) }
                     }
                 } else {
                     video.setSampleBufferDelegate(delivery,queue: frames)

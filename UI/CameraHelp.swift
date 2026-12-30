@@ -37,20 +37,20 @@ enum HelpTopic {
             ("Dark-Frame Noise Cleanup", "Measures sensor heat noise with the lens covered. Only matching lens, ISO and temperature profiles are applied.",
              "Calibrate before a long night exposure for cleaner blacks.")
         case .look:
-            ("Look", "Natural lifts midtones and softens highlights. Flat keeps linear midtones. Looks apply to 12 MP TIFF, HEIC and JPEG.",
-             "Use Natural for sharing or Flat for editing.")
+            ("Look", "Natural, Natural-Soft and Classic Chrome roll off bright colors. Flat keeps linear midtones. Looks apply to 12 MP TIFF, HEIC and JPEG.",
+             "Use Natural for sharing or Flat for editing. LONG EXP inherits this choice.")
         case .resolution:
             ("Resolution", "12 MP uses the Bayer sensor data. The 1× camera can also request a processed 48 MP image.",
              "Choose 48 MP in bright light for small details or 12 MP for RAW.")
         case .zebras:
-            ("Zebras", "Stripes mark very bright areas in the preview.",
-             "Reduce exposure if stripes cover important highlight detail.")
+            ("Zebras", "Amber marks the RAW safety limit. White marks sensor clipping before white balance. Updated from periodic unsaved 12 MP stills.",
+             "RAW ETTR measures highlights and sets manual shutter and ISO for a quarter stop of headroom. Return both to Auto to resume metering.")
         case .peaking:
             ("Focus peaking", "Highlights sharp edges. Auto shows them while you adjust focus.",
              "Turn it on when focusing manually with the 1× camera.")
         case .histogram:
             ("Histogram", "Shows brightness from shadows on the left to highlights on the right, together or by color.",
-             "Choose RGB to watch for clipping in a single color.")
+             "RAW RGB and RAW Wave sample unsaved Bayer stills about once a second. The preview may pause and the camera may click. RGB and Luma use live video.")
         }
     }
 }

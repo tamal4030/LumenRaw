@@ -8,6 +8,7 @@ enum Phase13Checks {
     static func run() throws {
         try ultraWide()
         try highlights()
+        try opticsAndNoise()
         try gainMaps()
         print("PASS  Phase 1.3 active SOF3 samples, measured clipping, tone curves and HDR map crops")
     }
@@ -119,46 +120,53 @@ enum Phase13Checks {
         precondition(!trimmed.sameOrigin && sample.prefixX == 4 && inferred.factor == 0.25)
     }
 
+    private static func opticsAndNoise() throws {
+        let bytes = Data(base64Encoded: "AAAAAgAAAA4BAwAAAAAAAAAAALAAAAABP/BZROAAAAAAAAAAAAAAAL/S8NEIH5LjAAAAAAAAAAA/71Z4xCOBZQAAAAAAAAAAv/LaSiIZmeYAAAAAAAAAAD/pYYnmAciLAAAAAAAAAAC/qhgIE/sv+QAAAAAAAAAAv8+Z+CdtNBsAAAAAAAAAAD+4FRINjQTTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/AAAAAAAAA/4AAAAAAAAD/gAAAAAAAAAAAAAQAAAAMBAwAAAAAAAAAAADhAC3+tYAAAAL//KDdgAAAAQCKXjSAAAADAM49i4AAAAEArP7mAAAAAP9/rz+uCcvY/4BMl17VGDg==")!
+        var optics = OpticalParams()
+        try optics.parse(bytes)
+        precondition(optics.k3.w == 1 && optics.warp == SIMD4(0.5,0.5,0,1))
+        precondition(abs(optics.radial.x-3.4373424) < 0.00001 && optics.vignette.w == 1)
+        for length in [1,4,175,194,267] {
+            var broken = OpticalParams()
+            precondition((try? broken.parse(Data(bytes.prefix(length)))) == nil)
+        }
+        // Independent seeded pairs with known S and O on every CFA phase.
+        var state: UInt64 = 13
+        func uniform() -> Double {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Double(state >> 32)/4294967296.0
+        }
+        let slope = 0.00012, floor = 0.000001
+        var points = [PhotonTransfer]()
+        for signal in [0.025,0.045,0.08,0.13,0.20,0.30,0.42,0.54] {
+            let amplitude = sqrt(3*(slope*signal+floor))
+            let a = (0..<16384).map { _ in signal + amplitude*(2*uniform()-1) }
+            let b = (0..<16384).map { _ in signal + amplitude*(2*uniform()-1) }
+            let sample = PhotonTransfer(a,b,phase: 1,dark: false)
+            points.append(sample)
+            let repeated = a.indices.map { a[$0/8*8] }
+            let correlated = PhotonTransfer(repeated,b,phase: 1,dark: false)
+            precondition(abs(correlated.rhoX) > 0.05 && !correlated.valid(clip: 0.83354))
+        }
+        let fit = PhotonTransfer.fit(points,floor: floor)!
+        precondition(abs(fit/slope-1) < 0.04)
+    }
+
     private static func highlights() throws {
         let c = try profile(.bggr)
         precondition(c.clip == 0.83354 && c.safeClip == 0.78353 && simd_length(c.gains - SIMD3(2.28, 1, 1.88)) < 0.0001)
         precondition(CapturePlan().look == .natural && !CapturePlan().rendersBayer)
-        let shadow = c.neutral * Float(0.05)
-        precondition(c.renderPatch(.zero, look: .natural) == .zero)
-        precondition(c.renderPatch(shadow, look: .natural).min() > 0.078)
-        precondition(abs(c.renderPatch(shadow, look: .flat).y - 0.05 / c.clip) < 0.0001)
-        let mid = c.neutral * Float(0.18)
-        let stops = log2(c.renderPatch(mid, look: .natural).y / c.renderPatch(mid, look: .flat).y)
-        precondition(stops > 0.35 && stops < 0.45)
-        let high = c.neutral * Float(0.78)
-        precondition(c.renderPatch(high, look: .natural).y < c.renderPatch(high, look: .flat).y)
-        var previous: Float = 0
-        for i in 0...2000 {
-            let raw = c.neutral * (0.72 + Float(i) * 0.0001)
-            let y = c.renderPatch(raw, look: .natural).y
-            if i > 0 { precondition(y > previous && y - previous < 0.0002) }
-            previous = y
-        }
-        let clip = c.normalized(3578, site: 0, scale: 1)
+        let d65 = BayerCalibration.mired(SIMD3(0.950456,1,1.089058))!
+        precondition(abs(1e6/d65-6504) < 10)
+        let neutral = c.transform * (c.neutral*c.gains)
+        precondition(simd_length(neutral-SIMD3(repeating: 1)) < 0.002)
         for look in ZeroProcessLook.allCases {
-            for raw in [SIMD3(repeating: clip), SIMD3(0.4, clip, 0.45), SIMD3(clip, 0.5, 0.4), SIMD3(0.4, 0.5, clip)] {
-                let rgb = c.renderPatch(raw, look: look)
-                precondition(rgb.min() > 0 && rgb.max() <= 1.00001 && abs(rgb.x - rgb.y) < 0.01 && abs(rgb.z - rgb.y) < 0.01)
-            }
-            var last: Float = 0
-            for code in 528...3578 {
-                let value = c.normalized(UInt16(code), site: 0, scale: 1)
-                let rgb = c.renderPatch(SIMD3(repeating: value), look: look)
-                let y = simd_dot(rgb, SIMD3(0.2289746, 0.6917385, 0.0792869))
-                precondition(y >= last - 0.00001 && y - last < 0.005)
-                last = y
-            }
             guard let device = MTLCreateSystemDefaultDevice() else { continue }
             let size = PixelSize(width: 256, height: 8)
             let layout = try SensorLayout(buffer: size, bytesPerRow: 512, image: size, area: [], gate: size)
             var storage = [UInt16](repeating: 3578 * 4, count: size.pixels)
             try Phase12Checks.shaders(device, c, layout, storage, scale: 0.25, look: look)
-            // Only green clips. The red and blue sites must still be neutral.
+            // Only green clips. Preserve distinct red and blue measurements.
             for i in storage.indices {
                 let green = (i % 2) != ((i / size.width) % 2)
                 storage[i] = green ? 3578 * 4 : 1900 * 4

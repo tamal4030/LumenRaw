@@ -113,10 +113,16 @@ struct RawDeveloper: StillDeveloping {
             guard max(dimensions.width, dimensions.height) <= 16384 else { throw CameraFailure("Texture too large.") }
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: dimensions.width,
                                                                height: dimensions.height, mipmapped: false)
-            desc.storageMode = .shared
+            desc.storageMode = format == .r16Uint ? .shared : .private
             desc.usage = format == .r16Uint ? .shaderRead : [.shaderRead, .shaderWrite]
             guard let result = device.makeTexture(descriptor: desc) else { throw CameraFailure("RAW allocation failed.") }
             return result
+        }
+        // Include the uncompressed signed mosaic and camera RGB, output
+        // master, DNG inspection and driver headroom in this pass budget.
+        let reserve = size.pixels*22 + crop.size.pixels*8 + 128*1024*1024
+        guard LRProcessFootprint() < UInt64(LongSettings.peakLimit-reserve) else {
+            throw CameraFailure("Free memory before developing RAW.")
         }
         let raw = try texture(.r16Uint, size)
         var constants = try autoreleasepool {
@@ -144,9 +150,27 @@ struct RawDeveloper: StillDeveloping {
             throw CameraFailure("Cannot allocate linear RGB samples.")
         }
         guard let command = queue.makeCommandBuffer() else { throw CameraFailure("Metal is busy.") }
+        let cache = try PipelineCache.shared()
+        let mosaic = try texture(.r32Float,size)
+        let camera = try texture(.rgba32Float,size)
+        for name in ["prepareBayer","demosaicBayer"] {
+            let pipeline = try cache.pipeline(name)
+            guard let pass = command.makeComputeCommandEncoder() else { throw CameraFailure("Cannot prepare RAW.") }
+            pass.setComputePipelineState(pipeline)
+            let planes = name == "prepareBayer" ? [raw,mosaic] : [mosaic,mosaic,camera]
+            for (index,plane) in planes.enumerated() { pass.setTexture(plane,index: index) }
+            pass.setBytes(&constants,length: MemoryLayout<Calibration>.stride,index: 0)
+            if name == "demosaicBayer" {
+                var frames: Float = 0
+                pass.setBytes(&frames,length: 4,index: 1)
+            }
+            pass.dispatchThreads(MTLSize(width: size.width,height: size.height,depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 16,height: 16,depth: 1))
+            pass.endEncoding()
+        }
         guard let encoder = command.makeComputeCommandEncoder() else { throw CameraFailure("Metal encoder unavailable.") }
         encoder.setComputePipelineState(color)
-        encoder.setTexture(raw, index: 0)
+        encoder.setTexture(camera, index: 0)
         encoder.setTexture(result, index: 1)
         encoder.setBuffer(samples, offset: 0, index: 1)
         encoder.setBytes(&constants, length: MemoryLayout<Calibration>.stride, index: 0)

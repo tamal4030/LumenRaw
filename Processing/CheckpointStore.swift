@@ -13,6 +13,7 @@ struct LongImage: @unchecked Sendable {
     let start: Double
     let shutter: Double
     let dark: Bool
+    var noise = SIMD2<Float>.zero
 
     var effective: Double { Double(frames) * shutter }
     // A one-second frame can already exceed the meter at minimum ISO.

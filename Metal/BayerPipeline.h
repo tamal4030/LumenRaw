@@ -3,145 +3,143 @@
 #include <metal_stdlib>
 using namespace metal;
 
-namespace bayer {
-static constant float3 p3Luma = float3(0.2289746f, 0.6917385f, 0.0792869f);
-inline float high(float3 v) { return max(v.r, max(v.g, v.b)); }
-inline float low(float3 v) { return min(v.r, min(v.g, v.b)); }
-inline uint site(int2 p) { return uint((p.x & 1) | ((p.y & 1) << 1)); }
-
-// Reflect without duplicating the boundary pixel, preserving CFA parity.
-inline uint2 reflectSite(int2 p, int2 last) {
-    return uint2(last - int2(abs(last - int2(abs(p)))));
-}
-
-struct Stencil {
-    float center;
-    float4 cross1; // left, right, up, down
-    float4 corners; // NW, SE, NE, SW
-    float4 cross2;
+struct OpticalParams {
+    float4 k0,k1,k2,k3;
+    float4 warp,tangent;
+    float4 radial,vignette;
+    float4 noise; // green S, O, ISO crossover, reserved
 };
+struct Calibration {
+    float4 black, reciprocalRange, gains;
+    float3x3 transform;
+    uint4 geometry;
+    float4 limits;
+    OpticalParams optics;
+};
+static_assert(sizeof(Calibration)==272, "Calibration stride");
+static_assert(__builtin_offsetof(Calibration, optics)==128, "Optics offset");
 
-// Use measured sensor codes only. Opposing support keeps an adjacent
-// specular reflection from bleaching the unlit side of an edge.
-inline float largestTap(float4 a) { return max(max(a.x,a.y),max(a.z,a.w)); }
-inline float supported(float4 a) { return max(min(a.x,a.y), min(a.z,a.w)); }
-inline float evidence(Stencil s) { return max(s.center, max(supported(s.cross1), supported(s.corners))); }
+namespace bayer {
+static constant float3 p3Luma = float3(0.2289746f,0.6917385f,0.0792869f);
+inline float high(float3 v) { return max(v.r,max(v.g,v.b)); }
+inline float low(float3 v) { return min(v.r,min(v.g,v.b)); }
+inline uint site(int2 p) { return uint((p.x&1)|((p.y&1)<<1)); }
+inline uint channel(int2 p,uint red) {
+    uint i=site(p)^red;
+    return i==3u ? 2u : min(i,1u);
+}
+inline uint2 reflectSite(int2 p,int2 last) {
+    return uint2(last-int2(abs(last-int2(abs(p)))));
+}
+inline float supported(float4 a) { return max(min(a.x,a.y),min(a.z,a.w)); }
 
-// Malvar-He-Cutler 5x5. Condition each tap by its CFA gain so the
-// Laplacian corrections transfer detail in the same units across colors.
-// All thirteen taps remain signed, including the negative filter lobes.
-inline float3 mhc(Stencil s, uint channel, float3 wb) {
-    bool green = channel == 1u || channel == 2u;
-    float own = green ? wb.g : (channel == 0u ? wb.r : wb.b);
-    float other = green ? wb.g : (channel == 0u ? wb.b : wb.r);
-    float h = green ? (channel == 1u ? wb.r : wb.b) : wb.g;
-    float v = green ? (channel == 1u ? wb.b : wb.r) : wb.g;
-    float c = s.center * own;
-    float4 a = s.cross1 * float4(h,h,v,v);
-    float4 b = s.cross2 * own;
-    float4 d = s.corners * other;
-    float hx = a.x+a.y, vy = a.z+a.w;
-    float xx = b.x+b.y, yy = b.z+b.w;
-    float diag = (d.x+d.y)+(d.z+d.w);
-    float3 rgb;
-    if (green) {
-        float horizontal = (5*c + 4*hx - xx - diag + 0.5f*yy) * 0.125f;
-        float vertical = (5*c + 4*vy - yy - diag + 0.5f*xx) * 0.125f;
-        rgb = channel == 1u ? float3(horizontal,c,vertical) : float3(vertical,c,horizontal);
-    } else {
-        float g = (4*c + 2*(hx+vy) - (xx+yy)) * 0.125f;
-        float opposite = (6*c + 2*diag - 1.5f*(xx+yy)) * 0.125f;
-        rgb = channel == 0u ? float3(c,g,opposite) : float3(opposite,g,c);
+inline float opposed(float a,float b) {
+    float r=0.5f*(pow(max(a,0.0f),1.0f/3.0f)+pow(max(b,0.0f),1.0f/3.0f));
+    return r*r*r;
+}
+
+inline float poly4(float4 k,float x,float carry) {
+    return (((carry*x+k.w)*x+k.z)*x+k.y)*x+k.x;
+}
+inline float pull(float r,constant OpticalParams& o) {
+    float t=clamp(r,o.warp.z,o.warp.w);
+    float top=(o.k3.z*t+o.k3.y)*t+o.k3.x;
+    float f=poly4(o.k0,t,poly4(o.k1,t,poly4(o.k2,t,top)));
+    if (!(f>0.001f)) return 1.0f;
+    return o.k3.w!=0.0f ? 1.0f/f : f;
+}
+inline float falloff(float r2,constant OpticalParams& o) {
+    return clamp(1.0f+o.tangent.w*r2*poly4(o.radial,r2,o.vignette.x),0.0f,16.0f);
+}
+inline float4 cubic(float t) {
+    float t2=t*t,t3=t2*t;
+    return float4(-0.5f*t+t2-0.5f*t3,1.0f-2.5f*t2+1.5f*t3,
+                  0.5f*t+2.0f*t2-1.5f*t3,0.5f*(t3-t2));
+}
+inline float2 relative(float2 point,float2 dim,float2 center) {
+    float2 c=dim*center;
+    return (point-c)/length(max(c,dim-c));
+}
+inline float3 lens(texture2d<float,access::read> rgb,uint2 at,constant OpticalParams& o) {
+    float2 dim=float2(float(rgb.get_width()),float(rgb.get_height()));
+    float2 point=float2(at)+0.5f;
+    float3 result;
+    if (o.tangent.z==0.0f) result=rgb.read(at).rgb;
+    else {
+        float2 c=dim*o.warp.xy;
+        float m=length(max(c,dim-c));
+        float2 d=(point-c)/m;
+        float r2=dot(d,d);
+        float2 tang=o.tangent.yx;
+        float2 pos=c+m*(d*pull(sqrt(r2),o)+r2*tang+2.0f*d*dot(d,tang))-0.5f;
+        pos=clamp(pos,float2(0),dim-1.0f);
+        int2 p=int2(pos);
+        float4 wx=cubic(fract(pos.x)),wy=cubic(fract(pos.y));
+        float3 lo(1e30f),hi(-1e30f);
+        result=float3(0);
+        for (int y=0;y<4;++y) {
+            float3 row(0);
+            for (int x=0;x<4;++x) {
+                int2 q=clamp(p+int2(x,y)-1,int2(0),int2(dim)-1);
+                float3 f=rgb.read(uint2(q)).rgb;
+                row+=wx[x]*f;
+                if (x>=1 && x<=2 && y>=1 && y<=2) { lo=min(lo,f); hi=max(hi,f); }
+            }
+            result+=wy[y]*row;
+        }
+        result=clamp(result,lo,hi);
     }
-    // On a steep neutral edge, alternating filter phases can produce a
-    // colored zipper. Trust the central measurement only where the nearest
-    // pair along the edge agrees with it and the same-color gradient is large.
-    float gradient = max(abs(b.x-b.y), abs(b.z-b.w));
-    float agreement = min(max(abs(a.x-c),abs(a.y-c)), max(abs(a.z-c),abs(a.w-c)));
-    // For a slanted step neither axis need be flat. Accept a two-level
-    // edge only when the same-color gradient is real and all intervening
-    // samples (including the opposite CFA color) agree with those levels.
-    float lo = min(c,-largestTap(-b)), hi = max(c,largestTap(b));
-    float stepError = max(largestTap(min(abs(a-lo),abs(a-hi))),
-                          largestTap(min(abs(d-lo),abs(d-hi))));
-    stepError = max(stepError,min(abs(c-lo),abs(c-hi)));
-    float strength = smoothstep(0.025f,0.12f,gradient) *
-                     (1.0f-smoothstep(0.015f,0.075f,min(agreement,stepError)/max(gradient,0.001f)));
-    // Fine neutral lines can have little two-pixel gradient at their
-    // extrema. Check three parallel runs for matching phase across colors
-    // before trusting the center at lower contrast.
-    float4 deviation = abs(a-float4(c,c,c,c));
-    float4 vertical = abs(d-a.xyyx);
-    float4 horizontal = abs(d-a.zwzw);
-    float vError = max(max(deviation.z,deviation.w),largestTap(vertical));
-    float hError = max(max(deviation.x,deviation.y),largestTap(horizontal));
-    float contrast = largestTap(deviation);
-    float line = smoothstep(0.0005f,0.002f,contrast) *
-                 (1.0f-smoothstep(0.04f,0.16f,min(vError,hError)/max(contrast,0.001f)));
-    return mix(rgb,float3(c),max(strength,line));
+    float2 v=relative(point,dim,o.vignette.yz);
+    return o.vignette.w==0.0f ? result : result*falloff(min(dot(v,v),1.0f),o);
 }
 
-// Reconstruct the unreliable chroma at constant P3 luminance. Fade most
-// chroma before the measured safety knee, including WB-amplified near misses.
-// A second, independent guard handles high post-matrix peaks and additive sums.
-inline float3 recover(float3 rgb, float measured, float2 limits) {
-    float y = dot(rgb,p3Luma);
-    float sensor = smoothstep(0.76f*limits.x,0.99f*limits.x,measured);
-    float clipped = smoothstep(limits.x,limits.y,measured);
-    float keep = (1.0f-0.99f*sensor)*(1.0f-clipped);
-    keep *= 1.0f-smoothstep(0.54f,0.91f,y);
-    keep *= 1.0f-smoothstep(0.82f,1.32f,high(rgb));
-    return y + (rgb-y)*keep;
-}
+constant float3x3 AGX_P3_IN = float3x3(
+    float3(0.650047f,0.138215f,0.086884f),float3(0.260556f,0.745977f,0.108831f),
+    float3(0.089397f,0.115808f,0.804285f));
+constant float3x3 AGX_P3_OUT = float3x3(
+    float3(1.673294f,-0.288017f,-0.141787f),float3(-0.569275f,1.467275f,-0.137046f),
+    float3(-0.104019f,-0.179258f,1.278833f));
 
-// Unit slope at the join. Keep distinct tones past the measured
-// 1.751 / 0.83354 normalized window peak for both PRO profiles.
-inline float shoulder(float y, float knee) {
-    if (y <= knee) return y;
-    if (y >= 2.20f) return 1.0f;
-    float room = 1.0f-knee;
-    float x = y-knee;
-    return knee + room*x/(room + (1.0f-room/(2.20f-knee))*x);
+inline float3 finiteLight(float3 v) {
+    return select(float3(0),clamp(v,0.0f,65504.0f),isfinite(v));
 }
-
-inline float naturalY(float y, float noiseToe) {
-    float toe = min(0.015f, max(0.010f, 4.0f*noiseToe));
-    float gain = 0.64f + 0.36f*smoothstep(0.0f,toe,y)
-               + 0.32f*smoothstep(0.015f,0.06f,y)*(1.0f-smoothstep(0.28f,0.65f,y));
-    if (y <= 0.65f) return y*gain;
-    return shoulder(y,0.65f);
+inline float3 tone(float3 rgb,uint look,float2 noise) {
+    rgb=select(float3(0),rgb,isfinite(rgb));
+    float y=max(0.0f,dot(rgb,p3Luma));
+    if (!(y>0.0f)) return float3(0);
+    // The noise model is in linear working units. Below 3 sigma,
+    // ease both the toe and chroma without imposing a positive black.
+    float sigma=sqrt(max(0.0f,noise.x*y+noise.y));
+    float sn=smoothstep(0.0f,max(1e-8f,3.0f*sigma),y);
+    rgb=mix(float3(y),rgb,sn)*(0.7f+0.3f*sn);
+    if (look==0u) {
+        float h=high(rgb);
+        float x=max(h-0.78f,0.0f);
+        return saturate(rgb*((h-x+0.22f*x/(0.22f+x))/max(h,1e-10f)));
+    }
+    float ev=look==2u ? 0.15f : (look==3u ? 0.35f : 0.0f);
+    float power=look==2u ? 1.10f : (look==3u ? 1.18f : 1.0f);
+    float sat=look==2u ? 1.08f : (look==3u ? 0.80f : 1.0f);
+    float3 v=max(AGX_P3_IN*(rgb*exp2(ev)),1e-10f);
+    float3 x=saturate((log2(v)+12.47393f)/16.5f);
+    float3 p=(((((15.5f*x-40.14f)*x+31.96f)*x-6.868f)*x+0.4298f)*x+0.1191f)*x;
+    p=pow(saturate(p/1.0009f),float3(power));
+    float l=dot(p,float3(0.2627f,0.6780f,0.0593f));
+    float3 out=AGX_P3_OUT*max(l+sat*(p-l),0.0f);
+    // Bring only outside-P3 values back along a line to neutral.
+    float extent=max((high(out)-l)/max(1.0f-l,1e-6f),(l-low(out))/max(l,1e-6f));
+    return pow(saturate(l+(out-l)/max(1.0f,extent)),float3(2.2f));
 }
-
-// Compress only the outlying chroma, along a constant-luminance line.
-// The rational join has unit slope and approaches the gamut limit smoothly.
-inline float3 gamut(float3 rgb, float y, float mapped, bool natural) {
-    if (y <= 0.0f || mapped <= 0.0f) return float3(0);
-    if (mapped >= 1.0f) return float3(1);
-    float saturation = (high(rgb)-low(rgb))/max(high(rgb),1e-7f);
-    float vibrance = natural ? 1.0f + 0.22f*saturate(1.0f-saturation) : 1.0f;
-    float keep = smoothstep(0.0f,0.015f,y)*(1.0f-smoothstep(0.56f,0.93f,y));
-    float3 chroma = (rgb-y)*(keep*vibrance*mapped/y);
-    float extent = max(high(chroma)/(1.0f-mapped),-low(chroma)/mapped);
-    float scale = extent > 0.8f ? (1.0f-0.04f/(extent-0.6f))/extent : 1.0f;
-    return saturate(mapped+chroma*scale);
+inline float3 hdrPair(float3 scene,float3 sdr) {
+    // A single bounded luminance gain preserves the rendered hue. Anchor
+    // the entire shadow range to the base, even in a missing RGB channel.
+    float light=dot(finiteLight(scene),p3Luma);
+    float gain=1.0f+smoothstep(0.25f,0.75f,dot(sdr,p3Luma))*clamp(light-1.0f,0.0f,7.0f);
+    return finiteLight(sdr*gain);
 }
-
-inline float3 proDisplay(float3 rgb, bool natural, float toe) {
-    float y = dot(rgb,p3Luma);
-    return gamut(rgb,y,natural ? naturalY(y,toe) : shoulder(y,0.78f),natural);
-}
-
-inline float3 longDisplay(float3 rgb) {
-    float y = dot(rgb,p3Luma);
-    // Integrations have no finite sensor white. Retain their extended
-    // luminance in the snapshot and roll off only the display branch.
-    float mapped = y <= 0.65f ? y : 1.0f-0.1225f/(y-0.30f);
-    return gamut(rgb,y,mapped,false);
-}
-
 inline float3 encodeP3(float3 linear) {
     return select(1.055f*pow(max(linear,0.0f),float3(1.0f/2.4f))-0.055f,
-                  12.92f*linear,linear <= 0.0031308f);
+                  12.92f*linear,linear<=0.0031308f);
 }
 }
 #endif

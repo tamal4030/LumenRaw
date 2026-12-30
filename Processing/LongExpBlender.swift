@@ -61,6 +61,7 @@ private final class OwnedMTLTexture: @unchecked Sendable {
 private final class VideoBacklog: @unchecked Sendable {
     static let bytes = PixelSize.gate.pixels * 3 / 2
     private let storage: MTLBuffer
+    private let extra: MTLBuffer?
     private let readSlot: Int
     private let free: OSAllocatedUnfairLock<[Int]>
     private static let diskLimit = 60
@@ -73,9 +74,10 @@ private final class VideoBacklog: @unchecked Sendable {
 
     func fence() { writer.sync {} }
 
-    init(_ storage: MTLBuffer) throws {
+    init(_ storage: MTLBuffer, extra: MTLBuffer?) throws {
+        self.extra = extra
         self.storage = storage
-        let n = storage.length / Self.bytes - 1
+        let n = storage.length / Self.bytes + (extra?.length ?? 0) / Self.bytes - 1
         guard n >= LongSettings.batchSize+2 else { throw CameraFailure("Video staging memory unavailable.") }
         readSlot = n
         free = OSAllocatedUnfairLock(initialState: Array(0..<n))
@@ -103,7 +105,9 @@ private final class VideoBacklog: @unchecked Sendable {
     deinit { close(fd) }
 
     private func address(_ index: Int) -> UnsafeMutableRawPointer {
-        storage.contents().advanced(by: index * Self.bytes)
+        let split = storage.length / Self.bytes
+        if index >= split, let extra { return extra.contents().advanced(by: (index-split)*Self.bytes) }
+        return storage.contents().advanced(by: index * Self.bytes)
     }
 
     func copy(_ buffer: CVPixelBuffer, control: ExposureControl) throws -> Ticket {
@@ -250,6 +254,8 @@ final class MetalComputeEngine: @unchecked Sendable {
     private var warnedColor = false
     private let frame: MTLTexture
     private let sensor: MTLTexture?
+    private let cameraRGB: MTLTexture?
+    private var calibration: Calibration?
     private let states: [MTLTexture]
     private let pyr: [[MTLTexture]]
     private let dark: MTLTexture
@@ -289,7 +295,9 @@ final class MetalComputeEngine: @unchecked Sendable {
               MemoryLayout<ResolveParams>.offset(of: \.limits) == 80,
               MemoryLayout<ResolveParams>.offset(of: \.matrix) == 32,
               MemoryLayout<simd_float3x3>.stride == 48,
-              MemoryLayout<Calibration>.stride == 128,
+              MemoryLayout<OpticalParams>.stride == 144,
+              MemoryLayout<Calibration>.offset(of: \.optics) == 128,
+              MemoryLayout<Calibration>.stride == 272,
               MemoryLayout<Calibration>.offset(of: \.geometry) == 96 else { throw failure }
         self.queue = queue
         self.run = run
@@ -330,6 +338,7 @@ final class MetalComputeEngine: @unchecked Sendable {
         // video is never bound by a fused video kernel.
         frame = try texture(.r32Float,opt.raw ? 4032 : 1,opt.raw ? 3024 : 1)
         sensor = try opt.raw ? texture(.r16Uint,shared: true) : nil
+        cameraRGB = try opt.raw && !opt.calibration ? texture(.rgba32Float) : nil
         var formats: [MTLPixelFormat] = []
         if !opt.calibration {
             switch opt.style {
@@ -355,7 +364,10 @@ final class MetalComputeEngine: @unchecked Sendable {
         if run.code == StreamCode.full {
             guard let reserved else { throw failure }
             let storage = try (opt.reusesSnapshot ? reserved : buffer(LongSettings.backlogFrames * VideoBacklog.bytes))
-            backlog = try VideoBacklog(storage)
+            // Build 12 hit nine queued frames at the tail of a 90-frame run.
+            // Reserve ten RAM tickets before the two asynchronous spill slots.
+            let extra = try opt.reusesSnapshot ? buffer(LongSettings.shortReserve * VideoBacklog.bytes) : nil
+            backlog = try VideoBacklog(storage,extra: extra)
         } else { backlog = nil }
         // P010 goes directly to the same kernel as a single observation.
         let staged = run.code == StreamCode.full ? LongSettings.batchSize : 0
@@ -377,7 +389,7 @@ final class MetalComputeEngine: @unchecked Sendable {
             }
         }
         pyr = levels
-        resolve = ResolveParams(flags: SIMD4(UInt32(opt.style.rawValue),opt.raw ? 1 : 0,0,0))
+        resolve = ResolveParams(flags: SIMD4(UInt32(opt.style.rawValue),run.shot.plan.look.index,0,0))
     }
 
     private func encode(_ command: MTLCommandBuffer, _ name: String, _ textures: [MTLTexture],
@@ -483,6 +495,11 @@ final class MetalComputeEngine: @unchecked Sendable {
         resolve.gains = c.gains
         resolve.matrix = c.transform
         resolve.flags.w = c.geometry.z
+        if training == nil {
+            calibration = c
+            try encode(cmd,"prepareBayer",[sensor,frame]) { setUniform(c,$0,0) }
+            return
+        }
         var p = LRLinearizeParams()
         p.blackLevel0 = c.black.x; p.blackLevel1 = c.black.y
         p.blackLevel2 = c.black.z; p.blackLevel3 = c.black.w
@@ -490,7 +507,9 @@ final class MetalComputeEngine: @unchecked Sendable {
         p.exposureScale = 1
         p.physClipPostBL = c.limits.y
         p.rawShift = c.gains.w == 0.0625 ? 2 : 0
-        p.rawMask = c.gains.w == 1 ? 0xfff : 0x3fff
+        // SensorSamples already verified the alignment against the DNG.
+        // Preserve every non-padding bit when building a dark master.
+        p.rawMask = UInt32(UInt16.max) >> p.rawShift
         p.dngScaleFactor = c.gains.w * Float(1 << p.rawShift)
         try encode(cmd,"linearize_raw_bayer",[sensor,frame]) { setUniform(p,$0,0) }
     }
@@ -547,8 +566,9 @@ final class MetalComputeEngine: @unchecked Sendable {
             }
         case .lowLightBulb:
             var p = LRBulbParams()
-            p.sigmaReadLin = BayerCalibration.readNoise(rawISO ?? run.shot.reading.iso)
-            p.shotNoiseA = Float((rawISO ?? run.shot.reading.iso)/100/3567)
+            guard let calibration else { throw CameraFailure("Missing Bulb calibration.") }
+            p.sigmaReadLin = sqrt(calibration.optics.noise.y)
+            p.shotNoiseA = calibration.optics.noise.x
             p.kNegGuard = 6; p.kTempReject = opt.meteors ? 0 : 5.5
             p.frameShutterSec = Float(run.shot.reading.seconds)
             p.kappaDark = hasDark ? 1 : 0
@@ -574,6 +594,7 @@ final class MetalComputeEngine: @unchecked Sendable {
               previewFree.wait(timeout: .now()) == .success else { return }
         lastPreview = now
         let params = resolve
+        let previewFrame = count+1
         inFlight.enter()
         previewWorker.async { [self] in
             autoreleasepool {
@@ -588,6 +609,9 @@ final class MetalComputeEngine: @unchecked Sendable {
                 uniforms.flags.z = view.flags.rotation
                 guard renderPreview(target,cmd,&uniforms) else { return }
                 cmd.addCompletedHandler { @Sendable [self] _ in
+                    if params.flags.x == 2 {
+                        LogStore.shared.notice("Bulb preview completed frame=\(previewFrame)")
+                    }
                     previewFree.signal()
                     inFlight.leave()
                 }
@@ -752,7 +776,10 @@ final class MetalComputeEngine: @unchecked Sendable {
         inFlight.enter()
         Task { [inFlight,snapshotFree] in
             defer { snapshotFree.signal(); inFlight.leave() }
-            do { try await CheckpointStore.shared.save(image) }
+            do {
+                try await CheckpointStore.shared.save(image)
+                LogStore.shared.notice("Checkpoint saved frames=\(image.frames)")
+            }
             catch { LogStore.shared.error("Checkpoint | \(error.localizedDescription)") }
         }
     }
@@ -774,11 +801,14 @@ final class MetalComputeEngine: @unchecked Sendable {
             guard let cmd = queue.makeCommandBuffer() else { throw CameraFailure("Cannot schedule capture.") }
             try raw(cmd,still)
             try blend(cmd)
-            if reserved { try encodeSnapshot(cmd) }
+            if reserved { try encodeSnapshot(cmd,frames: count+1) }
             return Submission(cmd: cmd)
         }
+        LogStore.shared.notice("Bulb submit frame=\(count+1) checkpoint=\(reserved)")
         try await submission.complete()
         schedulePreview(pressure)
+        let gpuMS = (submission.cmd.gpuEndTime-submission.cmd.gpuStartTime)*1000
+        LogStore.shared.notice("Bulb stacked frame=\(count+1) GPUms=\(gpuMS)")
         count += 1
         let rates = run.ring.drain()
         let energy = rates.reduce(0.0) { sum, sample in
@@ -798,8 +828,20 @@ final class MetalComputeEngine: @unchecked Sendable {
         }
     }
 
-    private func encodeSnapshot(_ cmd: MTLCommandBuffer) throws {
+    private func encodeSnapshot(_ cmd: MTLCommandBuffer, frames: Int? = nil) throws {
         guard let snapshot else { throw CameraFailure("Cannot resolve exposure.") }
+        if run.options.raw {
+            guard let calibration, let cameraRGB else { throw CameraFailure("Missing RAW stack.") }
+            try encode(cmd,"demosaicBayer",[states[0],states[1],cameraRGB]) { e in
+                setUniform(calibration,e,0)
+                setUniform(Float(frames ?? count),e,1)
+            }
+            try encode(cmd,"resolveBayer",[cameraRGB]) { e in
+                e.setBuffer(snapshot,offset: 0,index: 0)
+                setUniform(calibration,e,1)
+            }
+            return
+        }
         try encode(cmd,"resolve_snapshot",inputs) { e in
             e.setBuffer(snapshot,offset: 0,index: 0)
             setUniform(resolve,e,1)
@@ -811,7 +853,15 @@ final class MetalComputeEngine: @unchecked Sendable {
         try encodeSnapshot(cmd)
         try await Submission(cmd: cmd).complete()
         return LongImage(buffer: snapshot,shot: recordedShot,style: run.options.style,frames: count,
-                         elapsed: run.control.progress.elapsed,start: start,shutter: run.shot.reading.seconds,dark: hasDark)
+                         elapsed: run.control.progress.elapsed,start: start,shutter: run.shot.reading.seconds,dark: hasDark,
+                         noise: stackNoise)
+    }
+
+    private var stackNoise: SIMD2<Float> {
+        guard let c = calibration else { return .zero }
+        let y = SIMD3<Float>(0.2289746,0.6917385,0.0792869)
+        let scale = simd_dot(c.transform * SIMD3<Float>(repeating: 1),y)
+        return SIMD2(c.optics.noise.x*scale,c.optics.noise.y*scale*scale*Float(count))
     }
 
     private func buildMaster(_ training: MTLBuffer) async throws {

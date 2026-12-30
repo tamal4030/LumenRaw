@@ -147,7 +147,7 @@ actor PhotoExporter: PhotoExporting {
 
     private func encode(_ shot: Shot, master: CGImage, delivered: PixelSize, crop: Crop, context: CIContext?,
                         metadata: [String:Any], gainMap: GainMap? = nil, makerNotes: Any? = nil,
-                        long: LongImage? = nil, displayScale: Float = 1, to url: URL) throws -> PixelSize {
+                        long: LongImage? = nil, companion: MTLBuffer? = nil, to url: URL) throws -> PixelSize {
         let plan = shot.plan
         guard let space = CGColorSpace(name: CGColorSpace.displayP3) else { throw CameraFailure("No P3 space.") }
         let type: UTType
@@ -190,7 +190,7 @@ actor PhotoExporter: PhotoExporting {
         options[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
         if let long, plan.format == .heic, long.style != .motionSmooth {
             let encoded = try autoreleasepool {
-                try hdrHEIC(long,master: master,tags: options,crop: crop,displayScale: displayScale,url: url)
+                try hdrHEIC(long,master: master,tags: options,crop: crop,companion: companion,url: url)
             }
             if encoded { return delivered }
         }
@@ -283,40 +283,34 @@ actor PhotoExporter: PhotoExporting {
 extension PhotoExporter {
     /// Let Core Image encode the P3 pair as a Main10 base plus an ISO gain map.
     /// Some devices drop EXIF or switch bit depth. Validate before accepting.
+    // Preserve the existing scaled-crop eligibility rule before allocating
+    // a companion. The signed checkpoint stays independent of this test.
+    private func exceedsSDR(_ buffer: MTLBuffer,crop: Crop,scale: Float) -> Bool {
+        let data = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        for y in crop.y..<(crop.y+crop.size.height) {
+            for x in crop.x..<(crop.x+crop.size.width) {
+                let p = data[4032*y+x]
+                if max(p.x,p.y,p.z)*scale > 1 { return true }
+            }
+        }
+        return false
+    }
+
     private func hdrHEIC(_ image: LongImage, master: CGImage, tags: [String:Any], crop: Crop,
-                         displayScale: Float, url: URL) throws -> Bool {
+                         companion: MTLBuffer?, url: URL) throws -> Bool {
+        guard let companion else { return false }
         guard let linear = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
               let p3 = CGColorSpace(name: CGColorSpace.displayP3),
               let device = MTLCreateSystemDefaultDevice(), os_proc_available_memory() > 1_200_000_000,
               LRProcessFootprint() < 650_000_000, CapturePressure.current == .nominal else { return false }
-        // A compressed SDR-only scene has no gain map to encode. Check
-        // the actual scaled crop before allocating a second encoder.
-        if displayScale < 1 {
-            let data = image.buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-            var extended = false
-            outer: for y in crop.y..<(crop.y+crop.size.height) {
-                for x in crop.x..<(crop.x+crop.size.width) {
-                    let p = data[4032*y+x]
-                    if max(p.x,p.y,p.z)*displayScale > 1 {
-                        extended = true
-                        break outer
-                    }
-                }
-            }
-            if !extended {
-                LogStore.shared.notice("Scaled exposure fits SDR. Encoding Main10 directly.")
-                return false
-            }
-        }
         let ctx = CIContext(mtlDevice: device,options: [.workingColorSpace: linear,.cacheIntermediates: false])
         defer { ctx.clearCaches() }
-        let pixels = Data(bytesNoCopy: image.buffer.contents(),count: image.buffer.length,deallocator: .none)
-        let scene = CIImage(bitmapData: pixels,bytesPerRow: 4032*16,size: CGSize(width: 4032,height: 3024),
-                            format: .RGBAf,colorSpace: linear)
-        let rect = CGRect(x: crop.x,y: 3024-crop.y-crop.size.height,width: crop.size.width,height: crop.size.height)
-        let cropped = scene.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX,y: -rect.minY))
-        let hdr = displayScale == 1 ? cropped : cropped.applyingFilter("CIExposureAdjust",
-            parameters: [kCIInputEVKey: log2(displayScale)])
+        // The companion is already cropped and scaled in long_master.
+        // Keep the signed checkpoint payload immutable on retries.
+        let pixels = Data(bytesNoCopy: companion.contents(),count: companion.length,deallocator: .none)
+        defer { withExtendedLifetime(companion) {} }
+        let hdr = CIImage(bitmapData: pixels,bytesPerRow: crop.size.width*8,
+            size: CGSize(width: crop.size.width,height: crop.size.height),format: .RGBAh,colorSpace: linear)
         let base = CIImage(cgImage: master).settingProperties(tags)
         do {
             try ctx.writeHEIF10Representation(of: base,to: url,colorSpace: p3,options: [.hdrImage: hdr])
@@ -356,7 +350,7 @@ extension PhotoExporter {
               let space = CGColorSpace(name: CGColorSpace.displayP3) else { throw failure }
         try WorkBudget.check(.gate)
         defer { LRReleaseExportMemory() }
-        var displayScale = image.displayScale(crop)
+        let displayScale = image.displayScale(crop)
         LogStore.shared.notice("LONG EXP display scale=\(displayScale) frames=\(image.frames)")
         let device = image.buffer.device
         let pipeline = try PipelineCache.shared().pipeline("long_master")
@@ -368,7 +362,15 @@ extension PhotoExporter {
         e.setBuffer(out,offset: 0,index: 1)
         var region = SIMD4(UInt32(crop.x),UInt32(crop.y),UInt32(crop.size.width),UInt32(4032))
         e.setBytes(&region,length: 16,index: 2)
-        e.setBytes(&displayScale,length: 4,index: 3)
+        var style = SIMD4(displayScale,Float(shot.plan.look.index),image.noise.x*displayScale,
+                          image.noise.y*displayScale*displayScale)
+        e.setBytes(&style,length: 16,index: 3)
+        let needsPair = shot.plan.format == .heic && image.style != .motionSmooth &&
+            (displayScale >= 1 || exceedsSDR(image.buffer,crop: crop,scale: displayScale))
+        let bytes = crop.size.pixels*8
+        let room = LRProcessFootprint() + UInt64(bytes*2) < UInt64(LongSettings.peakLimit)
+        let companion = needsPair && room ? device.makeBuffer(length: bytes,options: .storageModeShared) : nil
+        e.setBuffer(companion,offset: 0,index: 4)
         e.dispatchThreads(MTLSize(width: crop.size.width,height: crop.size.height,depth: 1),
                           threadsPerThreadgroup: MTLSize(width: 16,height: 16,depth: 1))
         e.endEncoding()
@@ -389,7 +391,7 @@ extension PhotoExporter {
             defer { ctx.clearCaches() }
             _ = try withExtendedLifetime(out) {
                 try encode(shot,master: master,delivered: .gate,crop: crop,context: ctx,metadata: [:],long: image,
-                           displayScale: displayScale,to: url)
+                           companion: companion,to: url)
             }
         }
     }

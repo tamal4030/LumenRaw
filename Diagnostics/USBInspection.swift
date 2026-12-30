@@ -264,7 +264,7 @@ enum USBInspection {
     }
 
     // Synchronous on the USB session executor. Includes actual compiled Metal
-    // recovery and shoulder code, including transitions between both knees.
+    // AgX toe, neutral axis, shoulder and opposed mean.
     static func highlightRamp() throws -> [String: Float] {
         let cache = try PipelineCache.shared()
         let pipeline = try cache.pipeline("highlightRamp")
@@ -286,16 +286,16 @@ enum USBInspection {
         for i in 1..<count {
             let sample = output[i]
             let delta = sample.x - output[i-1].x
-            let flatPeak = Float(i)/Float(count-1)*2.28
-            guard delta > 0, delta < 0.0006, sample.x <= 1,
-                  abs(sample.y - sample.z) < 0.00001, sample.w <= flatPeak + 0.00001 else {
+            let flatPeak = Float(i)/Float(count-1)
+            guard delta > -0.00001, delta < 0.0006, sample.x <= 1,
+                  abs(sample.y - sample.z) < 0.00001, abs(sample.w-flatPeak) < 0.00001 else {
                 throw CameraFailure("Discontinuous highlight ramp at sample \(i).")
             }
             maxDelta = max(maxDelta, delta)
             maxError = max(maxError, abs(sample.y - sample.z))
         }
-        guard output[0].x == 0, output[count-1].x == 1 else { throw CameraFailure("Incorrect ramp endpoints.") }
-        return ["maxStep": maxDelta, "maxLuminanceError": maxError]
+        guard output[0].x == 0, output[count-1].x > 0.99998 else { throw CameraFailure("Incorrect ramp endpoints.") }
+        return ["maxStep": maxDelta, "maxNeutralError": maxError]
     }
 }
 
@@ -344,7 +344,7 @@ extension USBInspection {
         let clip: Float = wide ? 0.83354 : 0.87716
         let red: UInt32 = wide ? 3 : 0
         let patches: [SIMD3<Float>] = [SIMD3(0.62,clip,0.72), SIMD3(0.36,0.64,safe-0.002),
-            SIMD3(safe,0.53,0.35), SIMD3(repeating: clip), SIMD3(0.34,safe,0.47)]
+            SIMD3(safe,0.53,0.35), SIMD3(repeating: clip+0.01), SIMD3(0.34,safe,0.47)]
         var words = [UInt16]()
         for y in 0..<h {
             for x in 0..<w {
@@ -361,21 +361,26 @@ extension USBInspection {
         var calibration = Calibration(black: SIMD4(repeating: 528),reciprocalRange: SIMD4(repeating: 1.0/3567),
             gains: gains,transform: matrix,geometry: SIMD4(0,0,red,1),limits: limits)
         let samples = try buffer(5*16)
-        try dispatch("developBayer",[raw,pro]) { e in
+        let frame = try texture(.r32Float), dark = try texture(.r32Float,height: 48)
+        let rgb = try texture(.rgba32Float)
+        func prepare(_ input: MTLTexture) throws {
+            try dispatch("prepareBayer",[input,frame]) {
+                $0.setBytes(&calibration,length: MemoryLayout<Calibration>.stride,index: 0)
+            }
+        }
+        func develop(_ a: MTLTexture,_ b: MTLTexture,_ n: Float) throws {
+            var frames = n
+            try dispatch("demosaicBayer",[a,b,rgb]) {
+                $0.setBytes(&calibration,length: MemoryLayout<Calibration>.stride,index: 0)
+                $0.setBytes(&frames,length: 4,index: 1)
+            }
+        }
+        try prepare(raw)
+        try develop(frame,frame,0)
+        try dispatch("developBayer",[rgb,pro]) { e in
             e.setBytes(&calibration,length: MemoryLayout<Calibration>.stride,index: 0)
             e.setBuffer(samples,offset: 0,index: 1)
         }
-        let frame = try texture(.r32Float), dark = try texture(.r32Float,height: 48)
-        var p = LRLinearizeParams()
-        p.blackLevel0 = 528
-        p.blackLevel1 = 528
-        p.blackLevel2 = 528
-        p.blackLevel3 = 528
-        p.invWhiteSpan = 1.0/3567
-        p.exposureScale = 1
-        p.rawMask = 0x3fff
-        p.dngScaleFactor = 0.25
-        try dispatch("linearize_raw_bayer",[raw,frame]) { $0.setBytes(&p,length: MemoryLayout<LRLinearizeParams>.stride,index: 0) }
         let states = try (0..<4).map { _ in try texture(.r32Float) }
         var bp = LRBulbParams()
         bp.width = UInt32(w)
@@ -388,16 +393,14 @@ extension USBInspection {
         let zeros = [Float](repeating: 0,count: 64*48)
         zeros.withUnsafeBytes { dark.replace(region: MTLRegionMake2D(0,0,64,48),mipmapLevel: 0,
                                              withBytes: $0.baseAddress!,bytesPerRow: 256) }
-        // The final patch only clips in the first frame. Clear it for
+        // The final patch only reaches the safety knee in frame one. Clear it for
         // exposures two and three so dividing by N loses the evidence.
         let dimRaw = try texture(.r16Uint)
         for i in words.indices where i%w >= 53 { words[i] = 528*4 }
         words.withUnsafeBytes { dimRaw.replace(region: region,mipmapLevel: 0,withBytes: $0.baseAddress!,bytesPerRow: w*2) }
         for i in 0..<3 {
             if i == 1 {
-                try dispatch("linearize_raw_bayer",[dimRaw,frame]) {
-                    $0.setBytes(&p,length: MemoryLayout<LRLinearizeParams>.stride,index: 0)
-                }
+                try prepare(dimRaw)
             }
             bp.frameIndex = UInt32(i)
             try dispatch("longexp_bulb_accumulate_ds",[frame,dark]+states) { e in
@@ -405,19 +408,20 @@ extension USBInspection {
                 e.setBytes(&bp,length: MemoryLayout<LRBulbParams>.stride,index: 1)
             }
         }
-        var resolve = ResolveParams(flags: SIMD4(2,1,0,red),gains: gains,matrix: matrix,limits: limits)
-        let scene = try buffer(w*h*16), master = try buffer(w*h*8)
-        try dispatch("resolve_snapshot",states) { e in
+        let scene = try buffer(w*h*16), master = try buffer(w*h*8), hdr = try buffer(w*h*8)
+        try develop(states[0],states[1],3)
+        try dispatch("resolveBayer",[rgb]) { e in
             e.setBuffer(scene,offset: 0,index: 0)
-            e.setBytes(&resolve,length: MemoryLayout<ResolveParams>.stride,index: 1)
+            e.setBytes(&calibration,length: MemoryLayout<Calibration>.stride,index: 1)
         }
         var crop = SIMD4<UInt32>(0,0,UInt32(w),UInt32(w))
-        var displayScale: Float = 1
+        var style = SIMD4<Float>(1,1,0,0)
         try dispatch("long_master",[]) { e in
             e.setBuffer(scene,offset: 0,index: 0)
             e.setBuffer(master,offset: 0,index: 1)
             e.setBytes(&crop,length: 16,index: 2)
-            e.setBytes(&displayScale,length: 4,index: 3)
+            e.setBytes(&style,length: 16,index: 3)
+            e.setBuffer(hdr,offset: 0,index: 4)
         }
         cmd.commit()
         cmd.waitUntilCompleted()
@@ -443,8 +447,18 @@ extension USBInspection {
             let x = i*15
             let multiplier: Float = i == patches.count-1 ? 1 : 3
             guard abs(additive[x].y-multiplier*linear[i].y) < 0.001 else { throw CameraFailure("Incorrect Bulb photon sum.") }
-            worst.x = try max(worst.x,ratio(linear[i]),ratio(SIMD4<Float>(pixels[x])/65535))
-            worst.y = try max(worst.y,ratio(additive[x]),ratio(SIMD4<Float>(encoded[x])/65535))
+            let light = SIMD3(linear[i].x,linear[i].y,linear[i].z)
+            let companion = hdr.contents().assumingMemoryBound(to: SIMD4<Float16>.self)[x]
+            guard companion.min() >= 0, companion.max().isFinite else { throw error }
+            if i == 3 {
+                worst.x = try max(worst.x,ratio(linear[i]),ratio(SIMD4<Float>(pixels[x])/65535))
+                worst.y = try max(worst.y,ratio(additive[x]),ratio(SIMD4<Float>(encoded[x])/65535))
+            } else {
+                guard light.max()-light.min() > 0.05,
+                      max(pixels[x].x,pixels[x].y,pixels[x].z)-min(pixels[x].x,pixels[x].y,pixels[x].z) > 300 else {
+                    throw CameraFailure("Bright sensor color was lost.")
+                }
+            }
         }
         return worst
     }
