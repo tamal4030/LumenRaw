@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=$(mktemp -d)
-trap 'rm -f "$out/Checks" "$out/ABI" "$out/crc.o" "$out/Long.air" "$out/Signals" "$out/signal.log"; rmdir "$out"' EXIT
+trap 'rm -f "$out/Checks" "$out/ABI" "$out/crc.o" "$out/Long.air" "$out/Pro.air" "$out/Signals" "$out/signal.log"; rmdir "$out"' EXIT
 compiler=(swiftc)
 if [[ "$(uname -s)" == Darwin ]]; then
     compiler=(xcrun --sdk macosx swiftc -target "$(uname -m)-apple-macosx15.0")
@@ -13,6 +13,8 @@ clang -std=c11 -Wall -Wextra -Werror -c Processing/CheckpointCRC.c -o "$out/crc.
 clang -std=c11 -Wall -Wextra -Werror Tests/ABI.c "$out/crc.o" -o "$out/ABI"
 "$out/ABI"
 if [[ "$(uname -s)" == Darwin ]]; then
+    # Both translation units include the shared production Bayer header.
+    xcrun -sdk iphoneos metal -Werror -fno-fast-math -c Metal/Demosaic.metal -o "$out/Pro.air"
     xcrun -sdk iphoneos metal -Werror -fno-fast-math -c Metal/LongExpShaders.metal -o "$out/Long.air"
 fi
 clang -Wall -Wextra -Werror Diagnostics/CrashSignals.c Tests/SignalChecks.c -o "$out/Signals"

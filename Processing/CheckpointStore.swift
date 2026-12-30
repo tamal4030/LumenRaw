@@ -96,7 +96,7 @@ actor CheckpointStore {
         }
     }
 
-    private func transfer(_ fd: Int32, _ address: UnsafeMutableRawPointer, _ length: Int,
+    static func transfer(_ fd: Int32, _ address: UnsafeMutableRawPointer, _ length: Int,
                           _ offset: Int, write: Bool) throws {
         var done = 0
         while done < length {
@@ -105,7 +105,7 @@ actor CheckpointStore {
             let n = write ? pwrite(fd,address.advanced(by: done),count,pos)
                           : pread(fd,address.advanced(by: done),count,pos)
             if n < 0 && errno == EINTR { continue }
-            guard n > 0 else { throw CameraFailure("Checkpoint I/O failed. Check free storage.") }
+            guard n > 0 else { throw CameraFailure("Exposure I/O failed. Check free storage.") }
             done += n
         }
     }
@@ -138,8 +138,8 @@ actor CheckpointStore {
         h.payloadByteCount = UInt64(image.buffer.length)
         let ptr = image.buffer.contents()
         var bytes = LongCodec.header(h, crc: LRCRC32C(0,ptr,image.buffer.length))
-        try bytes.withUnsafeMutableBytes { try transfer(fd,$0.baseAddress!,128,0,write:true) }
-        try transfer(fd,ptr,image.buffer.length,128,write:true)
+        try bytes.withUnsafeMutableBytes { try Self.transfer(fd,$0.baseAddress!,128,0,write:true) }
+        try Self.transfer(fd,ptr,image.buffer.length,128,write:true)
         guard fsync(fd) == 0, rename(pending.path,segment(root,index).path) == 0 else {
             throw CameraFailure("Checkpoint sync failed.")
         }
@@ -175,13 +175,13 @@ actor CheckpointStore {
             _ = fcntl(fd,F_NOCACHE,1)
             var bytes = Data(count: 128)
             do {
-                try bytes.withUnsafeMutableBytes { try transfer(fd,$0.baseAddress!,128,0,write:false) }
+                try bytes.withUnsafeMutableBytes { try Self.transfer(fd,$0.baseAddress!,128,0,write:false) }
                 let h = try LongCodec.decode(bytes)
                 guard h.payloadByteCount == buffer.length, h.chunkIndex == index,
                       h.width == 4032, h.height == 3024,
                       lseek(fd,0,SEEK_END) == off_t(buffer.length+128),
                       let style = LongExpStyle(rawValue: Int(h.modeID)) else { continue }
-                try transfer(fd,buffer.contents(),buffer.length,128,write:false)
+                try Self.transfer(fd,buffer.contents(),buffer.length,128,write:false)
                 guard LRCRC32C(0,buffer.contents(),buffer.length) == h.payloadCRC32C else { continue }
                 var plan = CapturePlan()
                 plan.lens = h.cfaPattern == 0 ? .wide : .ultraWide

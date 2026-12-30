@@ -58,7 +58,68 @@ def check_long_bulb():
     print('PASS 120-frame dim Bulb, additive through 40/60/120 and deferred checkpoint')
 
 
+def check_backlog():
+    from collections import deque
+    from tempfile import TemporaryFile
+
+    # Synthetic slow GPU at ~21 fps, the throughput observed on Build 9.
+    # Exercise wraparound, mixed memory/file ownership, partial stop, and
+    # capture boundaries with padded camera rows and a nonzero PTS origin.
+    for frames, period in ((90, 0.143), (89, 0.143), (91, 0.143), (1200, 0.096)):
+        pending, result = deque(), []
+        memory, disk = list(range(6)), list(range(60))
+        owned = {}
+        deadline = 0
+        writes = 0
+        with TemporaryFile() as file:
+            def drain():
+                for _ in range(min(3, len(pending))):
+                    kind, slot = pending.popleft()
+                    if kind == 'memory':
+                        payload = owned.pop(slot)
+                        memory.append(slot)
+                    else:
+                        file.seek(slot*24)
+                        payload = file.read(24)
+                        disk.append(slot)
+                    assert payload == struct.pack('<I', len(result))*6
+                    result.append(payload)
+
+            for n in range(frames+1):
+                pts = 1000 + n*0.0333303
+                if (pts-1000)*30 >= frames-0.5:
+                    break
+                row = struct.pack('<I', n)*2+b'pad!'
+                payload = b''.join((row*3)[12*i:12*i+8] for i in range(3))
+                if memory:
+                    slot = memory.pop()
+                    owned[slot] = payload
+                    pending.append(('memory', slot))
+                else:
+                    slot = disk.pop()
+                    file.seek(slot*24)
+                    assert file.write(payload) == 24
+                    pending.append(('file', slot))
+                    writes += 1
+                if len(pending) >= 3 and n/30 >= deadline:
+                    drain()
+                    deadline = n/30 + period
+            while pending:
+                drain()
+            assert len(memory) == 6 and len(disk) == 60 and len(result) == frames
+            if period > 0.1:
+                assert writes > 0
+    pixels = 4032*3024
+    assert (pixels*16)//(pixels*3//2) == 10
+    registration = sum((4032//(2**i))*math.ceil(3024/(2**i))*4 for i in range(1,6))
+    for copies in (6, 10):
+        estimate = pixels*(48+16+copies*3//2) + registration + 96*1024*1024
+        assert estimate+283_298_208 < 1450*1024*1024
+    print('PASS simulated camera backlog, spill reuse, FIFO drain, stride and memory bounds')
+
+
 def tests():
+    check_backlog()
     check_long_bulb()
     video = vectors['video_10bit_unpack']
     # Native CV texture views, including every possible P010 padding pattern.

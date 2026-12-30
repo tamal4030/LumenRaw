@@ -27,7 +27,10 @@ inline float3 cleanChroma(Mosaic raw, int2 p, constant Calibration& c,
                           bayer::Stencil tile, float3 linear) {
     float noise=c.limits.z;
     float spread=bayer::largestTap(abs(tile.cross2-tile.center));
-    float weight=smoothstep(0.001875f,0.0042f,noise) *
+    // At base ISO the read-noise estimate is at the old zero-weight
+    // endpoint. Allow a modest correction even there, strongest on UW.
+    float base=c.geometry.z==0u ? 0.68f : 0.42f;
+    float weight=mix(base,1.0f,smoothstep(0.001875f,0.0042f,noise)) *
         (1.0f-smoothstep(4.0f*noise,12.0f*noise,spread)) *
         (1.0f-smoothstep(0.12f,0.4f,bayer::evidence(tile)));
     if (weight<=0.0f) return linear;
@@ -64,6 +67,16 @@ kernel void developBayer(Mosaic raw [[texture(0)]], texture2d<float, access::wri
     float3 rgb = bayer::mhc(tile,bayer::site(p)^c.geometry.z,c.gains.xyz);
     float3 balanced = cleanChroma(raw,p,c,tile,c.transform*rgb);
     float3 linear = bayer::recover(balanced,bayer::evidence(tile),c.limits.xy);
+    // Purple fringe on the dark side of a bright edge. Require both
+    // red and blue excess, nearby sensor saturation and a steep gradient.
+    // Preserve signed luminance, even for negative MHC lobes.
+    float neighbor = max(bayer::largestTap(tile.cross1),bayer::largestTap(tile.cross2));
+    float edge = smoothstep(0.75f*c.limits.x,c.limits.y,neighbor) *
+                 smoothstep(0.22f,0.55f,neighbor-tile.center);
+    float purple = min(linear.r,linear.b)-linear.g;
+    float luma = dot(linear,bayer::p3Luma);
+    float mask = smoothstep(0.015f,0.09f,purple/max(0.05f,luma));
+    linear = mix(linear,float3(luma),0.75f*mask*edge);
     if (at.x % 15 == 0 && at.y % 15 == 0) {
         uint stride = (target.get_width()+14)/15;
         samples[(at.y/15)*stride+at.x/15] = float4(linear,1);
@@ -73,9 +86,9 @@ kernel void developBayer(Mosaic raw [[texture(0)]], texture2d<float, access::wri
 }
 
 kernel void highlightRamp(device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-    float x = float(i)/4095.0f;
+    float x = float(i)/8191.0f;
     float3 rgb = x*float3(2.28f,1.0f,1.88f);
     float3 p = bayer::recover(rgb,x,float2(0.78353f,0.83354f));
-    out[i] = float4(bayer::naturalY(1.263f*x,0.001875f),dot(p,bayer::p3Luma),
+    out[i] = float4(bayer::naturalY(2.20f*x,0.001875f),dot(p,bayer::p3Luma),
                     dot(rgb,bayer::p3Luma),bayer::high(p));
 }

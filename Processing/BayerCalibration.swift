@@ -179,13 +179,18 @@ extension BayerCalibration {
         return t*t*(3-2*t)
     }
 
+    static func shoulder(_ y: Float, knee: Float) -> Float {
+        guard y > knee else { return y }
+        let room: Float = 1 - knee
+        let x = min(y, 2.20) - knee
+        return knee + room*x/(room + (1-room/(2.20-knee))*x)
+    }
+
     static func naturalY(_ y: Float, toe: Float) -> Float {
         let gain: Float = 0.64 + 0.36*smooth(0, min(0.015,max(0.010,4*toe)), y)
             + 0.32*smooth(0.015,0.06,y)*(1-smooth(0.28,0.65,y))
         if y <= 0.65 { return y*gain }
-        let span: Float = 1.263-0.65
-        let t = min(1,(y-0.65)/span)
-        return 1-(1-t)*(1-t)*(0.35+(0.70-span)*t)
+        return shoulder(y, knee: 0.65)
     }
 
     func renderPatch(_ raw: SIMD3<Float>, look: ZeroProcessLook = .flat) -> SIMD3<Float> {
@@ -200,7 +205,7 @@ extension BayerCalibration {
         let y = simd_dot(linear, SIMD3(0.2289746,0.6917385,0.0792869))
         guard y > 0 else { return .zero }
         let natural = look == .natural
-        let mapped = natural ? Self.naturalY(y, toe: 2.5*Self.readNoise(100)) : y
+        let mapped = natural ? Self.naturalY(y, toe: 2.5*Self.readNoise(100)) : Self.shoulder(y, knee: 0.78)
         if mapped >= 1 { return SIMD3(repeating: 1) }
         let saturation = (linear.max()-linear.min()) / max(linear.max(),1e-7)
         let vibrance: Float = natural ? 1 + 0.22*max(0,1-saturation) : 1

@@ -39,10 +39,9 @@ struct LongSettings: Sendable {
     // preview and driver. Export starts after the blend state has been released.
     var captureBytes: Int {
         let pixels = PixelSize.gate.pixels
-        // 420f batches stage two YUV frames in each of three reusable slots.
-        // The closing frame maps directly from Core Video. Budget two such
-        // mappings plus driver, drawable and per-frame registration headroom.
-        let frame = pixels * (raw ? 4+2 : 12)
+        // Two three-frame GPU slots. Short captures borrow the inactive
+        // snapshot as queue storage until the video worker has drained.
+        let frame = raw ? pixels*6 : pixels*3/2*(6 + (reusesSnapshot ? 0 : 4))
         let states: Int
         switch style {
         case .lightTrails: states = 16+8+16+8
@@ -59,7 +58,7 @@ struct LongSettings: Sendable {
         }
         // Reserve the largest RAW bracket plus per-photo DNG inspection.
         let photos = raw ? pixels * (2*bracketLimit + 2) : 0
-        return frame + blend + registration + photos + (raw ? 16 : 64)*1024*1024
+        return frame + blend + registration + photos + (raw ? 16 : 96)*1024*1024
     }
 
     // AVFoundation delivers a bracket as a group. Use the open-Bulb
@@ -76,6 +75,14 @@ struct LongSettings: Sendable {
 
     static let peakLimit = 1450*1024*1024
     static let batchSize = 3
+    var reusesSnapshot: Bool { !raw && (diagnostic || seconds == 3 || seconds == 5) }
+
+    func excessStops(_ reading: Reading, controls: Controls, lens: RearLens) -> Double {
+        let pace = pacing(reading, controls: controls, lens: lens, minimumFPS: 1)
+        let metered = reading.seconds * reading.iso * exp2(-reading.offset)
+        guard metered.isFinite, metered > 0 else { return 0 }
+        return max(0, log2(pace.seconds * pace.iso / metered))
+    }
 
     static func matchesISO(_ measured: Double, target: Double) -> Bool {
         if target == 35 { return (32...40).contains(measured) }
@@ -125,7 +132,12 @@ enum LongMath {
         guard single > 0.06 else { return 1 }
         let excess = single - 0.06
         let headroom: Float = 0.04 / 3
-        return (0.06 + headroom * excess / (headroom + excess)) / single
+        let scale = (0.06 + headroom * excess / (headroom + excess)) / single
+        // A mostly saturated sensor is not a middle-gray reference.
+        // Withdraw metering smoothly as the one-frame median approaches
+        // physical white. The additive snapshot and dark stacks are unchanged.
+        let white = BayerCalibration.smooth(0.25, 0.85, single)
+        return white == 1 ? 1 : scale + white * (1 - scale)
     }
 
     static func homography(_ rotation: simd_quatd, from source: simd_double3x3,

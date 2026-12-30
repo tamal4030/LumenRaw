@@ -146,8 +146,11 @@ try {
     $report.steps | Select-Object name,status,@{n='Sec';e={[math]::Round($_.seconds,2)}},frames,
         @{n='Drops';e={$_.capture.dropped}},@{n='Buffers';e={$_.capture.outOfBuffers}},
         @{n='Peak P3';e={if ($_.linearP3) { [math]::Round(($_.linearP3.maximum | Measure-Object -Maximum).Maximum,4) }}},
-        @{n='Peak MB';e={[math]::Round($_.peakFootprintMB)}} | Format-Table -AutoSize
+        @{n='Peak MiB';e={[math]::Round($_.peakFootprintMB/1.048576,1)}} | Format-Table -AutoSize
     foreach ($path in @('probes.json','report.json','session.log','images')) { Write-Host (Join-Path $destination $path) }
+    foreach ($step in $report.steps) {
+        foreach ($warning in $step.warnings) { Write-Warning "$($step.name) | $warning" }
+    }
     foreach ($issue in $report.errors) { Write-Warning $issue }
     if ($failed.Count) { throw "Incomplete transfers $($failed -join ', ')" }
     if ($finished -ne 'pass' -or $report.status -ne 'pass') { throw 'Diagnostics incomplete or failed. Review the local report.' }

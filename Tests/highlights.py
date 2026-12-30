@@ -23,13 +23,21 @@ def smooth(a, b, x):
     return t*t*(3-2*t)
 
 
+def shoulder(y, knee):
+    if y <= knee:
+        return y
+    if y >= 2.20:
+        return 1.0
+    x = y-knee
+    room = 1-knee
+    return knee+room*x/(room+(1-room/(2.20-knee))*x)
+
+
 def natural(y, toe=0.001875):
     if y <= 0.65:
         return y*(0.64+0.36*smooth(0, min(0.015, max(0.010, 4*toe)), y) +
                   0.32*smooth(0.015, 0.06, y)*(1-smooth(0.28, 0.65, y)))
-    span = 1.263-0.65
-    t = min(1, (y-0.65)/span)
-    return 1-(1-t)**2*(0.35+(0.70-span)*t)
+    return shoulder(y, 0.65)
 
 
 def recover(rgb, measurement, safe, clip):
@@ -190,17 +198,22 @@ def check_shadows():
 
 
 def check_shoulder():
-    assert natural(0) == 0 and natural(1.263) == 1
+    assert natural(0) == 0 and abs(natural(2.2)-1) < 1e-9
     assert all(natural(i/100000) <= i/100000+1e-12 for i in range(1501))
     ev = [log2(natural(i/1000)/(i/1000)) for i in range(60, 281)]
     assert min(ev) > 0.35 and max(ev) < 0.45
-    for x in (0.015, 0.06, 0.28, 0.65, 1.263):
+    for x in (0.015, 0.06, 0.28, 0.65):
         eps = 1e-6
         assert abs((natural(x+eps)-2*natural(x)+natural(x-eps))/eps) < 0.0001
+    for knee in (0.65, 0.78):
+        ramp = [f32(shoulder(2.20*i/8191, knee)) for i in range(8192)]
+        assert all(a < b for a, b in zip(ramp, ramp[1:]))
+        for peak, clip in [(1.6162391, 0.83354), (1.4323016, 0.87716), (1.7509614, 0.83354)]:
+            assert 0.90 < shoulder(peak/clip, knee) < 1
     bins = [0]*256
     last = -1
     for i in range(65537):
-        y = natural(1.263*i/65536)
+        y = natural(2.20*i/65536)
         assert y > last, (i, y, last)
         last = y
         encoded = 12.92*y if y <= 0.0031308 else 1.055*y**(1/2.4)-0.055
@@ -225,11 +238,11 @@ def check_bulb_color():
     print('PASS chromatic additive Bulb midtones and transient sensor clip')
 
 
-def check_chroma():
+def check_chroma(toe=0.0042):
     # Check parity balance, noise attenuation and constant P3 luminance.
     for red, _, _, wb in LENSES:
         rng = Random(20261230)
-        raw = [[0.018/wb[channel(x,y,red)] + rng.gauss(0,0.003)
+        raw = [[0.018/wb[channel(x,y,red)] + rng.gauss(0,0.003*toe/0.0042)
                 for x in range(48)] for y in range(48)]
         def sensor(x,y):
             return raw[y][x]
@@ -245,19 +258,20 @@ def check_chroma():
                 local = [sites[0]*wb[0],(sites[1]+sites[2])*wb[1]/2,sites[3]*wb[2]]
                 rgb = demosaic(sensor,x,y,red,wb)
                 p3 = [dot(row,rgb) for row in CCM]
-                toe = 0.0042
                 local = [dot(row,local) for row in CCM]
                 confidence = smooth(toe,3*toe,max(local)-min(local))
                 delta = [confidence*a-b for a,b in zip(local,p3)]
                 d = [v-dot(delta,LUMA) for v in delta]
                 spread = max(abs(sensor(x+i,y+j)-sensor(x,y)) for i,j in [(2,0),(-2,0),(0,2),(0,-2)])
                 w = (1-smooth(4*toe,12*toe,spread))*(1-smooth(3*toe,9*toe,max(map(abs,d))))
+                base = 0.68 if red == 0 else 0.42
+                w *= base+(1-base)*smooth(0.001875,0.0042,toe)
                 out = [a+w*b for a,b in zip(p3,d)]
                 assert abs(dot(out,LUMA)-dot(p3,LUMA)) < 1e-9
                 before += (max(p3)-min(p3))**2
                 after += (max(out)-min(out))**2
         assert after < 0.75*before, (before,after)
-    print('PASS signed chroma noise reduction without changing linear luminance')
+    print(f'PASS signed chroma noise reduction at toe {toe} without changing linear luminance')
 
 
 def verify_highlights():
@@ -271,6 +285,7 @@ def verify_highlights():
     check_shoulder()
     check_bulb_color()
     check_chroma()
+    check_chroma(0.001875)
 
 
 if __name__ == '__main__':

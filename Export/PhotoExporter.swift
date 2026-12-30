@@ -285,6 +285,25 @@ extension PhotoExporter {
               let p3 = CGColorSpace(name: CGColorSpace.displayP3),
               let device = MTLCreateSystemDefaultDevice(), os_proc_available_memory() > 1_200_000_000,
               LRProcessFootprint() < 650_000_000, CapturePressure.current == .nominal else { return false }
+        // A compressed SDR-only scene has no gain map to encode. Check
+        // the actual scaled crop before allocating a second encoder.
+        if displayScale < 1 {
+            let data = image.buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+            var extended = false
+            outer: for y in crop.y..<(crop.y+crop.size.height) {
+                for x in crop.x..<(crop.x+crop.size.width) {
+                    let p = data[4032*y+x]
+                    if max(p.x,p.y,p.z)*displayScale > 1 {
+                        extended = true
+                        break outer
+                    }
+                }
+            }
+            if !extended {
+                LogStore.shared.notice("Scaled exposure fits SDR. Encoding Main10 directly.")
+                return false
+            }
+        }
         let ctx = CIContext(mtlDevice: device,options: [.workingColorSpace: linear,.cacheIntermediates: false])
         defer { ctx.clearCaches() }
         let pixels = Data(bytesNoCopy: image.buffer.contents(),count: image.buffer.length,deallocator: .none)

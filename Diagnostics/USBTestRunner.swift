@@ -20,6 +20,12 @@ private struct USBStep: Encodable {
     var seconds = 0.0
     var peakFootprintMB = 0.0
     var idleFootprintMB: Double?
+    var peakFootprintMiB = 0.0
+    var minAvailableMiB = 0.0
+    var worstThermalLevel = 0
+    var warnings = [String]()
+    var displayScale: Float?
+    var recoveryDeltaEV: Double?
     var thermal = SystemSnapshot.thermalStateName
     var frames = 0
     var settleMS: Double?
@@ -29,6 +35,7 @@ private struct USBStep: Encodable {
     var linearP3: LinearP3Stats?
     var ramp: [String: Float]?
     var linearBlendMean: Float?
+    var linearTrailPeak: Float?
     var image: USBImageMetrics?
     var errors = [String]()
 }
@@ -65,10 +72,20 @@ actor USBTestRunner {
     private var current = USBStep(name: "startup")
     private lazy var report = USBReport(runID: id, mode: mode.rawValue)
     private let mode: USBMode
-    private let peak = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private struct Resources: Sendable {
+        var peak = LRProcessFootprint()
+        var free = os_proc_available_memory()
+        var thermal = ProcessInfo.processInfo.thermalState.rawValue
+        mutating func sample() {
+            peak = max(peak,LRProcessFootprint())
+            free = min(free,os_proc_available_memory())
+            thermal = max(thermal,ProcessInfo.processInfo.thermalState.rawValue)
+        }
+    }
     private var source: CapturedStill?
     private var naturalPeak: Float?
     private var naturalWhite: Double?
+    private var referenceExposure: Double?
 
     init(engine: CameraEngine, surface: PreviewSurface, mode: USBMode) {
         self.engine = engine
@@ -154,11 +171,10 @@ actor USBTestRunner {
         current = USBStep(name: name)
         line("STEP", "name=\(name) status=running")
         let start = ProcessInfo.processInfo.systemUptime
-        peak.withLock { $0 = LRProcessFootprint() }
-        let monitor = Task.detached(priority: .utility) { [peak] in
+        let resources = OSAllocatedUnfairLock(initialState: Resources())
+        let monitor = Task.detached(priority: .utility) {
             while !Task.isCancelled {
-                let value = LRProcessFootprint()
-                peak.withLock { $0 = max($0, value) }
+                resources.withLock { $0.sample() }
                 do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
             }
         }
@@ -170,8 +186,8 @@ actor USBTestRunner {
             // Let completed command handlers and ImageIO release their last references.
             for attempt in 0..<20 {
                 try await Task.sleep(for: .milliseconds(50))
-                if LRProcessFootprint() < 300_000_000 { break }
-                if attempt == 4 || attempt == 12 { LRReleaseExportMemory() }
+                if LRProcessFootprint() < 275_000_000 { break }
+                if attempt == 1 || attempt == 8 { LRReleaseExportMemory() }
             }
             let idle = Double(LRProcessFootprint()) / 1_000_000
             current.idleFootprintMB = idle
@@ -180,7 +196,18 @@ actor USBTestRunner {
         }
         monitor.cancel()
         await monitor.value
-        let maximum = peak.withLock { max($0, LRProcessFootprint()) }
+        let sample = resources.withLock { state in
+            state.sample()
+            return state
+        }
+        let maximum = sample.peak
+        current.peakFootprintMiB = Double(maximum)/1_048_576
+        current.minAvailableMiB = Double(sample.free)/1_048_576
+        current.worstThermalLevel = sample.thermal
+        if sample.thermal >= ProcessInfo.ThermalState.serious.rawValue || sample.free < 450_000_000 {
+            current.errors.append("Thermal or available memory guard reached.")
+        }
+        for warning in current.warnings { LogStore.shared.warning("USB \(name) | \(warning)") }
         current.peakFootprintMB = Double(maximum) / 1_000_000
         if maximum >= UInt64(LongSettings.peakLimit) {
             current.errors.append("Peak footprint reached the 1450 MiB limit.")
@@ -259,6 +286,9 @@ actor USBTestRunner {
             try await render(source, .heic, .natural)
             naturalPeak = current.linearP3?.peak
             naturalWhite = current.image?.whiteFraction
+            if let seconds = current.image?.exposureSeconds, let iso = current.image?.iso {
+                referenceExposure = seconds * iso
+            }
             current.ramp = try autoreleasepool { try USBInspection.highlightRamp() }
         }
         try await step("wide_tiff") {
@@ -287,7 +317,10 @@ actor USBTestRunner {
             }
         }
         try await switchTo(.wide)
-        try await step("trails") { try await long(.lightTrails) }
+        try await step("trails") {
+            try await long(.lightTrails)
+            current.linearTrailPeak = try autoreleasepool { try USBInspection.verifyTrail() }
+        }
         try await step("smooth") {
             try await long(.motionSmooth)
             current.linearBlendMean = try autoreleasepool { try USBInspection.verifyBlend() }
@@ -299,9 +332,13 @@ actor USBTestRunner {
             let still = try await engine.take(CapturePlan(format: .heic), controls: Controls(), orientation: 1, location: nil)
             try await render(still, .heic, .natural)
             guard still.shot.reading.seconds < 0.2, let measured = current.image?.exposureSeconds,
-                  measured > 0, measured < 0.2 else {
-                throw CameraFailure("PRO retained the Bulb exposure.")
+                  measured > 0, measured < 0.2, let iso = current.image?.iso,
+                  let referenceExposure, referenceExposure > 0 else {
+                throw CameraFailure("PRO retained the Bulb exposure or lost EXIF.")
             }
+            let delta = log2(measured*iso/referenceExposure)
+            current.recoveryDeltaEV = delta
+            if abs(delta) > 1 { current.errors.append("Recovery exposure shifted by over one stop. Check scene stability.") }
         }
     }
 
@@ -328,7 +365,17 @@ actor USBTestRunner {
     private func inspect(_ url: URL, _ stats: LinearP3Stats?) throws {
         current.linearP3 = stats
         line("ARTIFACT", "path=images/\(url.lastPathComponent)")
-        current.image = try USBInspection.inspect(url, stats: stats)
+        let image = try USBInspection.inspect(url, stats: stats)
+        current.image = image
+        let expectedDepth = url.pathExtension == "heic" ? 10 : 16
+        if image.depth != expectedDepth || image.width != 4032 || image.height != 3024 ||
+            image.orientation != 1 || (image.iso ?? 0) <= 0 || (image.exposureSeconds ?? 0) <= 0 {
+            current.errors.append("Unexpected depth, orientation, gate or EXIF in \(image.file).")
+        }
+        if image.whiteFraction > 0.05 { current.warnings.append("More than 5% near-white pixels in \(image.file).") }
+        if image.modeFraction > 0.20 {
+            current.warnings.append("Over 20% of the preview at code \(image.modeCode). Check saturation or a uniform scene.")
+        }
         line("ARTIFACT", "path=images/preview_\(current.name).jpg")
         line("ARTIFACT", "path=images/\(current.name).json")
     }
@@ -362,17 +409,27 @@ actor USBTestRunner {
                 !metrics.frameSeconds.allSatisfy({ abs($0-1) <= 0.02 }) || abs(metrics.measuredSeconds - 3) > 0.06 {
                 current.errors.append("Expected three one-second 14-bit Wide Bayer frames.")
             }
-            let target = iso ?? image.shot.reading.iso
+            let times = metrics.rawTimestamps
+            if times.count != 3 || zip(times,times.dropFirst()).contains(where: { $0.1 <= $0.0 }) {
+                current.warnings.append("RAW photo timestamps cannot establish bracket cadence.")
+            }
+            let target = iso ?? metrics.requestedISO ?? 0
             if metrics.frameISO.count != 3 || !metrics.frameISO.allSatisfy({ LongSettings.matchesISO($0,target: target) }) {
                 current.errors.append("RAW EXIF does not confirm the requested ISO.")
             }
         } else {
+            if metrics.format == "420f" && metrics.gpuBatches != 30 {
+                current.errors.append("Expected thirty completed three-frame GPU batches.")
+            }
             if metrics.fps != 30 || image.frames != 90 || metrics.deliveredFrames != 90 ||
                 metrics.dropped != 0 || metrics.maxFrameGapMS > 50 ||
                 abs(metrics.ptsSpanSeconds-89.0/30) > 0.025 {
                 current.errors.append("Expected 90 consecutive frames at 30 fps with no drops.")
             }
-            if metrics.measuredFrames != 90 || abs(metrics.measuredSeconds-image.effective) > 0.00001 ||
+            if metrics.measuredFrames != image.frames || abs(metrics.measuredSeconds-image.effective) > 0.00001 {
+                current.errors.append("Accepted frame count and integrated time disagree.")
+            }
+            if metrics.lockSamples == 0 || metrics.maxShutterDriftMS > 0.5 || metrics.maxISODrift > 1 ||
                 abs((metrics.lockedShutter ?? 0)-LongPace.exposure(30)) > 0.0005 {
                 current.errors.append("Video exposure differs from the 30 fps shutter contract.")
             }
@@ -385,7 +442,22 @@ actor USBTestRunner {
             current.errors.append("Unexpected linear blend range.")
         }
         let url = images.appending(path: "\(current.name).heic")
+        current.displayScale = image.displayScale(image.shot.plan.ratio.crop(.gate))
         try await exporter.writeLong(image, to: url)
         try inspect(url, stats)
+        guard let exported = current.image else { throw CameraFailure("Missing long exposure metrics.") }
+        if !image.validExposure(exported.exposureSeconds ?? 0) ||
+            abs((exported.iso ?? 0) - image.shot.reading.iso) > 1 {
+            current.errors.append("Long exposure metadata differs from the captured frames.")
+        }
+        if style != .motionSmooth && exported.gainMap == nil {
+            current.warnings.append("SDR Main10 only. No auxiliary gain map in the exported HEIC.")
+        }
+        if options.raw && (stats.median.min() ?? 0) > Float(image.frames)*0.85 {
+            current.warnings.append("Bulb input dominated by saturation. Use a darker scene to assess low light.")
+            if exported.modeFraction > 0.5 && exported.modeCode < 225 {
+                current.errors.append("Saturated Bulb mapped to a flat midtone.")
+            }
+        }
     }
 }

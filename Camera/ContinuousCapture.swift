@@ -22,6 +22,7 @@ final class ExposureControl: Sendable {
         var lastProgress = 0.0
         var stopped = 0.0
         var metrics = CaptureMetrics()
+        var queueDepth = 0
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     var exit: CaptureExit { state.withLock { $0.exit } }
@@ -47,10 +48,11 @@ final class ExposureControl: Sendable {
             $0.metrics.fps = fps
         }
     }
-    func observedRAW(code: OSType, iso: Double?, seconds: Double?, scale: Float) {
+    func observedRAW(code: OSType, iso: Double?, seconds: Double?, scale: Float, timestamp: Double) {
         state.withLock { s in
             s.metrics.observedFormat = FourCC(code).fourCC
             s.metrics.wordToDNG = scale
+            if timestamp.isFinite { s.metrics.rawTimestamps.append(timestamp) }
             if let iso, iso.isFinite {
                 s.metrics.measuredISO = iso
                 s.metrics.frameISO.append(iso)
@@ -72,6 +74,37 @@ final class ExposureControl: Sendable {
             s.lastProgress = ProcessInfo.processInfo.systemUptime
         }
     }
+    func dequeued() { state.withLock { $0.queueDepth -= 1 } }
+    func queued(spilled: Bool) {
+        state.withLock {
+            $0.queueDepth += 1
+            $0.metrics.maxQueueFrames = max($0.queueDepth, $0.metrics.maxQueueFrames)
+            if spilled { $0.metrics.spilledFrames += 1 }
+        }
+    }
+    func gpuBatch(_ seconds: Double) {
+        guard seconds.isFinite, seconds >= 0 else { return }
+        state.withLock {
+            $0.metrics.gpuBatches += 1
+            $0.metrics.gpuSeconds += seconds
+            $0.metrics.maxBatchMS = max($0.metrics.maxBatchMS, 1000*seconds)
+        }
+    }
+    func sampleExposure(seconds: Double, iso: Double) {
+        state.withLock { state in
+            guard let locked = state.metrics.lockedShutter, let gain = state.metrics.measuredISO,
+                  seconds.isFinite, iso.isFinite else { return }
+            state.metrics.lockSamples += 1
+            state.metrics.maxShutterDriftMS = max(state.metrics.maxShutterDriftMS,1000*abs(seconds-locked))
+            state.metrics.maxISODrift = max(state.metrics.maxISODrift,abs(iso-gain))
+        }
+    }
+    func setTarget(iso: Double, excess: Double) {
+        state.withLock {
+            $0.metrics.requestedISO = iso
+            $0.metrics.meterExcessEV = excess
+        }
+    }
     func lockVideo(seconds: Double, iso: Double) {
         state.withLock {
             $0.metrics.lockedShutter = seconds
@@ -81,6 +114,7 @@ final class ExposureControl: Sendable {
     func drop(_ reason: String) {
         let count = state.withLock { s in
             s.metrics.dropped += 1
+            s.metrics.dropReasons[reason, default: 0] += 1
             if reason.contains("OutOfBuffers") { s.metrics.outOfBuffers += 1 }
             return s.metrics.dropped
         }
@@ -128,10 +162,22 @@ struct CaptureMetrics: Sendable, Codable {
     var observedFormat: String?
     var wordToDNG: Float?
     var measuredISO: Double?
+    var requestedISO: Double?
+    var meterExcessEV: Double?
+    var rawTimestamps = [Double]()
+    var lockSamples = 0
+    var maxShutterDriftMS = 0.0
+    var maxISODrift = 0.0
     var frameISO = [Double]()
     var frameSeconds = [Double]()
     var measuredSeconds = 0.0
     var measuredFrames = 0
+    var dropReasons = [String:Int]()
+    var maxQueueFrames = 0
+    var spilledFrames = 0
+    var gpuBatches = 0
+    var gpuSeconds = 0.0
+    var maxBatchMS = 0.0
     var dropped = 0
     var outOfBuffers = 0
 }
@@ -168,7 +214,7 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let stamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let pts = clock.map { CMSyncConvertTime(stamp,from: $0,to: CMClockGetHostTimeClock()).seconds } ?? stamp.seconds
         guard pts.isFinite, pts > last else { control.drop("Invalid timestamp"); return }
-        if gpu != nil { control.observedVideo(pts: pts, previous: last) }
+        let previous = last
         last = pts
         var k: simd_float3x3?
         if let data = CMGetAttachment(sampleBuffer,key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
@@ -177,7 +223,7 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         }
         let frame = StreamFrame(pixels: image, pts: pts, k: k)
         do {
-            if let gpu { try autoreleasepool { try gpu.submit(frame) } }
+            if let gpu { try autoreleasepool { try gpu.submit(frame, previous: previous) } }
             if let ring { trace.add(frame,gyro: ring.drain()) }
             received += 1
         } catch {

@@ -145,6 +145,14 @@ struct FinderView: View {
             }
             .overlay(alignment: .bottom) {
                 VStack(spacing: 6) {
+                    if model.longMode && !model.locked && model.remaining == 0 {
+                        let excess = model.long.excessStops(model.live.reading, controls: model.controls, lens: model.plan.lens)
+                        if excess >= 1 {
+                            Text("Clipping likely · Try a \(Int(ceil(excess)))-stop ND filter or PRO")
+                                .foregroundStyle(Color.cameraYellow).padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(.black.opacity(0.75), in: Capsule())
+                        }
+                    }
                     if model.lockConfirmed {
                         Text("AE/AF LOCK").foregroundStyle(.black)
                             .padding(.horizontal, 10).padding(.vertical, 5).background(Color.cameraYellow, in: Capsule())

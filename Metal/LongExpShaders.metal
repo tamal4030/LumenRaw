@@ -141,10 +141,13 @@ inline float3 opticalSkirt(FRead yPlane, FRead uv, uint2 g, constant LRLinearize
     if (peak(value)<guardLevel || minimumColor(value)>=guardLevel) return value;
     float3 total(0);
     float w=0;
-    for (int j=-4; j<=4; ++j) for (int i=-4; i<=4; ++i) {
-        int r2=i*i+j*j;
-        if (r2<4 || r2>16) continue;
-        uint2 at=clampU2(int2(g)+int2(i,j),uint2(yPlane.get_width(),yPlane.get_height()));
+    // Symmetric radii 2, sqrt(8), 4. Bound the expensive re-warp and
+    // transfer work on a saturated moving edge to twelve skirt taps.
+    constexpr int2 offsets[12]={int2(-2,0),int2(2,0),int2(0,-2),int2(0,2),
+        int2(-2,-2),int2(2,2),int2(-2,2),int2(2,-2),
+        int2(-4,0),int2(4,0),int2(0,-4),int2(0,4)};
+    for (uint i=0u; i<12u; ++i) {
+        uint2 at=clampU2(int2(g)+offsets[i],uint2(yPlane.get_width(),yPlane.get_height()));
         float4 q=p!=nullptr ? videoPixel(yPlane,uv,at,*p,rows,*warp,aligned) : yPlane.read(at);
         float y=dot(q.rgb,p3Y);
         if (q.a==0 || peak(q.rgb)>=guardLevel || y<=0.0001f) continue;

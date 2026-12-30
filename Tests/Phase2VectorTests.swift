@@ -93,10 +93,23 @@ enum Phase2VectorTests {
         }
         precondition(LongMath.displayScale(median: 0.03,frames: 3) == 1)
         precondition(LongMath.displayScale(median: 0.15,frames: 3) == 1)
-        for median: Float in [0.75,0.8,3.7,100] {
+        for median: Float in [0.30,0.50,0.75] {
             let key = median*LongMath.displayScale(median: median,frames: 3)
             precondition(key > 0.18 && key < 0.22)
         }
+        for median: Float in [2.969575,2.9757998,3.7,100] {
+            precondition(LongMath.displayScale(median: median,frames: 3) == 1)
+        }
+        var previous: Float = 0
+        for n in 1...4000 {
+            let median = Float(n)/1000
+            let mapped = median*LongMath.displayScale(median: median,frames: 3)
+            precondition(mapped > previous)
+            previous = mapped
+        }
+        options.style = .lowLightBulb
+        precondition(options.excessStops(base,controls: Controls(),lens: .wide) > 9)
+        precondition(options.excessStops(low,controls: Controls(),lens: .wide) == 0)
         for frames in [1,20,30,39,40,41,60,80,100,120] {
             let darkSum = Float(frames)*0.005
             precondition(LongMath.displayScale(median: darkSum,frames: frames) == 1)

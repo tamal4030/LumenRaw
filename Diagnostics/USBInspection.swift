@@ -16,6 +16,9 @@ struct USBImageMetrics: Encodable, Sendable {
     let previewHeight: Int
     let rgbHistogram: [[Int]]
     let clippedChannels: [Int]
+    let modeCode: Int
+    let modeFraction: Double
+    let gainMap: String?
     let whitePixels: Int
     let whiteFraction: Double
     let linearP3: LinearP3Stats?
@@ -71,16 +74,19 @@ enum USBInspection {
             bitmap.draw(thumb, in: CGRect(x: 0, y: 0, width: thumb.width, height: thumb.height))
             let n = thumb.width * thumb.height
             var bins = [Int](repeating: 0, count: 768)
+            var gray = [Int](repeating: 0,count: 256)
             var white = 0
             for i in 0..<n {
                 let offset = i * 4
                 let r = Int(pixels[offset]), g = Int(pixels[offset+1]), b = Int(pixels[offset+2])
+                gray[(r+g+b+1)/3] += 1
                 bins[r] += 1
                 bins[256+g] += 1
                 bins[512+b] += 1
                 if min(r,g,b) >= 254 { white += 1 }
             }
             let exif = tags[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            let modal = gray.max() ?? 0
             let metrics = USBImageMetrics(file: url.lastPathComponent,
                 width: tags[kCGImagePropertyPixelWidth as String] as? Int ?? 0,
                 height: tags[kCGImagePropertyPixelHeight as String] as? Int ?? 0,
@@ -90,7 +96,9 @@ enum USBInspection {
                 orientation: tags[kCGImagePropertyOrientation as String] as? Int,
                 previewWidth: thumb.width, previewHeight: thumb.height,
                 rgbHistogram: (0..<3).map { Array(bins[($0*256)..<(($0+1)*256)]) },
-                clippedChannels: [bins[255], bins[511], bins[767]], whitePixels: white,
+                clippedChannels: [bins[255], bins[511], bins[767]],
+                modeCode: gray.firstIndex(of: modal) ?? 0, modeFraction: Double(modal)/Double(n),
+                gainMap: url.pathExtension == "heic" ? GainMap.read(source)?.label : nil, whitePixels: white,
                 whiteFraction: Double(white) / Double(n), linearP3: stats)
             try write(metrics, to: folder.appending(path: "\(name).json"))
             return metrics
@@ -172,12 +180,92 @@ enum USBInspection {
         return result.x
     }
 
+    // A moving point crosses one of two stationary sites after warmup.
+    // Exercise the production batch, packed statistics and final resolve.
+    static func verifyTrail() throws -> Float {
+        let cache = try PipelineCache.shared()
+        let error = CameraFailure("Light Trails flash or stationary background check failed.")
+        let device = cache.device
+        func texture(_ format: MTLPixelFormat, _ width: Int) throws -> MTLTexture {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width,
+                                                                height: 1, mipmapped: false)
+            desc.storageMode = .shared
+            desc.usage = [.shaderRead,.shaderWrite]
+            guard let t = device.makeTexture(descriptor: desc) else { throw error }
+            return t
+        }
+        let state = try [texture(.rgba32Float,2),texture(.r32Float,4),texture(.rgba32Float,2),texture(.r32Float,4)]
+        let base = try texture(.r8Unorm,2)
+        let flash = try texture(.r8Unorm,2)
+        let uv = try texture(.rg8Unorm,1)
+        var dark: UInt16 = 0x1919
+        var hit: UInt16 = 0x19C8
+        var neutral: UInt16 = 0x8080
+        let pair = MTLRegionMake2D(0,0,2,1)
+        base.replace(region: pair,mipmapLevel: 0,withBytes: &dark,bytesPerRow: 2)
+        flash.replace(region: pair,mipmapLevel: 0,withBytes: &hit,bytesPerRow: 2)
+        uv.replace(region: MTLRegionMake2D(0,0,1,1),mipmapLevel: 0,withBytes: &neutral,bytesPerRow: 2)
+        guard let queue = device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
+              let rows = device.makeBuffer(length: RegistrationSlot.rowBytes*3,options: .storageModeShared),
+              let warp = device.makeBuffer(length: 64*3,options: .storageModeShared),
+              let out = device.makeBuffer(length: 32,options: .storageModeShared) else { throw error }
+        var color = LRLinearizeParams()
+        color.exposureScale = 1
+        color.isFullRange = 1
+        var batch = SIMD2<UInt32>(3,0)
+        var p = LRLightTrailParams()
+        p.nBgCap = 1800
+        p.warmupFrames = 15
+        p.sigmaFloor = 0.004
+        p.tauTrailAbs = 0.04
+        p.tauBgAbs = 0.025
+        p.kBg = 3.5
+        p.kDark = 4.5
+        p.kTrail = 5
+        p.beta = 12
+        p.cGuard = 0.92
+        p.decayGamma = 1
+        let blend = try cache.pipeline("video_trails_batch")
+        let resolve = try cache.pipeline("resolve_snapshot")
+        for i in 0...6 {
+            guard let e = cmd.makeComputeCommandEncoder() else { throw error }
+            e.setComputePipelineState(i == 6 ? resolve : blend)
+            for (index,t) in state.enumerated() { e.setTexture(t,index: index) }
+            if i == 6 {
+                var params = ResolveParams(flags: .zero)
+                e.setBuffer(out,offset: 0,index: 0)
+                e.setBytes(&params,length: MemoryLayout<ResolveParams>.stride,index: 1)
+            } else {
+                for j in 0..<3 {
+                    e.setTexture(i == 5 && j == 0 ? flash : base,index: 4+j)
+                    e.setTexture(uv,index: 7+j)
+                }
+                p.frameIndex = UInt32(3*i)
+                e.setBytes(&p,length: MemoryLayout<LRLightTrailParams>.stride,index: 0)
+                [color,color,color].withUnsafeBytes { e.setBytes($0.baseAddress!,length: $0.count,index: 1) }
+                e.setBuffer(rows,offset: 0,index: 2)
+                e.setBuffer(warp,offset: 0,index: 3)
+                e.setBytes(&batch,length: 8,index: 4)
+            }
+            e.dispatchThreads(pair.size,threadsPerThreadgroup: pair.size)
+            e.endEncoding()
+        }
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { throw error }
+        let pixels = out.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        for c in 0..<3 {
+            guard abs(pixels[0][c]-200.0/255) < 0.00001, abs(pixels[1][c]-25.0/255) < 0.00001 else { throw error }
+        }
+        return pixels[0].x
+    }
+
     // Synchronous on the USB session executor. Includes actual compiled Metal
     // recovery and shoulder code, including transitions between both knees.
     static func highlightRamp() throws -> [String: Float] {
         let cache = try PipelineCache.shared()
         let pipeline = try cache.pipeline("highlightRamp")
-        let count = 4096
+        let count = 8192
         guard let buffer = cache.device.makeBuffer(length: count*16, options: .storageModeShared),
               let queue = cache.device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
               let encoder = cmd.makeComputeCommandEncoder() else { throw CameraFailure("Cannot run the highlight ramp.") }

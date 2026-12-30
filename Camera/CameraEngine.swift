@@ -645,6 +645,9 @@ extension CameraEngine {
 
     private func watch(_ control: ExposureControl, options: LongSettings) async {
         while control.exit == .running {
+            if options.diagnostic, !options.raw, let camera {
+                control.sampleExposure(seconds: camera.exposureDuration.seconds,iso: Double(camera.iso))
+            }
             if session.isInterrupted || !session.isRunning || camera?.systemPressureState.level == .shutdown ||
                 control.stalled ||
                 CapturePressure.current == .critical {
@@ -668,6 +671,7 @@ extension CameraEngine {
         let thermal = ProcessInfo.processInfo.thermalState
         guard thermal == .nominal || thermal == .fair else { throw CameraFailure("Let iPhone cool before shooting again.") }
         preview?.flush()
+        LRReleaseExportMemory()
         let footprint = LRProcessFootprint()
         let available = os_proc_available_memory()
         LogStore.shared.notice("LONG EXP preflight footprint=\(footprint) available=\(available) delta=\(options.captureBytes)")
@@ -773,6 +777,11 @@ extension CameraEngine {
         let pace = options.pacing(fixed ?? reading,controls: controls,lens: plan.lens,
                                   minimumFPS: Int(ceil(range.minFrameRate)),
                                   thermalLimit: CapturePressure.current == .fair && options.longRun ? 15 : 30)
+        let excess = options.excessStops(fixed ?? reading, controls: controls, lens: plan.lens)
+        control.setTarget(iso: pace.iso,excess: excess)
+        if excess >= 1 && !options.calibration {
+            LogStore.shared.warning("LONG EXP exceeds meter by \(excess) EV at the selected cadence.")
+        }
         try manualLock(d,pace,plan.lens,bracket: options.raw)
         await detach(video)
         preview?.flush()

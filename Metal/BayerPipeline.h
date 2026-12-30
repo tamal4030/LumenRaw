@@ -94,17 +94,22 @@ inline float3 recover(float3 rgb, float measured, float2 limits) {
     return y + (rgb-y)*keep;
 }
 
-// C1 cubic Hermite shoulder. Unit slope at 0.65, zero slope at the
-// finite Wide white point (1.0528 / 0.83354), no earlier plateau.
+// Unit slope at the join. Keep distinct tones past the measured
+// 1.751 / 0.83354 normalized window peak for both PRO profiles.
+inline float shoulder(float y, float knee) {
+    if (y <= knee) return y;
+    if (y >= 2.20f) return 1.0f;
+    float room = 1.0f-knee;
+    float x = y-knee;
+    return knee + room*x/(room + (1.0f-room/(2.20f-knee))*x);
+}
+
 inline float naturalY(float y, float noiseToe) {
     float toe = min(0.015f, max(0.010f, 4.0f*noiseToe));
     float gain = 0.64f + 0.36f*smoothstep(0.0f,toe,y)
                + 0.32f*smoothstep(0.015f,0.06f,y)*(1.0f-smoothstep(0.28f,0.65f,y));
     if (y <= 0.65f) return y*gain;
-    constexpr float span = 1.263f-0.65f;
-    float t = saturate((y-0.65f)/span);
-    float u = 1.0f-t;
-    return 1.0f-u*u*(0.35f+(0.70f-span)*t);
+    return shoulder(y,0.65f);
 }
 
 // Compress only the outlying chroma, along a constant-luminance line.
@@ -123,7 +128,7 @@ inline float3 gamut(float3 rgb, float y, float mapped, bool natural) {
 
 inline float3 proDisplay(float3 rgb, bool natural, float toe) {
     float y = dot(rgb,p3Luma);
-    return gamut(rgb,y,natural ? naturalY(y,toe) : y,natural);
+    return gamut(rgb,y,natural ? naturalY(y,toe) : shoulder(y,0.78f),natural);
 }
 
 inline float3 longDisplay(float3 rgb) {
