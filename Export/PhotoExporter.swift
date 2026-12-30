@@ -147,7 +147,7 @@ actor PhotoExporter: PhotoExporting {
 
     private func encode(_ shot: Shot, master: CGImage, delivered: PixelSize, crop: Crop, context: CIContext?,
                         metadata: [String:Any], gainMap: GainMap? = nil, makerNotes: Any? = nil,
-                        long: LongImage? = nil, companion: MTLBuffer? = nil, to url: URL) throws -> PixelSize {
+                        long: LongImage? = nil, hdrPixels: Data? = nil, to url: URL) throws -> PixelSize {
         let plan = shot.plan
         guard let space = CGColorSpace(name: CGColorSpace.displayP3) else { throw CameraFailure("No P3 space.") }
         let type: UTType
@@ -188,9 +188,9 @@ actor PhotoExporter: PhotoExporting {
         }
         options[kCGImagePropertyExifDictionary as String] = exif
         options[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
-        if let long, plan.format == .heic, long.style != .motionSmooth {
+        if let long, let hdrPixels, plan.format == .heic, long.style != .motionSmooth {
             let encoded = try autoreleasepool {
-                try hdrHEIC(long,master: master,tags: options,crop: crop,companion: companion,url: url)
+                try hdrHEIC(long,master: master,tags: options,crop: crop,pixels: hdrPixels,url: url)
             }
             if encoded { return delivered }
         }
@@ -281,8 +281,6 @@ actor PhotoExporter: PhotoExporting {
 }
 
 extension PhotoExporter {
-    /// Let Core Image encode the P3 pair as a Main10 base plus an ISO gain map.
-    /// Some devices drop EXIF or switch bit depth. Validate before accepting.
     // Preserve the existing scaled-crop eligibility rule before allocating
     // a companion. The signed checkpoint stays independent of this test.
     private func exceedsSDR(_ buffer: MTLBuffer,crop: Crop,scale: Float) -> Bool {
@@ -296,9 +294,10 @@ extension PhotoExporter {
         return false
     }
 
+    /// Let Core Image encode the P3 pair as a Main10 base plus an ISO gain map.
+    /// Some devices drop EXIF or switch bit depth. Validate before accepting.
     private func hdrHEIC(_ image: LongImage, master: CGImage, tags: [String:Any], crop: Crop,
-                         companion: MTLBuffer?, url: URL) throws -> Bool {
-        guard let companion else { return false }
+                         pixels: Data, url: URL) throws -> Bool {
         guard let linear = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
               let p3 = CGColorSpace(name: CGColorSpace.displayP3),
               let device = MTLCreateSystemDefaultDevice(), os_proc_available_memory() > 1_200_000_000,
@@ -307,8 +306,6 @@ extension PhotoExporter {
         defer { ctx.clearCaches() }
         // The companion is already cropped and scaled in long_master.
         // Keep the signed checkpoint payload immutable on retries.
-        let pixels = Data(bytesNoCopy: companion.contents(),count: companion.length,deallocator: .none)
-        defer { withExtendedLifetime(companion) {} }
         let hdr = CIImage(bitmapData: pixels,bytesPerRow: crop.size.width*8,
             size: CGSize(width: crop.size.width,height: crop.size.height),format: .RGBAh,colorSpace: linear)
         let base = CIImage(cgImage: master).settingProperties(tags)
@@ -379,20 +376,27 @@ extension PhotoExporter {
             cmd.commit()
         }
         guard complete else { throw failure }
+        // Both views borrow shared Metal storage. Read only after GPU completion
+        // and keep both owners alive through synchronous encoding and pool drain.
+        defer { withExtendedLifetime((out, companion)) {} }
+        let data = Data(bytesNoCopy: out.contents(),count: out.length,deallocator: .none)
+        let hdrPixels: Data?
+        if let companion {
+            hdrPixels = Data(bytesNoCopy: companion.contents(),count: companion.length,deallocator: .none)
+        } else {
+            hdrPixels = nil
+        }
         try autoreleasepool {
-            let data = Data(bytesNoCopy: out.contents(),count: out.length,deallocator: .none)
             let alpha = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
             guard let provider = CGDataProvider(data: data as CFData),
                   let master = CGImage(width: crop.size.width,height: crop.size.height,bitsPerComponent: 16,
                                        bitsPerPixel: 64,bytesPerRow: crop.size.width*8,space: space,
                                        bitmapInfo: [.byteOrder16Little,alpha],provider: provider,decode: nil,
                                        shouldInterpolate: false,intent: .defaultIntent) else { throw failure }
-            let ctx = CIContext(mtlDevice: device,options: [.workingColorSpace: space,.cacheIntermediates: false])
+            let ctx = CIContext(mtlDevice: image.buffer.device,options: [.workingColorSpace: space,.cacheIntermediates: false])
             defer { ctx.clearCaches() }
-            _ = try withExtendedLifetime(out) {
-                try encode(shot,master: master,delivered: .gate,crop: crop,context: ctx,metadata: [:],long: image,
-                           companion: companion,to: url)
-            }
+            _ = try encode(shot,master: master,delivered: .gate,crop: crop,context: ctx,metadata: [:],long: image,
+                           hdrPixels: hdrPixels,to: url)
         }
     }
 }
