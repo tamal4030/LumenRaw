@@ -6,6 +6,7 @@ final class PipelineCache: @unchecked Sendable {
     private static let instance = Result { try PipelineCache() }
     static func shared() throws -> PipelineCache { try instance.get() }
 
+    let exportQueue: MTLCommandQueue
     let device: MTLDevice
     let compute: [String: MTLComputePipelineState]
     let finder: MTLRenderPipelineState
@@ -20,18 +21,20 @@ final class PipelineCache: @unchecked Sendable {
         guard let gpu = MTLCreateSystemDefaultDevice(), let library = gpu.makeDefaultLibrary() else {
             throw CameraFailure("Metal is unavailable.")
         }
+        guard let queue = gpu.makeCommandQueue() else { throw CameraFailure("Metal is busy.") }
+        exportQueue = queue
         device = gpu
         var states = [String: MTLComputePipelineState]()
         for name in ["liveHistogram", "prepareBayer", "demosaicBayer", "resolveBayer", "developBayer", "highlightRamp", "long_master",
-                     "linearize_raw_bayer", "linearize_video_yuv_to_p3", "linearize_registered", "gyro_luma",
-                     "video_trails_batch", "video_smooth_batch", "gyro_down", "iclk", "longexp_light_trails_step", "longexp_motion_smooth_step",
+                     "linearize_raw_bayer", "gyro_luma",
+                     "video_trails_batch", "video_smooth_batch", "gyro_down", "iclk",
                      "longexp_bulb_accumulate_ds", "resolve_snapshot", "dark_copy", "dark_median", "dark_cells"] {
             guard let function = library.makeFunction(name: name) else {
                 LogStore.shared.error("Missing Metal function \(name)")
                 throw CameraFailure("A camera shader is unavailable.")
             }
             let state = try gpu.makeComputePipelineState(function: function)
-            guard state.maxTotalThreadsPerThreadgroup >= 256,
+            guard state.maxTotalThreadsPerThreadgroup >= 256, state.staticThreadgroupMemoryLength <= 32768,
                   name != "iclk" || state.threadExecutionWidth == 32 else {
                 throw CameraFailure("Unsupported Metal thread group size.")
             }

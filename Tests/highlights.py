@@ -282,7 +282,8 @@ def verify_highlights():
         source = (root/name).read_text(encoding='utf-8')
         assert 'bayer::mhc(' not in source and 'bayer::recover(' not in source and '.sample(' not in source
     assert 'demosaicBayer' in (root/'Demosaic.metal').read_text()
-    assert 'hdrPair' in (root/'LongExpShaders.metal').read_text()
+    assert 'gainCode(' in (root/'LongExpShaders.metal').read_text()
+    assert 'hdrGain(scene,sdr)' in (root/'BayerPipeline.h').read_text()
     print("Historical Build 12 reference vectors follow")
     check_detail()
     check_highlights()

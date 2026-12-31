@@ -10,15 +10,15 @@ fi
 ulimit -c 0
 python3 -B Tests/phase2_host.py
 python3 -B Tests/build12_host.py
-clang -std=c11 -Wall -Wextra -Werror -c Processing/CheckpointCRC.c -o "$out/crc.o"
-clang -std=c11 -Wall -Wextra -Werror Tests/ABI.c "$out/crc.o" -o "$out/ABI"
+clang -std=c11 -fno-fast-math -Wall -Wextra -Werror -c Processing/CheckpointCRC.c -o "$out/crc.o"
+clang -std=c11 -fno-fast-math -Wall -Wextra -Werror Tests/ABI.c "$out/crc.o" -o "$out/ABI"
 "$out/ABI"
 if [[ "$(uname -s)" == Darwin ]]; then
     # Both translation units include the shared production Bayer header.
     xcrun -sdk iphoneos metal -Werror -fno-fast-math -c Metal/Demosaic.metal -o "$out/Pro.air"
     xcrun -sdk iphoneos metal -Werror -fno-fast-math -c Metal/LongExpShaders.metal -o "$out/Long.air"
 fi
-clang -Wall -Wextra -Werror Diagnostics/CrashSignals.c Tests/SignalChecks.c -o "$out/Signals"
+clang -fno-fast-math -Wall -Wextra -Werror Diagnostics/CrashSignals.c Tests/SignalChecks.c -o "$out/Signals"
 "$out/Signals" "$out/signal.log"
 "${compiler[@]}" -O -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
     -import-objc-header Tests/Host.h "$out/crc.o" Camera/LongExpTypes.swift \

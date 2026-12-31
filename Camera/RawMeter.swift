@@ -1,7 +1,7 @@
 import AVFoundation
 import ImageIO
 
-/// A still-output meter. Format 54's video data is already white balanced.
+/// A still-output meter. The camera's video data is already white balanced.
 /// Retain just a byte per 8x8 cell, counters and the measured exposure.
 struct RawMeter: Sendable {
     var mask = [UInt8](repeating: 0,count: 504*378)

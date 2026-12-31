@@ -88,8 +88,6 @@ actor USBTestRunner {
         }
     }
     private var source: CapturedStill?
-    private var naturalPeak: Float?
-    private var naturalWhite: Double?
     private var referenceExposure: Double?
 
     init(engine: CameraEngine, surface: PreviewSurface, mode: USBMode) {
@@ -186,7 +184,7 @@ actor USBTestRunner {
         defer { monitor.cancel() }
         do { try await action() }
         catch { current.errors.append(error.localizedDescription) }
-        if ["wide_flat","ultra_natural","trails","smooth","bulb_auto","bulb_iso35","pro_recovery"].contains(name) {
+        if ["wide_chrome","ultra_natural","trails","smooth","bulb_auto","bulb_iso35","bulb_5s","pro_recovery"].contains(name) {
             current.postExportMB = Double(LRProcessFootprint()) / 1_000_000
             let idleStart = ProcessInfo.processInfo.systemUptime
             await engine.flushPreview()
@@ -304,27 +302,26 @@ actor USBTestRunner {
         try await step("wide_natural") {
             guard let source else { throw CameraFailure("Wide source unavailable.") }
             try await render(source, .heic, .natural)
-            naturalPeak = current.linearP3?.peak
-            naturalWhite = current.image?.whiteFraction
             if let seconds = current.image?.exposureSeconds, let iso = current.image?.iso {
                 referenceExposure = seconds * iso
             }
             current.ramp = try autoreleasepool { try USBInspection.highlightRamp() }
         }
-        try await step("wide_tiff") {
+        try await step("wide_soft") {
             guard let source else { throw CameraFailure("Wide source unavailable.") }
-            try await render(source, .tiff, .natural)
+            try await render(source, .heic, .soft)
         }
-        try await step("wide_flat") {
+        try await step("wide_chrome") {
             defer { self.source = nil }
             guard let source else { throw CameraFailure("Wide source unavailable.") }
-            try await render(source, .heic, .flat)
-            guard let naturalPeak, let flat = current.linearP3?.peak,
-                  naturalPeak <= flat * 1.001 + 0.00001 else {
-                throw CameraFailure("Natural linear peak exceeds the same-frame Flat ceiling.")
-            }
-            if let naturalWhite, let flatWhite = current.image?.whiteFraction, naturalWhite > flatWhite + 0.002 {
-                current.errors.append("Natural produced excess near-white pixels compared with Flat.")
+            try await render(source, .heic, .chrome)
+            // Compare rendered pixels. Linear P3 samples intentionally precede the look.
+            if let natural = report.steps.first(where: { $0.name == "wide_natural" })?.image,
+               let soft = report.steps.first(where: { $0.name == "wide_soft" })?.image,
+               let chrome = current.image, natural.modeFraction < 0.95,
+               natural.rgbHistogram == soft.rgbHistogram || natural.rgbHistogram == chrome.rgbHistogram ||
+               soft.rgbHistogram == chrome.rgbHistogram {
+                current.errors.append("Two different HEIC looks produced identical rendered histograms.")
             }
         }
         try await step("ultra_natural") {
@@ -347,6 +344,7 @@ actor USBTestRunner {
         }
         try await step("bulb_auto") { try await long(.lowLightBulb) }
         try await step("bulb_iso35") { try await long(.lowLightBulb, iso: 35) }
+        try await step("bulb_5s") { try await long(.lowLightBulb,seconds: 5) }
         // No start(), session reset, retry or stabilization delay here.
         try await step("pro_recovery") {
             let still = try await engine.take(CapturePlan(format: .heic), controls: Controls(), orientation: 1, location: nil)
@@ -369,7 +367,7 @@ actor USBTestRunner {
 
     private func render(_ original: CapturedStill, _ format: OutputKind, _ look: ZeroProcessLook) async throws {
         let shot = original.shot
-        let plan = CapturePlan(lens: shot.plan.lens, format: format, look: look)
+        let plan = CapturePlan(lens: shot.plan.lens, format: format, look: look, edr: look == .soft)
         let still = CapturedStill(photo: original.photo, shot: Shot(plan: plan, orientation: shot.orientation,
             reading: shot.reading, location: nil, date: shot.date))
         current.frames = 1
@@ -405,14 +403,14 @@ actor USBTestRunner {
         if image.modeFraction > 0.20 {
             current.warnings.append("Over 20% of the preview at code \(image.modeCode). Check saturation or a uniform scene.")
         }
-        line("ARTIFACT", "path=images/preview_\(current.name).jpg")
+        line("ARTIFACT", "path=images/preview_\(current.name).png")
         line("ARTIFACT", "path=images/\(current.name).json")
     }
 
-    private func long(_ style: LongExpStyle, iso: Double? = nil) async throws {
+    private func long(_ style: LongExpStyle, iso: Double? = nil, seconds: Int = 3) async throws {
         var options = LongSettings()
         options.style = style
-        options.seconds = 3
+        options.seconds = seconds
         options.tripod = style == .lowLightBulb
         options.diagnostic = true
         let control = ExposureControl()
@@ -442,17 +440,21 @@ actor USBTestRunner {
         let metrics = control.metrics
         if metrics.outOfBuffers != 0 { current.errors.append("Camera buffer starvation.") }
         if options.raw {
-            if metrics.observedFormat != "bgg4" || image.frames != 3 ||
-                metrics.wordToDNG != 0.25 || metrics.measuredFrames != 3 ||
-                !metrics.frameSeconds.allSatisfy({ abs($0-1) <= 0.02 }) || abs(metrics.measuredSeconds - 3) > 0.06 {
-                current.errors.append("Expected three one-second 14-bit Wide Bayer frames.")
+            if metrics.observedFormat != "bgg4" || image.frames != seconds ||
+                metrics.wordToDNG != 0.25 || metrics.measuredFrames != seconds ||
+                !metrics.frameSeconds.allSatisfy({ abs($0-1) <= 0.02 }) || abs(metrics.measuredSeconds - Double(seconds)) > 0.06 {
+                current.errors.append("Expected \(seconds) one-second 14-bit Wide Bayer frames.")
+            }
+            if metrics.bracketErrors != 0 || metrics.brackets.reduce(0,+) != seconds ||
+                (seconds == 5 && metrics.brackets.count < 2) {
+                current.errors.append("Incomplete or rejected consecutive RAW brackets.")
             }
             let times = metrics.rawTimestamps
             if !LongMath.validBracket(times, expected: image.frames) {
                 current.errors.append("Missing or irregular one-second RAW bracket timestamps.")
             }
             let target = iso ?? metrics.requestedISO ?? 0
-            if metrics.frameISO.count != 3 || !metrics.frameISO.allSatisfy({ LongSettings.matchesISO($0,target: target) }) {
+            if metrics.frameISO.count != seconds || !metrics.frameISO.allSatisfy({ LongSettings.matchesISO($0,target: target) }) {
                 current.errors.append("RAW EXIF does not confirm the requested ISO.")
             }
         } else {
@@ -462,6 +464,13 @@ actor USBTestRunner {
                 let size = LongSettings.batchLimit(metrics.fps)
                 if metrics.gpuBatches != (expected+size-1)/size || metrics.queuedFrames != 0 || metrics.gpuSeconds <= 0 {
                     current.errors.append("Unexpected GPU batch count or undrained video queue.")
+                }
+                if metrics.batchMS.count != metrics.gpuBatches || metrics.batchMS.contains(where: { !$0.isFinite || $0 <= 0 }) {
+                    current.errors.append("Incomplete GPU timing trace.")
+                } else if style == .lightTrails && metrics.fps == 30 && !metrics.batchMS.isEmpty {
+                    let sorted = metrics.batchMS.sorted()
+                    let p95 = sorted[Int(ceil(Double(sorted.count)*0.95))-1]
+                    if p95 >= 180 { current.errors.append("Trails batch p95 reached \(p95) ms.") }
                 }
                 if metrics.spilledFrames > 0 {
                     current.warnings.append("Temporary video staging used for \(metrics.spilledFrames) frames. Check sustained throughput.")
@@ -484,7 +493,7 @@ actor USBTestRunner {
                 current.errors.append("Video exposure differs from the metered lock.")
             }
         }
-        if options.raw && abs(image.effective - 3) > 0.30 {
+        if options.raw && abs(image.effective - Double(seconds)) > 0.1*Double(seconds) {
             current.errors.append("Integrated shutter time outside 10% tolerance.")
         }
         let stats = try autoreleasepool { try USBInspection.linear(image) }
@@ -503,8 +512,8 @@ actor USBTestRunner {
             abs((exported.iso ?? 0) - image.shot.reading.iso) > 1 {
             current.errors.append("Long exposure metadata differs from the captured frames.")
         }
-        if style != .motionSmooth && exported.gainMap == nil {
-            current.warnings.append("SDR Main10 only. No auxiliary gain map in the exported HEIC.")
+        if !exported.missingLongTags.isEmpty {
+            current.errors.append("Missing LONG EXP tags \(exported.missingLongTags)")
         }
         if options.raw && (stats.median.min() ?? 0) > Float(image.frames)*0.85 {
             current.warnings.append("Bulb input dominated by saturation. Use a darker scene to assess low light.")

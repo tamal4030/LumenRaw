@@ -17,9 +17,11 @@ struct CapturedStill: @unchecked Sendable {
 private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
     private let shot: Shot
     private let continuation: CheckedContinuation<[CapturedStill], Error>
+    private let stream: AsyncStream<CapturedStill>.Continuation?
     private let expected: Int
     private let control: ExposureControl?
     private struct Delivery {
+        var delivered = 0
         var photos = [CapturedStill]()
         var failure: Error?
         var finished = false
@@ -27,7 +29,9 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate, @unc
     private let delivery = OSAllocatedUnfairLock(initialState: Delivery())
 
     init(_ shot: Shot, expected: Int, control: ExposureControl?,
+         stream: AsyncStream<CapturedStill>.Continuation?,
          _ continuation: CheckedContinuation<[CapturedStill], Error>) {
+        self.stream = stream
         self.expected = expected
         self.control = control
         self.shot = shot
@@ -51,26 +55,39 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate, @unc
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
-        if control != nil {
-            LogStore.shared.notice("RAW processed id=\(photo.resolvedSettings.uniqueID) pts=\(photo.timestamp.seconds)")
+        if let error {
+            logFailure(error,id: photo.resolvedSettings.uniqueID,stage: "processing")
+            delivery.withLock { $0.failure = error }
+            return
         }
-        control?.receivedPhoto()
+        let still = CapturedStill(photo: photo,shot: shot)
         let raw = photo.isRawPhoto
-        let still = CapturedStill(photo: photo, shot: shot)
-        delivery.withLock { state in
-            guard !state.finished, state.failure == nil else { return }
-            if let error {
-                state.failure = error
-            } else if raw == shot.plan.high || state.photos.count >= expected {
-                state.failure = CameraFailure("Unexpected photo format or bracket count.")
-            } else {
-                state.photos.append(still)
+        let pts = photo.timestamp.seconds
+        let accepted = delivery.withLock { state in
+            guard !state.finished, state.failure == nil else { return false }
+            guard raw != shot.plan.high, state.delivered < expected, stream == nil || pts.isFinite else {
+                state.failure = CameraFailure("Invalid photo format, bracket count or sensor timestamp.")
+                return false
             }
+            state.delivered += 1
+            if let stream { _ = stream.yield(still) }
+            else { state.photos.append(still) }
+            return true
         }
+        if accepted, let control {
+            LogStore.shared.notice("RAW processed id=\(photo.resolvedSettings.uniqueID) pts=\(pts)")
+            control.receivedPhoto()
+        }
+    }
+
+    private func logFailure(_ error: Error, id: Int64, stage: String) {
+        let ns = error as NSError
+        LogStore.shared.error("Photo \(stage) id=\(id) domain=\(ns.domain) code=\(ns.code) \(ns.localizedDescription)")
     }
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
+        if let error { logFailure(error,id: resolvedSettings.uniqueID,stage: "capture") }
         let size = resolvedSettings.photoDimensions
         LogStore.shared.notice("Capture requested=\(shot.plan.dimensions.label) " +
                                "resolvedSettings.photoDimensions=\(size.width)×\(size.height)")
@@ -78,8 +95,8 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate, @unc
             guard !state.finished else { return nil }
             state.finished = true
             defer { state.photos.removeAll() }
-            if let error = error ?? state.failure { return .failure(error) }
-            guard state.photos.count == expected else { return .failure(CameraFailure("Incomplete photo bracket.")) }
+            if let error = state.failure ?? error { return .failure(error) }
+            guard state.delivered == expected else { return .failure(CameraFailure("Incomplete photo bracket.")) }
             return .success(state.photos)
         }
         if let final { continuation.resume(with: final) }
@@ -92,7 +109,13 @@ enum WorkBudget {
         guard state == .nominal || state == .fair else {
             throw CameraFailure("Let iPhone cool before shooting again.")
         }
-        guard os_proc_available_memory() >= size.headroom else {
+        // headroom includes free system reserve. Charge only incremental
+        // surfaces and codec scratch to our process, once per phase.
+        let footprint = LRProcessFootprint()
+        let delta = size.pixels*16 + 256*1024*1024
+        guard footprint > 0, delta < LongSettings.peakLimit,
+              footprint < UInt64(LongSettings.peakLimit-delta),
+              os_proc_available_memory() >= size.headroom else {
             throw CameraFailure("Memory is low. Close other apps and try again.")
         }
     }
@@ -162,7 +185,7 @@ actor CameraEngine: StillCapturing {
                    output.availableRawPhotoPixelFormatTypes.contains(lens.bayer.rawValue),
                    AVCapturePhotoOutput.isBayerRAWPixelFormat(lens.bayer.rawValue) {
                     try apply(controls)
-                    LogStore.shared.notice("Started \(lens.title) format 54 Bayer=\(FourCC(lens.bayer.rawValue).fourCC)")
+                    LogStore.shared.notice("Started \(lens.title) Bayer=\(FourCC(lens.bayer.rawValue).fourCC)")
                     return
                 }
             }
@@ -179,6 +202,10 @@ actor CameraEngine: StillCapturing {
             throw error
         }
     }
+
+    func ownsSession(_ id: ObjectIdentifier) -> Bool { ObjectIdentifier(session) == id }
+    var interrupted: Bool { session.isInterrupted }
+    var released: Bool { camera == nil && receiver == nil && longControl == nil && !preparingShot }
 
     func stop() {
         startup = UUID()
@@ -219,23 +246,30 @@ actor CameraEngine: StillCapturing {
 
     private func configure(_ lens: RearLens) throws {
         guard let device = AVCaptureDevice.default(lens.deviceType, for: .video, position: .back),
-              !device.isVirtualDevice, device.formats.indices.contains(54) else {
+              !device.isVirtualDevice else {
             throw CameraFailure("The physical \(lens.title) camera is unavailable.")
         }
-        let format = device.formats[54]
-        let gate = CameraFormat(format, index: 54)
-        let largest = lens == .wide ? PixelSize.high : .gate
-        guard gate.videoDimensions == .gate, gate.mediaSubType.fourCC == "420f",
-              gate.frameRates.contains(where: { $0.minFPS <= 1 && $0.maxFPS == 30 }),
-              !gate.isVideoBinned, gate.has12MP, gate.has48MP == (lens == .wide),
+        let candidates = device.formats.enumerated().filter { index, format in
+            let gate = CameraFormat(format,index: index)
+            return gate.videoDimensions == .gate && gate.mediaSubType.value == StreamCode.full &&
+                !gate.isVideoBinned && gate.has12MP && (gate.maxExposureDurationSeconds ?? 0) >= 1 &&
+                gate.frameRates.contains { $0.minFPS <= 1 && $0.maxFPS >= 30 } &&
+                format.supportedMaxPhotoDimensions.contains { PixelSize($0) == .gate }
+        }
+        let high = lens == .wide ? candidates.first { item in
+            item.element.supportedMaxPhotoDimensions.contains { PixelSize($0) == .high }
+        } : nil
+        let largest = high == nil ? PixelSize.gate : .high
+        guard let (index, format) = high ?? candidates.first,
               let maximum = format.supportedMaxPhotoDimensions.first(where: {
                   Int($0.width) == largest.width && Int($0.height) == largest.height
               }), device.isExposureModeSupported(.custom),
               device.isLockingWhiteBalanceWithCustomDeviceGainsSupported,
               lens == .ultraWide || device.isLockingFocusWithCustomLensPositionSupported else {
-            throw CameraFailure("Format 54 differs from the measured 4:3 profile. Check Hardware Diagnostics.")
+            throw CameraFailure("No compatible 4:3 full-gate format. Check Hardware Diagnostics.")
         }
 
+        LogStore.shared.notice("Selected format \(index) · 420f · \(largest.label)")
         let input = try AVCaptureDeviceInput(device: device)
         let still = AVCapturePhotoOutput()
         let video = AVCaptureVideoDataOutput()
@@ -497,7 +531,7 @@ actor CameraEngine: StillCapturing {
         try WorkBudget.check(plan.dimensions)
         let settings: AVCapturePhotoSettings
         if plan.high {
-            guard output.availablePhotoCodecTypes.contains(.hevc) else { throw CameraFailure("48 MP HEVC unavailable.") }
+            guard PixelSize(output.maxPhotoDimensions) == .high, output.availablePhotoCodecTypes.contains(.hevc) else { throw CameraFailure("48 MP HEVC unavailable.") }
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc,
                 AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 1.0]])
             settings.photoQualityPrioritization = controls.autoExposure && !controls.hold ? .quality : .speed
@@ -528,7 +562,8 @@ actor CameraEngine: StillCapturing {
     }
 
     private func capture(_ output: AVCapturePhotoOutput, _ settings: AVCapturePhotoSettings,
-                         _ shot: Shot, expected: Int = 1) async throws -> [CapturedStill] {
+                         _ shot: Shot, expected: Int = 1,
+                         stream: AsyncStream<CapturedStill>.Continuation? = nil) async throws -> [CapturedStill] {
         let watchdog = Task {
             do { try await Task.sleep(for: .seconds(12 + 2*(expected-1))) } catch { return }
             guard !Task.isCancelled else { return }
@@ -537,7 +572,7 @@ actor CameraEngine: StillCapturing {
         }
         defer { watchdog.cancel() }
         return try await withCheckedThrowingContinuation { continuation in
-            let delegate = PhotoReceiver(shot, expected: expected, control: longControl, continuation)
+            let delegate = PhotoReceiver(shot, expected: expected, control: longControl, stream: stream, continuation)
             receiver = delegate
             output.capturePhoto(with: settings, delegate: delegate)
         }
@@ -560,7 +595,7 @@ extension CameraEngine {
             $0.minFrameDuration <= frame && $0.maxFrameDuration >= frame
         }), d.activeFormat.supportsExposureModeCustom(lensAperture: AVCaptureDevice.currentLensAperture,
                                                        duration: duration,iso: iso) else {
-            throw CameraFailure("Format 54 rejected this shutter and frame rate.")
+            throw CameraFailure("Camera rejected this shutter and frame rate.")
         }
         // Freeze current optical state immediately, even while AE/AF are hunting.
         if lens == .wide {
@@ -632,14 +667,21 @@ extension CameraEngine {
         return try await capture(output, settings, shot)[0]
     }
 
-    private func bulbBracket(_ shot: Shot, remaining: Int) async throws -> [CapturedStill] {
+    private func bulbBracket(_ shot: Shot, count: Int, gpu: MetalComputeEngine,
+                             control: ExposureControl, diagnostic: Bool) async throws {
         let raw = shot.plan.lens.bayer.rawValue
         guard let camera, let output, output.connection(with: .video)?.isActive == true,
               output.availableRawPhotoPixelFormatTypes.contains(raw),
-              output.maxBracketedCapturePhotoCount > 0, remaining > 0 else {
+              count > 0, count <= Int(output.maxBracketedCapturePhotoCount) else {
             throw CameraFailure("Manual RAW brackets unavailable.")
         }
-        let count = min(remaining, Int(output.maxBracketedCapturePhotoCount))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while output.captureReadiness != .ready {
+            guard control.exit == .running else { return }
+            guard ContinuousClock.now < deadline else { throw CameraFailure("RAW output did not rearm.") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard control.exit == .running else { return }
         let format = camera.activeFormat
         let targetISO = min(format.maxISO,max(format.minISO,Float(shot.reading.iso)))
         let frames = (0..<count).map { _ in
@@ -652,7 +694,27 @@ extension CameraEngine {
         settings.maxPhotoDimensions = CMVideoDimensions(width: 4032,height: 3024)
         defer { receiver = nil }
         LogStore.shared.notice("RAW trigger id=\(settings.uniqueID) count=\(count)")
-        return try await capture(output,settings,shot,expected: count)
+        // AVF delivers each processed RAW about one second apart. Consume
+        // them in order while this request is still exposing. Always join
+        // both the final delegate callback and GPU drain before rearming.
+        let pipe = AsyncStream<CapturedStill>.makeStream(bufferingPolicy: .bufferingOldest(count))
+        let consumer = Task {
+            for await still in pipe.stream {
+                guard control.exit == .running else { continue }
+                try await gpu.consume(still: still)
+            }
+        }
+        do {
+            _ = try await capture(output,settings,shot,expected: count,stream: pipe.continuation)
+        } catch {
+            pipe.continuation.finish()
+            try await consumer.value
+            throw error
+        }
+        pipe.continuation.finish()
+        try await consumer.value
+        if diagnostic { control.bracketCompleted(count) }
+        LogStore.shared.notice("RAW drained id=\(settings.uniqueID) count=\(count)")
     }
 
     func flushPreview() async {
@@ -883,6 +945,9 @@ extension CameraEngine {
             locked.iso = Double(d.iso)
             control.lockVideo(seconds: actual, iso: locked.iso)
         }
+        locked.exposureBias = controls.ev
+        locked.manualWB = controls.kelvin != nil
+        locked.aperture = Double(d.lensAperture)
         let shot = Shot(plan: plan,orientation: orientation,reading: locked,location: location,date: Date())
         let motion = MotionEngine()
         let run = LongRun(shot: shot,options: options,fps: pace.fps,code: code,
@@ -903,30 +968,21 @@ extension CameraEngine {
         do {
             try await withTaskCancellationHandler {
                 if options.raw {
-                    let total = options.calibration ? 5 : options.seconds
-                    var requested = 0
-                    func requestSize() -> Int {
-                        let limit = CapturePressure.current == .nominal || options.calibration ? options.bracketLimit : 2
-                        return total == 0 ? limit : min(limit,total-requested)
-                    }
-                    var batch = try await bulbBracket(shot,remaining: requestSize())
-                    while !batch.isEmpty {
-                        requested += batch.count
-                        let next = requestSize()
-                        // One AVF delegate at a time. Structured concurrency
-                        // drains the outstanding request even on a stack error.
-                        let overlap = next > 0 && control.exit == .running && CapturePressure.current == .nominal
-                        async let incoming: [CapturedStill] = overlap ? bulbBracket(shot,remaining: next) : []
-                        for still in batch {
-                            guard control.exit == .running || control.exit == .stop else { break }
-                            try await gpu.consume(still: still)
+                    let maximum = Int(output?.maxBracketedCapturePhotoCount ?? 0)
+                    while control.exit == .running {
+                        let completed = control.progress.count
+                        let count = options.bracketSize(completed: completed,maximum: maximum,
+                                                        elevated: CapturePressure.current != .nominal)
+                        if count == 0 && completed > 0 { control.end(.stop); break }
+                        do {
+                            try await bulbBracket(shot,count: count,gpu: gpu,control: control,diagnostic: options.diagnostic)
+                        } catch {
+                            control.bracketFailed()
+                            let frames = control.progress.count
+                            guard !options.calibration, frames > 0 else { throw error }
+                            LogStore.shared.error("Bulb retained \(frames) frames | \(error.localizedDescription)")
+                            control.end(.stop)
                         }
-                        batch.removeAll()
-                        let delivered = try await incoming
-                        if next == 0 { control.end(.stop) }
-                        guard control.exit == .running else { break }
-                        if overlap { batch = delivered }
-                        else { batch = try await bulbBracket(shot,remaining: requestSize()) }
                     }
                 } else {
                     video.setSampleBufferDelegate(delivery,queue: frames)
@@ -955,7 +1011,7 @@ extension CameraEngine {
         guard let d = camera, let streamOutput else { return [:] }
         let types = streamOutput.availableVideoPixelFormatTypes.map { FourCC($0).fourCC }
         let ranges = d.activeFormat.videoSupportedFrameRateRanges.map { "\($0.minFrameRate)...\($0.maxFrameRate)" }
-        return ["probe":"2","format":"54","available":types.joined(separator: ","),
+        return ["probe":"2","format":String(d.formats.firstIndex(where: { $0 === d.activeFormat }) ?? -1),"available":types.joined(separator: ","),
                 "fps":ranges.joined(separator: ","),"maxExposure":String(d.activeFormat.maxExposureDuration.seconds)]
     }
 
@@ -971,7 +1027,7 @@ extension CameraEngine {
     func measureStream(fps: Int, seconds: Double, pan: Bool, saveFit: Bool = true) async throws -> [String:String] {
         guard let d = camera, let video = streamOutput, let current,
               let code = StreamCode.priority.first(where: video.availableVideoPixelFormatTypes.contains) else {
-            throw CameraFailure("Format 54 unavailable.")
+            throw CameraFailure("Full-gate video unavailable.")
         }
         let motion = MotionEngine()
         try videoCode(video,code,live: true)

@@ -93,7 +93,7 @@ final class CameraModel {
     var dial: Dial?
     var active = false
     var cameraReleased = false
-    private var refreshID = UUID()
+    private var thumbnailTask: Task<Void,Never>?
     var busy = false
     private var statusTask: Task<Void, Never>?
     var status: String?
@@ -122,11 +122,19 @@ final class CameraModel {
         cancelTimer()
         sensors.track(false)
         if !enabled {
+            thumbnailTask?.cancel()
             interrupt()
             cancelTuning()
             reticleTask?.cancel()
             await engine.stop()
-            if !Task.isCancelled { cameraReleased = true }
+            while !Task.isCancelled {
+                let released = await engine.released
+                if !busy && released {
+                    if !Task.isCancelled { cameraReleased = true }
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
             return
         }
         problem = nil
@@ -154,10 +162,18 @@ final class CameraModel {
             active = true
             if !busy { recovery = await CheckpointStore.shared.available() }
             sensors.track(geotag)
-            if usb == nil { Task { await refresh() } }
+            if usb == nil { refresh() }
             var misses = 0
             while !Task.isCancelled {
+                let paused = await engine.interrupted
+                if paused {
+                    misses = 0
+                    active = false
+                    try await Task.sleep(for: .milliseconds(250))
+                    continue
+                }
                 if let sample = await engine.read(meter: !armed && !recording && !needsDark) {
+                    active = true
                     live.reading = sample
                     if longMode && long.raw && !busy && !needsDark { updateDark(sample) }
                     misses = 0
@@ -243,15 +259,18 @@ final class CameraModel {
         }
     }
 
-    func refresh() async {
-        let request = UUID()
-        refreshID = request
-        let first = await album.recent().first
-        let next: UIImage?
-        if let first { next = await album.thumbnail(first) } else { next = nil }
-        guard refreshID == request else { return }
-        latest = first
-        thumbnail = next
+    func refresh() {
+        thumbnailTask?.cancel()
+        let library = album
+        thumbnailTask = Task { [weak self] in
+            let first = await library.recent().first
+            guard !Task.isCancelled else { return }
+            let next: UIImage?
+            if let first { next = await library.thumbnail(first) } else { next = nil }
+            guard !Task.isCancelled else { return }
+            self?.latest = first
+            self?.thumbnail = next
+        }
     }
 
     func switchLens(_ lens: RearLens) {
@@ -459,7 +478,7 @@ final class CameraModel {
                     }
                 }
                 if geotag && fix == nil { notice = "Saved without GPS. No recent location fix." }
-                Task { await refresh() }
+                refresh()
             } catch {
                 LogStore.shared.error("Capture/export \(plan.formatLabel) | \(error.localizedDescription)")
                 notice = "Photo not saved. \(error.localizedDescription)"
@@ -526,6 +545,24 @@ extension CameraModel {
         if backgroundID != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundID)
             backgroundID = .invalid
+        }
+    }
+
+    func pressureChanged() {
+        surface.publishMask(nil)
+        live.histogram = []
+        Task { await engine.flushPreview() }
+    }
+
+    func sessionEvent(_ id: ObjectIdentifier, reason: Int?) {
+        Task {
+            guard await engine.ownsSession(id) else { return }
+            if let reason {
+                LogStore.shared.warning("Camera interrupted reason=\(reason)")
+                interrupt()
+            } else {
+                LogStore.shared.notice("Camera interruption ended")
+            }
         }
     }
 
@@ -601,7 +638,7 @@ extension CameraModel {
                     let image = try await CheckpointStore.shared.recover()
                     try await exporter.saveLong(image,into: album)
                     await engine.flushPreview()
-                    Task { await refresh() }
+                    refresh()
                 }
                 await CheckpointStore.shared.clear()
             } catch { notice = error.localizedDescription }
@@ -680,9 +717,12 @@ extension CameraModel {
                 backgroundSave()
                 do {
                     try await exporter.saveLong(image,into: album)
+                    if control.metrics.bracketErrors > 0 {
+                        status = "Bulb stopped early · Saved \(image.frames) frames"
+                    }
                     await engine.flushPreview()
                     await CheckpointStore.shared.clear()
-                    Task { await refresh() }
+                    refresh()
                 } catch {
                     let exportError = error
                     do { try await CheckpointStore.shared.save(image) }

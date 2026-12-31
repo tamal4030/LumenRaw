@@ -78,14 +78,6 @@ inline float3 videoP3(float y, float2 c, constant LRLinearizeParams& p) {
     }
     return rgb*p.exposureScale;
 }
-kernel void linearize_video_yuv_to_p3(FRead yPlane [[texture(0)]], FRead cbcr [[texture(1)]],
-    FWrite p3Out [[texture(2)]], constant LRLinearizeParams& p [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]) {
-    float y = unpack(yPlane,int2(gid),p.is10Bit).x;
-    float2 c = codeAt(cbcr,float2(gid)*0.5f+float2(p.chromaOffsetX,-0.25f),p.is10Bit).xy;
-    p3Out.write(float4(videoP3(y,c,p),1),gid);
-}
-
 // All warps are inverse gathers in unrotated sensor coordinates. The solver
 // composes its correction in [-1,1] before applying the per-row gyro seed.
 struct WarpState { float3x3 correction; float error; uint drop; float3x3 best; };
@@ -101,20 +93,6 @@ inline float2 warpPoint(float2 uv, device const float* rows, device const WarpSt
     return project(float3(dot(float3(a[0],a[1],a[2]),v),dot(float3(a[3],a[4],a[5]),v),
                           dot(float3(a[6],a[7],a[8]),v)));
 }
-kernel void linearize_registered(FRead luma [[texture(0)]], FRead uv [[texture(1)]], FWrite out [[texture(2)]],
-    constant LRLinearizeParams& p [[buffer(0)]], device const float* rows [[buffer(1)]],
-    device const WarpState& warp [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
-    float2 dim = float2(float(luma.get_width()),float(luma.get_height()));
-    float2 q = warpPoint((float2(g)+0.5f)/dim,rows,warp,dim);
-    if (warp.drop || !all(isfinite(q)) || any(q<0) || any(q>dim-1)) {
-        out.write(float4(0),g);
-        return;
-    }
-    float y = codeAt(luma,q,p.is10Bit).x;
-    float2 c = codeAt(uv,q*0.5f+float2(p.chromaOffsetX,-0.25f),p.is10Bit).xy;
-    out.write(float4(videoP3(y,c,p),1),g);
-}
-
 // The camera's 420f planes are UNORM, never FP32 filtered textures.
 // Read four normalized texels before scaling. P010 must unpack first.
 inline float3 videoCode(FRead plane, float2 q, uint ten) {
@@ -159,7 +137,7 @@ inline float3 opticalSkirt(FRead yPlane, FRead uv, uint2 g, constant LRLinearize
         float y=dot(q.rgb,p3Y);
         if (q.a==0 || peak(q.rgb)>=guardLevel || y<=0.0001f) continue;
         float k=(peak(q.rgb)-minimumColor(q.rgb)+0.02f)*y;
-        total+=k*q.rgb/y;
+        total+=(peak(q.rgb)-minimumColor(q.rgb)+0.02f)*q.rgb;
         w+=k;
     }
     // The gate already implies smoothstep(...,guardLevel,peak)==1.
@@ -213,31 +191,6 @@ inline void trailObservation(float4 input, FRead y, FRead uv, uint2 gid,
     }
 }
 
-// Single-frame linear P3 entry points retain the Phase 2 bindings.
-kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [[texture(1)]],
-    FRW bgStats [[texture(2)]], FRW trailSum [[texture(3)]], FRW trailMeta [[texture(4)]],
-    constant LRLightTrailParams& p [[buffer(0)]], constant float* rowH [[buffer(1)]],
-    uint2 gid [[thread_position_in_grid]]) {
-    (void)rowH;
-    uint2 evenSite=uint2(2u*gid.x,gid.y), oddSite=evenSite+uint2(1,0);
-    float3 bg=p.frameIndex ? bgMean.read(gid).rgb : float3(0);
-    float2 stats=p.frameIndex ? float2(bgStats.read(evenSite).r,bgStats.read(oddSite).r) : float2(0);
-    float4 t(0);
-    float2 meta(0);
-    bool loaded=p.frameIndex==0, changed=loaded;
-    float tau=p.tauTrailAbs;
-    trailObservation(frameIn.read(gid),frameIn,frameIn,gid,nullptr,nullptr,nullptr,false,
-                     p,trailSum,trailMeta,bg,stats,t,meta,loaded,changed,tau);
-    bgMean.write(float4(bg,tau),gid);
-    bgStats.write(float4(stats.x),evenSite);
-    bgStats.write(float4(stats.y),oddSite);
-    if (changed) {
-        trailSum.write(t,gid);
-        trailMeta.write(float4(meta.x),evenSite);
-        trailMeta.write(float4(meta.y),oddSite);
-    }
-}
-
 // Up to six consecutive observations share one read/write of full-precision
 // state. Each still has its own warp, validity, Welford update and decay.
 kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(1)]],
@@ -245,7 +198,35 @@ kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(
     array<FRead,LR_VIDEO_BATCH_SIZE> luma [[texture(4)]], array<FRead,LR_VIDEO_BATCH_SIZE> chroma [[texture(10)]],
     constant LRLightTrailParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
     device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
-    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]], uint2 size [[threads_per_threadgroup]]) {
+    // Cache a 10x10 UV footprint per 16x16 group and observation. The
+    // center warp only predicts cache placement. Every pixel still uses
+    // its exact row transform and falls back on a cache miss.
+    threadgroup float2 uvTile[600];
+    threadgroup int2 origin[6];
+    bool tiled=color[0].is10Bit==0u && all(size==uint2(16,16));
+    if (tiled) {
+        uint id=tid.x+16u*tid.y;
+        if (id<batch.x) {
+            int2 start=int2((gid-tid)/2u)-1;
+            if ((batch.y & (1u<<id))!=0u) {
+                float2 dim=float2(luma[id].get_width(),luma[id].get_height());
+                float2 center=warpPoint((float2(gid-tid)+8.0f)/dim,rows+id*LR_WIDE_HEIGHT*9,warp[id],dim);
+                if (all(isfinite(center)) && all(center>=0) && all(center<dim))
+                    start=int2(floor(center*0.5f+float2(color[id].chromaOffsetX,-0.25f)))-4;
+            }
+            origin[id]=start;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k=id;k<batch.x*100u;k+=256u) {
+            uint f=k/100u;
+            int2 at=origin[f]+int2(k%10u,(k/10u)%10u);
+            uint2 dim=uint2(chroma[f].get_width(),chroma[f].get_height());
+            uvTile[k]=chroma[f].read(clampU2(at,dim)).xy;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     uint2 evenSite=uint2(2u*gid.x,gid.y), oddSite=evenSite+uint2(1,0);
     float3 bg=p.frameIndex ? bgMean.read(gid).rgb : float3(0);
     float2 stats=p.frameIndex ? float2(bgStats.read(evenSite).r,bgStats.read(oddSite).r) : float2(0);
@@ -256,7 +237,27 @@ kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(
     for (uint i=0; i<batch.x; ++i) {
         bool aligned=(batch.y & (1u<<i))!=0;
         device const float* table=rows+i*LR_WIDE_HEIGHT*9;
-        float4 input=videoPixel(luma[i],chroma[i],gid,color[i],table,warp[i],aligned);
+        float4 input;
+        if (tiled) {
+            float2 dim=float2(luma[i].get_width(),luma[i].get_height());
+            float2 at=float2(gid);
+            if (aligned) at=warpPoint((at+0.5f)/dim,table,warp[i],dim);
+            input=float4(0);
+            if (!aligned || (!warp[i].drop && all(isfinite(at)) && all(at>=0) && all(at<=dim-1))) {
+                float y=aligned ? videoCode(luma[i],at,0u).x : luma[i].read(gid).r*255.0f;
+                float2 q=at*0.5f+float2(color[i].chromaOffsetX,-0.25f);
+                int2 local=int2(floor(q))-origin[i];
+                float2 c;
+                if (all(local>=0) && all(local<9)) {
+                    uint j=i*100u+uint(local.x)+10u*uint(local.y);
+                    float2 f=fract(q);
+                    c=mix(mix(uvTile[j],uvTile[j+1],f.x),mix(uvTile[j+10],uvTile[j+11],f.x),f.y)*255.0f;
+                } else c=videoCode(chroma[i],q,0u).xy;
+                input=float4(videoP3(y,c,color[i]),1);
+            }
+        } else {
+            input=videoPixel(luma[i],chroma[i],gid,color[i],table,warp[i],aligned);
+        }
         trailObservation(input,luma[i],chroma[i],gid,color+i,table,warp+i,aligned,
                          p,trailSum,trailMeta,bg,stats,t,meta,loaded,changed,tau);
     }
@@ -292,17 +293,6 @@ inline void smoothObservation(float4 input, thread float4& mu, thread float4& s,
         mu.w += 1;
         s.y += w*dy*dot(input.rgb-mu.rgb,p3Y);
     }
-}
-
-kernel void longexp_motion_smooth_step(FRead frameIn [[texture(0)]], FRW meanTex [[texture(1)]],
-    FRW varMeta [[texture(2)]], device LRP2State* p2Half [[buffer(0)]],
-    constant LRMotionSmoothParams& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
-    (void)p2Half;
-    float4 mu=p.frameIndex ? meanTex.read(gid) : float4(0);
-    float4 s=p.frameIndex ? varMeta.read(gid) : float4(0);
-    smoothObservation(frameIn.read(gid),mu,s,p);
-    meanTex.write(mu,gid);
-    varMeta.write(s,gid);
 }
 
 kernel void video_smooth_batch(FRW meanTex [[texture(0)]], FRW varMeta [[texture(1)]],
@@ -432,14 +422,13 @@ fragment half4 developing(LongVertex v [[stage_in]], FRead a [[texture(0)]], FRe
 }
 kernel void long_master(device const float4* src [[buffer(0)]], device ushort4* pixels [[buffer(1)]],
     constant uint4& crop [[buffer(2)]], constant float4& style [[buffer(3)]],
-    device half4* hdr [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+    uint2 g [[thread_position_in_grid]]) {
     if (g.x>=crop.z || g.x+crop.x>=crop.w || g.y+crop.y>=LR_WIDE_HEIGHT) return;
     uint i=g.y*crop.z+g.x;
     float3 scene=src[(g.y+crop.y)*crop.w+g.x+crop.x].rgb*style.x;
     float3 rgb=bayer::tone(scene,uint(style.y),style.zw);
     float3 encoded=bayer::encodeP3(rgb);
-    pixels[i]=ushort4(ushort3(round(saturate(encoded)*65535.0f)),65535);
-    if (hdr!=nullptr) hdr[i]=half4(half3(bayer::hdrPair(scene,rgb)),1.0h);
+    pixels[i]=ushort4(round(float4(saturate(encoded),bayer::gainCode(scene,rgb))*65535.0f));
 }
 
 kernel void gyro_luma(FRead y [[texture(0)]], FWrite dst [[texture(1)]],
@@ -472,7 +461,7 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
     device const float* rows [[buffer(0)]], device WarpState& state [[buffer(1)]],
     constant uint4& params [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float scratch[544];
+    threadgroup float scratch[368];
     float accum[46]={0};
     float2 level = float2(float(ref.get_width()),float(ref.get_height()));
     float2 dim = float2(float(params.x), float(params.y));
@@ -504,8 +493,10 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
         if(lane==0) scratch[46*group+i]=sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Preserve the summation order, but reduce all 46 columns in parallel.
+    if (tid<46u) for(uint j=1;j<8;j++) scratch[tid]+=scratch[j*46u+tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid!=0) return;
-    for(int i=0;i<46;i++) for(int j=1;j<8;j++) scratch[i]+=scratch[j*46+i];
     // correction is a trial until this evaluation. Compare only within
     // one level. A failed finer level keeps the coarser solution.
     if (params.z==0u) {

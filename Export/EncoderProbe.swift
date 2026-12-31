@@ -40,7 +40,7 @@ extension ProbeWorker {
     func destinations() -> [DestinationCheck] {
         let advertised = Set(CGImageDestinationCopyTypeIdentifiers() as? [String] ?? [])
         let types: [(String, UTType)] = [
-            ("HEIC", .heic), ("JPEG", .jpeg), ("TIFF", .tiff), ("DNG", .dng)
+            ("HEIC", .heic), ("DNG", .dng)
         ]
         return types.map { label, type in
             let uti = type.identifier

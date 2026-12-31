@@ -70,6 +70,14 @@ actor CheckpointStore {
         var ratio: String
         var format: String
         var date: Date
+        var look: String?
+        var location: Position?
+        var kelvin: Double?
+        var tint: Double?
+        var exposureBias: Double?
+        var manualWB: Bool?
+        var aperture: Double?
+        var noise: SIMD2<Float>?
     }
     private func segment(_ root: URL, _ index: Int) -> URL {
         root.appending(path: String(format: "seg_%04d.lrawchk", index))
@@ -81,7 +89,7 @@ actor CheckpointStore {
               let data = try? Data(contentsOf: url),
               let meta = try? JSONDecoder().decode(Manifest.self, from: data),
               (0...1).contains(meta.index), [1,3,6,8].contains(meta.orientation),
-              let kind = OutputKind(rawValue: meta.format), kind != .raw,
+              meta.format != OutputKind.raw.rawValue,
               FrameRatio(rawValue: meta.ratio) != nil,
               abs(meta.date.timeIntervalSinceNow) < 3_155_760_000 else { return nil }
         return meta
@@ -154,7 +162,11 @@ actor CheckpointStore {
         try syncDirectory(root)
         let plan = image.shot.plan
         let meta = Manifest(index: index, orientation: image.shot.orientation, ratio: plan.ratio.rawValue,
-                            format: plan.format.rawValue, date: image.shot.date)
+                            format: plan.format.rawValue, date: image.shot.date,
+                            look: plan.look.rawValue, location: image.shot.location,
+                            kelvin: image.shot.reading.kelvin, tint: image.shot.reading.tint,
+                            exposureBias: image.shot.reading.exposureBias, manualWB: image.shot.reading.manualWB,
+                            aperture: image.shot.reading.aperture, noise: image.noise)
         let data = try JSONEncoder().encode(meta)
         let url = root.appending(path: "manifest.json")
         try data.write(to: pending, options: .completeFileProtectionUntilFirstUserAuthentication)
@@ -197,13 +209,17 @@ actor CheckpointStore {
                 guard LRCRC32C(0,buffer.contents(),buffer.length) == h.payloadCRC32C else { continue }
                 var plan = CapturePlan()
                 plan.lens = h.cfaPattern == 0 ? .wide : .ultraWide
-                plan.format = OutputKind(rawValue: meta?.format ?? "") ?? .heic
+                plan.format = .heic
+                plan.look = ZeroProcessLook(rawValue: meta?.look ?? "") ?? .natural
                 plan.ratio = FrameRatio(rawValue: meta?.ratio ?? "") ?? .gate
-                let reading = Reading(iso: Double(h.iso),seconds: Double(h.frameShutterSec))
+                let reading = Reading(iso: Double(h.iso),seconds: Double(h.frameShutterSec),
+                                      kelvin: meta?.kelvin ?? 5500,tint: meta?.tint ?? 0,
+                                      exposureBias: meta?.exposureBias ?? 0,manualWB: meta?.manualWB ?? false,
+                                      aperture: meta?.aperture)
                 let shot = Shot(plan: plan,orientation: meta?.orientation ?? 6,reading: reading,
-                                location: nil,date: meta?.date ?? Date())
+                                location: meta?.location,date: meta?.date ?? Date())
                 return LongImage(buffer: buffer,shot: shot,style: style,frames: Int(h.totalFrames),
-                                 elapsed: h.elapsedSec,start: h.startHostSec,shutter: reading.seconds,dark: h.kappaDark>0)
+                                 elapsed: h.elapsedSec,start: h.startHostSec,shutter: reading.seconds,dark: h.kappaDark>0,noise: meta?.noise ?? .zero)
             } catch { LogStore.shared.warning("Checkpoint \(index) | \(error.localizedDescription)") }
         }
         throw CameraFailure("No complete checkpoint passed CRC32C validation.")

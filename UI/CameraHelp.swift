@@ -37,8 +37,8 @@ enum HelpTopic {
             ("Dark-Frame Noise Cleanup", "Measures sensor heat noise with the lens covered. Only matching lens, ISO and temperature profiles are applied.",
              "Calibrate before a long night exposure for cleaner blacks.")
         case .look:
-            ("Look", "Natural, Natural-Soft and Classic Chrome roll off bright colors. Flat keeps linear midtones. Looks apply to 12 MP TIFF, HEIC and JPEG.",
-             "Use Natural for sharing or Flat for editing. LONG EXP inherits this choice.")
+            ("Look", "Natural, Natural-Soft and Classic Chrome roll off bright colors in 12 MP HEIC.",
+             "LONG EXP inherits the look. Enable EDR in the PRO HEIC menu for highlights with enough headroom.")
         case .resolution:
             ("Resolution", "12 MP uses the Bayer sensor data. The 1× camera can also request a processed 48 MP image.",
              "Choose 48 MP in bright light for small details or 12 MP for RAW.")

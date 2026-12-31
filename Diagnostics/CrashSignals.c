@@ -45,13 +45,36 @@ static void recordSignal(int number) {
 int LRInstallCrashSignals(const char *path) {
     int fd = open(path, O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0) return errno;
+    // Alternate stacks are per-thread. Install on the launching thread
+    // only and respect any stack already supplied by the runtime.
+    static _Alignas(16) unsigned char storage[64 * 1024];
+    stack_t previous = {0};
+    stack_t alternate = {.ss_sp = storage, .ss_size = sizeof(storage)};
+    if (sigaltstack(NULL, &previous) != 0 ||
+        ((previous.ss_flags & SS_DISABLE) && sigaltstack(&alternate, NULL) != 0)) {
+        const int error = errno;
+        close(fd);
+        return error;
+    }
     crashFD = fd;
     const int signals[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     struct sigaction action = {0};
+    struct sigaction old[sizeof(signals) / sizeof(signals[0])];
+    action.sa_flags = SA_ONSTACK;
     action.sa_handler = recordSignal;
     sigemptyset(&action.sa_mask);
     for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
-        if (sigaction(signals[i], &action, NULL) != 0) return errno;
+        if (sigaction(signals[i], &action, &old[i]) != 0) {
+            const int error = errno;
+            while (i > 0) {
+                --i;
+                sigaction(signals[i], &old[i], NULL);
+            }
+            crashFD = -1;
+            close(fd);
+            if (previous.ss_flags & SS_DISABLE) sigaltstack(&previous, NULL);
+            return error;
+        }
     }
     return 0;
 }

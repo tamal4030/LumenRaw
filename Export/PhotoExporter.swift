@@ -55,11 +55,10 @@ actor PhotoExporter: PhotoExporting {
         linearP3 = nil
         return try autoreleasepool { () throws -> PixelSize in
             if shot.plan.format == .raw {
-                guard still.photo.isRawPhoto, let buffer = still.photo.pixelBuffer,
-                      let bytes = still.photo.fileDataRepresentation() else {
+                guard still.photo.isRawPhoto, let buffer = still.photo.pixelBuffer else {
                     throw CameraFailure("Native Bayer DNG unavailable.")
                 }
-                var native = try NativeDNG(bytes)
+                var native = try Self.nativeDNG(still.photo)
                 RawDeveloper.logNative(buffer, dng: native, shot: shot)
                 guard CVPixelBufferGetPixelFormatType(buffer) == shot.plan.lens.bayer.rawValue else {
                     throw CameraFailure("Native Bayer FourCC differs from the requested lens.")
@@ -73,18 +72,25 @@ actor PhotoExporter: PhotoExporting {
         }
     }
 
+    private static func nativeDNG(_ photo: AVCapturePhoto) throws -> NativeDNG {
+        guard let bytes = photo.fileDataRepresentation() else { throw CameraFailure("Native DNG unavailable.") }
+        return try NativeDNG(bytes)
+    }
+
     private func render(_ still: CapturedStill, to url: URL) throws -> PixelSize {
         let shot = still.shot
         let plan = shot.plan
         let delivered: PixelSize
         let crop: Crop
-        guard let device = MTLCreateSystemDefaultDevice(), let space = CGColorSpace(name: CGColorSpace.displayP3) else {
+        guard let device = MTLCreateSystemDefaultDevice() else {
             throw CameraFailure("Display P3 unavailable.")
         }
+        var planes: GainPlanes?
         var gainMap: GainMap?
         var makerNotes: Any?
         let master: CGImage
         if plan.high {
+            try WorkBudget.check(.high)
             guard let native = still.photo.cgImageRepresentation() else {
                 throw CameraFailure("The camera returned no processed image.")
             }
@@ -96,30 +102,35 @@ actor PhotoExporter: PhotoExporting {
                                    "crop=\(crop.size.label) \(reason)")
             // Keep the processed route even for 12 MP. Admission for the larger
             // request has already succeeded before capture.
-            if delivered.pixels >= plan.dimensions.pixels { try WorkBudget.check(delivered) }
             if plan.usesISPGainMap {
                 let data = still.photo.fileDataRepresentation(with: CameraTags(shot)) ?? still.photo.fileDataRepresentation()
                 let source = data.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }
                 let captured = source.flatMap(GainMap.read)
                 LogStore.shared.notice("ISP HDR captured=\(captured?.label ?? (source == nil ? "unreadable" : "none"))")
-                if let captured, let source, let data {
+                if let captured, let source, let data,
+                   let headroom = HEIFInspector.isoHeadroom(data), headroom >= GainPlanes.threshold,
+                   captured.size == Self.half(delivered) {
                     guard let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
                           info[kCGImagePropertyPixelWidth as String] as? Int == delivered.width,
                           info[kCGImagePropertyPixelHeight as String] as? Int == delivered.height else {
                         throw CameraFailure("HDR source dimensions differ from the camera image.")
                     }
-                    if plan.format == .heic, crop.size == delivered,
+                    if crop.size == delivered,
+                       info[kCGImagePropertyDepth as String] as? Int == 10,
+                       (info[kCGImagePropertyProfileName as String] as? String)?.contains("P3") == true,
+                       let exif = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
+                       exif[kCGImagePropertyExifISOSpeedRatings as String] != nil,
                        CGImageSourceGetType(source) as String? == UTType.heic.identifier,
                        (info[kCGImagePropertyOrientation as String] as? Int ?? 1) == shot.orientation,
                        (info[kCGImagePropertyGPSDictionary as String] != nil) == (shot.location != nil) {
                         try data.write(to: url)
-                        try verifyHDR(url, expected: captured)
                         LogStore.shared.notice("ISP native HEIC depth=\(info[kCGImagePropertyDepth as String] as? Int ?? 0)")
                         return delivered
                     }
                     let maker = kCGImagePropertyMakerAppleDictionary as String
                     makerNotes = info[maker] ?? still.photo.metadata[maker]
-                    gainMap = try captured.cropped(crop, from: delivered, orientation: shot.orientation)
+                    gainMap = try? captured.cropped(crop, from: delivered, orientation: shot.orientation)
+                    if gainMap == nil { makerNotes = nil }
                 }
             }
             guard let cropped = native.cropping(to: CGRect(x: crop.x, y: crop.y,
@@ -132,201 +143,169 @@ actor PhotoExporter: PhotoExporting {
             crop = plan.ratio.crop(delivered)
             try WorkBudget.check(delivered)
             master = try autoreleasepool {
-                try RawDeveloper(device).develop(still) { linearP3 = $0 }
+                try RawDeveloper(device).develop(still) { stats, gain in
+                    linearP3 = stats
+                    planes = gain
+                }
             }
         }
-        // The Bayer TIFF master goes directly to ImageIO. Other formats
-        // only need Core Image after the developer's scratch pool drains.
-        let context: CIContext? = !plan.high && plan.format == .tiff ? nil :
-            CIContext(mtlDevice: device, options: [.cacheIntermediates: false,
-                .workingColorSpace: space, .workingFormat: CIFormat.RGBAh])
-        defer { context?.clearCaches() }
-        return try encode(shot,master: master,delivered: delivered,crop: crop,context: context,
-                          metadata: still.photo.metadata,gainMap: gainMap,makerNotes: makerNotes,to: url)
-    }
-
-    private func encode(_ shot: Shot, master: CGImage, delivered: PixelSize, crop: Crop, context: CIContext?,
-                        metadata: [String:Any], gainMap: GainMap? = nil, makerNotes: Any? = nil,
-                        long: LongImage? = nil, hdrPixels: Data? = nil, to url: URL) throws -> PixelSize {
-        let plan = shot.plan
-        guard let space = CGColorSpace(name: CGColorSpace.displayP3) else { throw CameraFailure("No P3 space.") }
-        let type: UTType
-        let format: CIFormat
-        var options: [String: Any] = [
-            kCGImagePropertyOrientation as String: shot.orientation,
-            kCGImageDestinationLossyCompressionQuality as String: 1.0
-        ]
-        var tiff = (metadata[kCGImagePropertyTIFFDictionary as String] as? [String: Any]) ?? [:]
-        tiff[kCGImagePropertyTIFFImageDescription as String] = (long?.description ?? shot.description).replacingOccurrences(of: "×", with: "x")
-        tiff[kCGImagePropertyTIFFOrientation as String] = shot.orientation
-        tiff[kCGImagePropertyTIFFCompression as String] = nil
-        switch plan.format {
-        case .tiff:
-            type = .tiff
-            format = .RGBA16
-            tiff[kCGImagePropertyTIFFCompression as String] = 5 // LZW
-            options.removeValue(forKey: kCGImageDestinationLossyCompressionQuality as String)
-        case .heic:
-            type = .heic
-            format = .RGB10
-            options[kCGImageDestinationLossyCompressionQuality as String] = 0.95
-        case .jpeg:
-            type = .jpeg
-            format = .RGBA8
-        case .raw: throw CameraFailure("DNG requires a native Bayer capture.")
-        }
-        options[kCGImagePropertyTIFFDictionary as String] = tiff
-        var exif = (metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]) ?? [:]
-        exif[kCGImagePropertyExifPixelXDimension as String] = crop.size.width
-        exif[kCGImagePropertyExifPixelYDimension as String] = crop.size.height
-        exif[kCGImagePropertyExifColorSpace as String] = 65535
-        if let long {
-            exif[kCGImagePropertyExifExposureTime as String] = long.effective
-            exif[kCGImagePropertyExifISOSpeedRatings as String] = [Int(shot.reading.iso.rounded())]
-            exif[kCGImagePropertyExifUserComment as String] = long.description
-            exif[kCGImagePropertyExifExposureMode as String] = 1
-        }
-        options[kCGImagePropertyExifDictionary as String] = exif
-        options[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
-        if let long, let hdrPixels, plan.format == .heic, long.style != .motionSmooth {
-            let encoded = try autoreleasepool {
-                try hdrHEIC(long,master: master,tags: options,crop: crop,pixels: hdrPixels,url: url)
-            }
-            if encoded { return delivered }
-        }
-        // Encode the 16-bit P3 master directly. Avoid materializing an
-        // intermediate RGB10 CGImage and a second ImageIO conversion pool.
-        if !plan.high && plan.format == .heic, let context {
-            let accepted = autoreleasepool {
-                let image = CIImage(cgImage: master).settingProperties(options)
-                do {
-                    try context.writeHEIF10Representation(of: image,to: url,colorSpace: space,
-                        options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.95])
-                    let uncached = [kCGImageSourceShouldCache: false] as CFDictionary
-                    guard let source = CGImageSourceCreateWithURL(url as CFURL,uncached),
-                          let info = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any],
-                          info[kCGImagePropertyPixelWidth as String] as? Int == crop.size.width,
-                          info[kCGImagePropertyPixelHeight as String] as? Int == crop.size.height,
-                          info[kCGImagePropertyDepth as String] as? Int == 10,
-                          (info[kCGImagePropertyOrientation as String] as? Int ?? 1) == shot.orientation,
-                          shot.location == nil || info[kCGImagePropertyGPSDictionary as String] != nil,
-                          let tags = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
-                          let seconds = tags[kCGImagePropertyExifExposureTime as String] as? Double,
-                          tags[kCGImagePropertyExifISOSpeedRatings as String] != nil else { return false }
-                    if let long {
-                        return long.validExposure(seconds) &&
-                            tags[kCGImagePropertyExifUserComment as String] as? String == long.description
-                    }
-                    return seconds > 0
-                } catch { return false }
-            }
-            if accepted { return delivered }
-            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-            context.clearCaches()
-            LogStore.shared.notice("Main10 metadata requires ImageIO fallback.")
-        }
-        let bitmap: CGImage
-        if !plan.high && plan.format == .tiff {
-            bitmap = master
-        } else {
-            let image = CIImage(cgImage: master)
-            guard let converted = context?.createCGImage(image, from: image.extent, format: format, colorSpace: space) else {
-                throw CameraFailure("Cannot convert to \(plan.formatLabel).")
-            }
-            bitmap = converted
-        }
-        guard let writer = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
-            throw CameraFailure("Could not prepare the \(plan.formatLabel) encoder.")
-        }
-        if let makerNotes { options[kCGImagePropertyMakerAppleDictionary as String] = makerNotes }
-        CGImageDestinationAddImage(writer, bitmap, options as CFDictionary)
-        if let gainMap {
-            CGImageDestinationAddAuxiliaryDataInfo(writer, gainMap.type, gainMap.info as CFDictionary)
-        }
-        guard CGImageDestinationFinalize(writer) else { throw CameraFailure("Image encoding failed. Check available storage.") }
-        if plan.usesISPGainMap { try verifyHDR(url, expected: gainMap) }
-        let malformed = CameraFailure("The encoder did not preserve the requested \(plan.formatLabel) properties.")
-        let uncached = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, uncached),
-              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
-              info[kCGImagePropertyPixelWidth as String] as? Int == crop.size.width,
-              info[kCGImagePropertyPixelHeight as String] as? Int == crop.size.height else { throw malformed }
-        if let long {
-            guard let exif = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
-                  let seconds = exif[kCGImagePropertyExifExposureTime as String] as? Double,
-                  long.validExposure(seconds) else {
-                throw CameraFailure("The encoder did not preserve the integrated exposure time.")
-            }
-        }
-        let depth = info[kCGImagePropertyDepth as String] as? Int
-        if plan.format == .heic && depth != 10 { throw malformed }
-        if plan.format == .tiff {
-            let tags = info[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
-            let compression = tags?[kCGImagePropertyTIFFCompression as String] as? Int ?? 0
-            guard depth == 16, [5, 8, 32946].contains(compression) else { throw malformed }
-        }
-        if shot.location != nil && info[kCGImagePropertyGPSDictionary as String] == nil { throw malformed }
+        try Self.encode(shot,master: master,crop: crop,metadata: still.photo.metadata,planes: planes,
+                        cameraGain: gainMap,makerNotes: makerNotes,to: url)
         return delivered
     }
 
-    private func verifyHDR(_ url: URL, expected: GainMap?) throws {
-        let source = CGImageSourceCreateWithURL(url as CFURL, nil)
-        let actual = source.flatMap(GainMap.read)
-        let preserved = expected != nil && actual != nil && expected?.size == actual?.size
-        LogStore.shared.notice("ISP HDR exported=\(actual?.label ?? "none") preserved=\(preserved)")
-        if expected != nil && !preserved {
-            throw CameraFailure("The encoder did not retain the camera HDR gain map.")
-        }
-    }
-}
-
-extension PhotoExporter {
-    // Preserve the existing scaled-crop eligibility rule before allocating
-    // a companion. The signed checkpoint stays independent of this test.
-    private func exceedsSDR(_ buffer: MTLBuffer,crop: Crop,scale: Float) -> Bool {
-        let data = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        for y in crop.y..<(crop.y+crop.size.height) {
-            for x in crop.x..<(crop.x+crop.size.width) {
-                let p = data[4032*y+x]
-                if max(p.x,p.y,p.z)*scale > 1 { return true }
-            }
-        }
-        return false
+    private static func half(_ size: PixelSize) -> PixelSize {
+        PixelSize(width: size.width/2,height: size.height/2)
     }
 
-    /// Let Core Image encode the P3 pair as a Main10 base plus an ISO gain map.
-    /// Some devices drop EXIF or switch bit depth. Validate before accepting.
-    private func hdrHEIC(_ image: LongImage, master: CGImage, tags: [String:Any], crop: Crop,
-                         pixels: Data, url: URL) throws -> Bool {
-        guard let linear = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
-              let p3 = CGColorSpace(name: CGColorSpace.displayP3),
-              let device = MTLCreateSystemDefaultDevice(), os_proc_available_memory() > 1_200_000_000,
-              LRProcessFootprint() < 650_000_000, CapturePressure.current == .nominal else { return false }
-        let ctx = CIContext(mtlDevice: device,options: [.workingColorSpace: linear,.cacheIntermediates: false])
+    // Fixed focal length specifications measured in the iPhone15,5 capture
+    // metadata. The physical aperture is sampled at exposure lock.
+    private static func longMetadata(_ image: LongImage) -> [String:Any] {
+        let shot = image.shot
+        let wide = shot.plan.lens == .wide
+        let focal = wide ? 5.96 : 1.54
+        let aperture = shot.reading.aperture ?? (wide ? 1.6 : 2.4)
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.timeZone = .current
+        clock.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        let date = clock.string(from: shot.date)
+        clock.dateFormat = "SSS"
+        let fraction = clock.string(from: shot.date)
+        clock.dateFormat = "xxx"
+        let zone = clock.string(from: shot.date)
+        let model = "iPhone 15 Plus"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        let tiff: [String:Any] = [
+            kCGImagePropertyTIFFMake as String: "Apple",
+            kCGImagePropertyTIFFModel as String: model,
+            kCGImagePropertyTIFFSoftware as String: "LumenRaw \(version) (\(build))",
+            kCGImagePropertyTIFFDateTime as String: date
+        ]
+        let exif: [String:Any] = [
+            kCGImagePropertyExifDateTimeOriginal as String: date,
+            kCGImagePropertyExifDateTimeDigitized as String: date,
+            kCGImagePropertyExifSubsecTime as String: fraction,
+            kCGImagePropertyExifSubsecTimeOriginal as String: fraction,
+            kCGImagePropertyExifSubsecTimeDigitized as String: fraction,
+            kCGImagePropertyExifOffsetTime as String: zone,
+            kCGImagePropertyExifOffsetTimeOriginal as String: zone,
+            kCGImagePropertyExifOffsetTimeDigitized as String: zone,
+            kCGImagePropertyExifLensMake as String: "Apple",
+            kCGImagePropertyExifLensModel as String: String(format: "%@ back camera %.2fmm f/%.1f",model,focal,aperture),
+            kCGImagePropertyExifLensSpecification as String: [focal,focal,aperture,aperture],
+            kCGImagePropertyExifFNumber as String: aperture,
+            kCGImagePropertyExifApertureValue as String: 2*log2(aperture),
+            kCGImagePropertyExifFocalLength as String: focal,
+            kCGImagePropertyExifFocalLenIn35mmFilm as String: wide ? 26 : 13,
+            kCGImagePropertyExifExposureTime as String: image.effective,
+            kCGImagePropertyExifISOSpeedRatings as String: [Int(shot.reading.iso.rounded())],
+            kCGImagePropertyExifExposureBiasValue as String: shot.reading.exposureBias,
+            kCGImagePropertyExifWhiteBalance as String: shot.reading.manualWB ? 1 : 0,
+            kCGImagePropertyExifExposureMode as String: 1,
+            kCGImagePropertyExifUserComment as String: image.description
+        ]
+        return [kCGImagePropertyTIFFDictionary as String:tiff,kCGImagePropertyExifDictionary as String:exif]
+    }
+
+    // One synchronous owner for the CIContext and all non-Sendable ImageIO
+    // dictionaries. Neither crosses a continuation or actor boundary.
+    private static func encode(_ shot: Shot, master: CGImage, crop: Crop, metadata: [String:Any],
+                               planes: GainPlanes?, cameraGain: GainMap? = nil, makerNotes: Any? = nil,
+                               long: LongImage? = nil, to url: URL) throws {
+        guard let p3 = CGColorSpace(name: CGColorSpace.displayP3),
+              let linear = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) else {
+            throw CameraFailure("Display P3 unavailable.")
+        }
+        var tiff = metadata[kCGImagePropertyTIFFDictionary as String] as? [String:Any] ?? [:]
+        tiff[kCGImagePropertyTIFFImageDescription as String] = (long?.description ?? shot.description)
+            .replacingOccurrences(of: "×",with: "x")
+        tiff[kCGImagePropertyTIFFOrientation as String] = shot.orientation
+        tiff[kCGImagePropertyTIFFCompression as String] = nil
+        tiff[kCGImagePropertyTIFFPhotometricInterpretation as String] = nil
+        var exif = metadata[kCGImagePropertyExifDictionary as String] as? [String:Any] ?? [:]
+        exif[kCGImagePropertyExifPixelXDimension as String] = crop.size.width
+        exif[kCGImagePropertyExifPixelYDimension as String] = crop.size.height
+        exif[kCGImagePropertyExifColorSpace as String] = 65535
+        var tags: [String:Any] = [kCGImagePropertyOrientation as String:shot.orientation,
+                                 kCGImagePropertyTIFFDictionary as String:tiff,
+                                 kCGImagePropertyExifDictionary as String:exif]
+        tags[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
+        let device = try PipelineCache.shared().device
+        let ctx = CIContext(mtlDevice: device,options: [.cacheIntermediates:false,
+            .workingColorSpace:linear,.workingFormat:CIFormat.RGBAh])
         defer { ctx.clearCaches() }
-        // The companion is already cropped and scaled in long_master.
-        // Keep the signed checkpoint payload immutable on retries.
-        let hdr = CIImage(bitmapData: pixels,bytesPerRow: crop.size.width*8,
-            size: CGSize(width: crop.size.width,height: crop.size.height),format: .RGBAh,colorSpace: linear)
         let base = CIImage(cgImage: master).settingProperties(tags)
-        do {
-            try ctx.writeHEIF10Representation(of: base,to: url,colorSpace: p3,options: [.hdrImage: hdr])
-            if let src = CGImageSourceCreateWithURL(url as CFURL,nil),
-               let info = CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [String:Any],
-               let exif = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
-               exif[kCGImagePropertyExifUserComment as String] as? String == image.description,
-               let seconds = exif[kCGImagePropertyExifExposureTime as String] as? Double,
-               image.validExposure(seconds),
-               info[kCGImagePropertyPixelWidth as String] as? Int == crop.size.width,
-               info[kCGImagePropertyPixelHeight as String] as? Int == crop.size.height,
-               info[kCGImagePropertyDepth as String] as? Int == 10,
-               (info[kCGImagePropertyOrientation as String] as? Int ?? 1) == image.shot.orientation,
-               image.shot.location == nil || info[kCGImagePropertyGPSDictionary as String] != nil,
-               GainMap.read(src) != nil { return true }
-        } catch { LogStore.shared.warning("Long HEIC HDR | \(error.localizedDescription)") }
+        let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+        let map = planes?.auxiliary(ctx,p3: p3,linear: linear)
+        if cameraGain == nil {
+            var options: [CIImageRepresentationOption:Any] = [quality:0.95]
+            if let map { options[.hdrGainMapImage] = map }
+            do {
+                try ctx.writeHEIF10Representation(of: base,to: url,colorSpace: p3,options: options)
+                if verified(url,shot: shot,size: crop.size,long: long,hdr: map != nil) { return }
+            } catch { LogStore.shared.warning("Main10 | \(error.localizedDescription)") }
+        }
+        // Only a failed write or validation needs a fallback. Never accept
+        // an eight-bit base or a malformed map to satisfy an EDR request.
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-        LogStore.shared.warning("Using verified SDR Main10 output because HDR metadata did not round-trip.")
-        return false
+        ctx.clearCaches()
+        guard let bitmap = ctx.createCGImage(base,from: base.extent,format: .RGB10,colorSpace: p3) else {
+            throw CameraFailure("Cannot convert to Main10.")
+        }
+        tags[kCGImageDestinationLossyCompressionQuality as String] = 0.95
+        if let makerNotes { tags[kCGImagePropertyMakerAppleDictionary as String] = makerNotes }
+        guard let writer = CGImageDestinationCreateWithURL(url as CFURL,UTType.heic.identifier as CFString,1,nil) else {
+            throw CameraFailure("HEIC encoder unavailable.")
+        }
+        CGImageDestinationAddImage(writer,bitmap,tags as CFDictionary)
+        if let cameraGain { CGImageDestinationAddAuxiliaryDataInfo(writer,cameraGain.type,cameraGain.info as CFDictionary) }
+        if !CGImageDestinationFinalize(writer) ||
+            !verified(url,shot: shot,size: crop.size,long: long,hdr: cameraGain != nil) {
+            guard cameraGain != nil else {
+                throw CameraFailure("The encoder did not preserve the HEIC image or metadata.")
+            }
+            // An ISP auxiliary may lose its ISO associations on crop.
+            // Retain the photograph using the same context and verified SDR base.
+            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            try ctx.writeHEIF10Representation(of: base,to: url,colorSpace: p3,options: [quality:0.95])
+            guard verified(url,shot: shot,size: crop.size,long: long,hdr: false) else {
+                throw CameraFailure("The encoder did not preserve the processed HEIC.")
+            }
+            LogStore.shared.warning("ISP gain map could not be preserved. Saved verified SDR Main10.")
+        }
+        if map != nil { LogStore.shared.warning("EDR validation failed. Saved verified SDR Main10.") }
+    }
+
+    private static func verified(_ url: URL, shot: Shot, size: PixelSize, long: LongImage?, hdr: Bool) -> Bool {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL,[kCGImageSourceShouldCache:false] as CFDictionary),
+              let info = CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [String:Any],
+              info[kCGImagePropertyPixelWidth as String] as? Int == size.width,
+              info[kCGImagePropertyPixelHeight as String] as? Int == size.height,
+              info[kCGImagePropertyDepth as String] as? Int == 10,
+              (info[kCGImagePropertyOrientation as String] as? Int ?? 1) == shot.orientation,
+              shot.location == nil || info[kCGImagePropertyGPSDictionary as String] != nil,
+              let exif = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
+              let seconds = exif[kCGImagePropertyExifExposureTime as String] as? Double, seconds > 0,
+              let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first,
+              iso.doubleValue > 0 else { return false }
+        if let long {
+            guard long.validExposure(seconds), abs(iso.doubleValue-shot.reading.iso) <= 1,
+                  exif[kCGImagePropertyExifUserComment as String] as? String == long.description,
+                  let tiff = info[kCGImagePropertyTIFFDictionary as String] as? [String:Any],
+                  tiff[kCGImagePropertyTIFFMake as String] != nil,
+                  tiff[kCGImagePropertyTIFFModel as String] != nil,
+                  exif[kCGImagePropertyExifDateTimeOriginal as String] != nil,
+                  exif[kCGImagePropertyExifLensModel as String] != nil else { return false }
+        }
+        if hdr {
+            guard let data = try? Data(contentsOf: url,options: .alwaysMapped),
+                  let ev = HEIFInspector.isoHeadroom(data), ev >= GainPlanes.threshold,
+                  GainMap.read(src)?.size == half(size) else { return false }
+            LogStore.shared.notice("Verified ISO altH=\(ev) EV · \(half(size).label)")
+        }
+        return true
     }
 
     func saveLong(_ image: LongImage, into album: PhotoAlbum) async throws {
@@ -351,7 +330,8 @@ extension PhotoExporter {
         LogStore.shared.notice("LONG EXP display scale=\(displayScale) frames=\(image.frames)")
         let device = image.buffer.device
         let pipeline = try PipelineCache.shared().pipeline("long_master")
-        guard let queue = device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
+        let queue = try PipelineCache.shared().exportQueue
+        guard let cmd = queue.makeCommandBuffer(),
               let out = device.makeBuffer(length: crop.size.pixels*8,options: .storageModeShared),
               let e = cmd.makeComputeCommandEncoder() else { throw failure }
         e.setComputePipelineState(pipeline)
@@ -362,12 +342,6 @@ extension PhotoExporter {
         var style = SIMD4(displayScale,Float(shot.plan.look.index),image.noise.x*displayScale,
                           image.noise.y*displayScale*displayScale)
         e.setBytes(&style,length: 16,index: 3)
-        let needsPair = shot.plan.format == .heic && image.style != .motionSmooth &&
-            (displayScale >= 1 || exceedsSDR(image.buffer,crop: crop,scale: displayScale))
-        let bytes = crop.size.pixels*8
-        let room = LRProcessFootprint() + UInt64(bytes*2) < UInt64(LongSettings.peakLimit)
-        let companion = needsPair && room ? device.makeBuffer(length: bytes,options: .storageModeShared) : nil
-        e.setBuffer(companion,offset: 0,index: 4)
         e.dispatchThreads(MTLSize(width: crop.size.width,height: crop.size.height,depth: 1),
                           threadsPerThreadgroup: MTLSize(width: 16,height: 16,depth: 1))
         e.endEncoding()
@@ -376,16 +350,12 @@ extension PhotoExporter {
             cmd.commit()
         }
         guard complete else { throw failure }
-        // Both views borrow shared Metal storage. Read only after GPU completion
-        // and keep both owners alive through synchronous encoding and pool drain.
-        defer { withExtendedLifetime((out, companion)) {} }
+        // Borrow only after completion. Keep the Metal owner outside
+        // the encoding closure and alive until its autorelease pool drains.
+        defer { withExtendedLifetime(out) {} }
         let data = Data(bytesNoCopy: out.contents(),count: out.length,deallocator: .none)
-        let hdrPixels: Data?
-        if let companion {
-            hdrPixels = Data(bytesNoCopy: companion.contents(),count: companion.length,deallocator: .none)
-        } else {
-            hdrPixels = nil
-        }
+        let planes = image.style == .motionSmooth ? nil :
+            GainPlanes.make(out.contents(),rowBytes: crop.size.width*8,size: crop.size)
         try autoreleasepool {
             let alpha = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
             guard let provider = CGDataProvider(data: data as CFData),
@@ -393,10 +363,8 @@ extension PhotoExporter {
                                        bitsPerPixel: 64,bytesPerRow: crop.size.width*8,space: space,
                                        bitmapInfo: [.byteOrder16Little,alpha],provider: provider,decode: nil,
                                        shouldInterpolate: false,intent: .defaultIntent) else { throw failure }
-            let ctx = CIContext(mtlDevice: image.buffer.device,options: [.workingColorSpace: space,.cacheIntermediates: false])
-            defer { ctx.clearCaches() }
-            _ = try encode(shot,master: master,delivered: .gate,crop: crop,context: ctx,metadata: [:],long: image,
-                           hdrPixels: hdrPixels,to: url)
+            try Self.encode(shot,master: master,crop: crop,metadata: Self.longMetadata(image),
+                            planes: planes,long: image,to: url)
         }
     }
 }

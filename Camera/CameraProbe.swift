@@ -47,7 +47,7 @@ struct CameraDetails: Encodable, Sendable {
     }
 }
 
-private extension PixelSize {
+extension PixelSize {
     init(_ dimensions: CMVideoDimensions) {
         self.init(width: Int(dimensions.width), height: Int(dimensions.height))
     }

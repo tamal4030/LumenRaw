@@ -4,6 +4,8 @@
 _Static_assert(LR_APP_PEAK_RAM_CAP_BYTES == 1450ULL*1024*1024, "peak RAM");
 _Static_assert(LR_VIDEO_BATCH_SIZE == 6, "video batch");
 _Static_assert(offsetof(LRLinearizeParams, cometDecay) == 72, "sensor-time decay");
+_Static_assert(sizeof(LRLLFParams) == 32, "LLF ABI");
+_Static_assert(sizeof(LRGainMapSynthParams) == 48, "gain map ABI");
 _Static_assert(sizeof(LRMFSRGatherUniforms) == 128, "gather ABI");
 _Static_assert(_Alignof(LrawGyroSample) == 8, "gyro alignment");
 _Static_assert(_Alignof(LrawCheckpointHeader) == 8, "header alignment");

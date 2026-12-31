@@ -1,6 +1,6 @@
 import Foundation
 
-struct Position: Equatable, Sendable {
+struct Position: Equatable, Sendable, Codable {
     let latitude: Double
     let longitude: Double
     let altitude: Double?
@@ -160,6 +160,13 @@ struct NativeDNG {
         let sensor = try Self.directory(data, raw, little)
         let main = try Self.directory(data, root, little)
         guard let entry = sensor.entries[key] ?? main.entries[key] else { return [] }
+        // DNG NoiseReductionApplied = 0/0 means unknown. Leave the
+        // native byte stream intact and reject malformed rationals elsewhere.
+        if key == 50935, try Self.number(entry,2,2,little) == 5,
+           try Self.number(entry,4,4,little) == 1 {
+            let offset = try Self.number(entry,8,4,little)
+            if try Self.number(data,offset,8,little) == 0 { return [] }
+        }
         return try Self.values(data, entry, little)
     }
 
@@ -324,10 +331,11 @@ struct NativeDNG {
         let area = try tag(50829)
         let width = area.count == 4 ? area[3] - area[1] : w
         let height = area.count == 4 ? area[2] - area[0] : h
-        guard width >= 4032, height >= 3024, width <= w, height <= h else { throw Self.invalid }
+        let gate = PixelSize.gate
+        guard width >= Double(gate.width), height >= Double(gate.height), width <= w, height <= h else { throw Self.invalid }
         let crop = shot.plan.ratio.crop(.gate)
-        let x = Int(width - 4032) / 2 + crop.x
-        let y = Int(height - 3024) / 2 + crop.y
+        let x = (Int(width) - gate.width) / 2 + crop.x
+        let y = (Int(height) - gate.height) / 2 + crop.y
         var sensor = try Self.directory(data, raw, little)
         sensor.entries[50719] = longs(50719, [x, y])
         sensor.entries[50720] = longs(50720, [crop.size.width, crop.size.height])

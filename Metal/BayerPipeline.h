@@ -100,9 +100,6 @@ constant float3x3 AGX_P3_OUT = float3x3(
     float3(1.673294f,-0.288017f,-0.141787f),float3(-0.569275f,1.467275f,-0.137046f),
     float3(-0.104019f,-0.179258f,1.278833f));
 
-inline float3 finiteLight(float3 v) {
-    return select(float3(0),clamp(v,0.0f,65504.0f),isfinite(v));
-}
 inline float3 tone(float3 rgb,uint look,float2 noise) {
     rgb=select(float3(0),rgb,isfinite(rgb));
     float y=max(0.0f,dot(rgb,p3Luma));
@@ -112,11 +109,6 @@ inline float3 tone(float3 rgb,uint look,float2 noise) {
     float sigma=sqrt(max(0.0f,noise.x*y+noise.y));
     float sn=smoothstep(0.0f,max(1e-8f,3.0f*sigma),y);
     rgb=mix(float3(y),rgb,sn)*(0.7f+0.3f*sn);
-    if (look==0u) {
-        float h=high(rgb);
-        float x=max(h-0.78f,0.0f);
-        return saturate(rgb*((h-x+0.22f*x/(0.22f+x))/max(h,1e-10f)));
-    }
     float ev=look==2u ? 0.15f : (look==3u ? 0.35f : 0.0f);
     float power=look==2u ? 1.10f : (look==3u ? 1.18f : 1.0f);
     float sat=look==2u ? 1.08f : (look==3u ? 0.80f : 1.0f);
@@ -130,12 +122,18 @@ inline float3 tone(float3 rgb,uint look,float2 noise) {
     float extent=max((high(out)-l)/max(1.0f-l,1e-6f),(l-low(out))/max(l,1e-6f));
     return pow(saturate(l+(out-l)/max(1.0f,extent)),float3(2.2f));
 }
-inline float3 hdrPair(float3 scene,float3 sdr) {
+inline float hdrGain(float3 scene,float3 sdr) {
     // A single bounded luminance gain preserves the rendered hue. Anchor
     // the entire shadow range to the base, even in a missing RGB channel.
-    float light=dot(finiteLight(scene),p3Luma);
-    float gain=1.0f+smoothstep(0.25f,0.75f,dot(sdr,p3Luma))*clamp(light-1.0f,0.0f,7.0f);
-    return finiteLight(sdr*gain);
+    float light=dot(scene,p3Luma);
+    if (!isfinite(light) || !(light>1.0f)) return 1.0f;
+    return 1.0f+smoothstep(0.25f,0.75f,dot(sdr,p3Luma))*clamp(light-1.0f,0.0f,7.0f);
+}
+// Reuse the unused skip-last component of the 16-bit master. Zero
+// denotes a protected shadow. Other codes map linearly from 1 to 8.
+inline float gainCode(float3 scene,float3 sdr) {
+    if (dot(sdr,p3Luma)<=0.25f) return 0.0f;
+    return (1.0f+(hdrGain(scene,sdr)-1.0f)*(65534.0f/7.0f))/65535.0f;
 }
 inline float3 encodeP3(float3 linear) {
     return select(1.055f*pow(max(linear,0.0f),float3(1.0f/2.4f))-0.055f,

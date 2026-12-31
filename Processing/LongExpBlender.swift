@@ -34,7 +34,7 @@ private final class OwnedMTLTexture: @unchecked Sendable {
               CVPixelBufferGetWidthOfPlane(buffer,1) == 2016, CVPixelBufferGetHeightOfPlane(buffer,1) == 1512,
               CVPixelBufferGetBytesPerRowOfPlane(buffer,0) >= (ten ? 8064 : 4032),
               CVPixelBufferGetBytesPerRowOfPlane(buffer,1) >= (ten ? 8064 : 4032) else {
-            throw CameraFailure("Long exposure requires the full Format 54 gate.")
+            throw CameraFailure("Long exposure requires the full 4:3 gate.")
         }
         var retained = [CVMetalTexture]()
         func plane(_ i: Int, _ format: MTLPixelFormat) throws -> MTLTexture {
@@ -746,7 +746,7 @@ final class MetalComputeEngine: @unchecked Sendable {
                 if checkpoint { snapshotFree.signal() }
                 return
             }
-            control.gpuBatch(start: command.gpuStartTime,end: command.gpuEndTime)
+            control.gpuBatch(start: command.gpuStartTime,end: command.gpuEndTime,trace: run.options.diagnostic)
             var accepted = 0
             var lastRMS = 0.0
             for (index,sample) in observations.enumerated() {
@@ -805,7 +805,13 @@ final class MetalComputeEngine: @unchecked Sendable {
             return Submission(cmd: cmd)
         }
         LogStore.shared.notice("Bulb submit frame=\(count+1) checkpoint=\(reserved)")
-        try await submission.complete()
+        do { try await submission.complete() }
+        catch {
+            // A failed command may have partially written the accumulator.
+            // Leave the last durable checkpoint intact.
+            failed.withLock { $0 = true }
+            throw error
+        }
         schedulePreview(pressure)
         let gpuMS = (submission.cmd.gpuEndTime-submission.cmd.gpuStartTime)*1000
         LogStore.shared.notice("Bulb stacked frame=\(count+1) GPUms=\(gpuMS)")

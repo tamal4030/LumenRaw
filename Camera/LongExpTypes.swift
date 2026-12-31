@@ -78,9 +78,8 @@ struct LongSettings: Sendable {
                 registration += (4032/div) * ((3024+div-1)/div) * 2 * 2
             }
         }
-        // One delivered bracket plus at most one acquiring bracket. The
-        // full precision demosaic surface is reused for every checkpoint.
-        let retained = calibration ? 5 : min(8, seconds == 0 ? 8 : seconds)
+        // Only one request owns RAW buffers. Include one extra transfer surface.
+        let retained = bracketLimit
         let photos = raw ? 4224*3024 * (2*retained + 2) : 0
         let optics = raw && !calibration ? pixels*16 : 0
         let burst = !raw && reusesSnapshot ? Self.shortReserve*pixels*3/2 : 0
@@ -89,6 +88,16 @@ struct LongSettings: Sendable {
 
     static let shortReserve = 3
     var bracketLimit: Int { calibration ? 5 : (seconds == 0 ? 4 : min(4,seconds)) }
+
+    // Avoid a one-photo bracket tail. Keep a three-frame group for
+    // odd totals even under reduced pressure when the hardware permits.
+    func bracketSize(completed: Int, maximum: Int, elevated: Bool) -> Int {
+        let left = calibration ? 5-completed : (seconds == 0 ? bracketLimit : seconds-completed)
+        var limit = min(maximum,bracketLimit)
+        if elevated && !calibration { limit = min(limit,left.isMultiple(of: 2) ? 2 : 3) }
+        let count = min(limit,left)
+        return count > 2 && left-count == 1 ? count-1 : max(count,0)
+    }
 
     func fitsMemory(footprint: UInt64, available: Int) -> Bool {
         let delta = captureBytes

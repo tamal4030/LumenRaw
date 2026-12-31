@@ -19,8 +19,11 @@ struct ReviewImage: Sendable {
 actor ReviewDecoder {
     /// Decode only the selected original. Count every pixel in the same P3
     /// rendering used by the zoom view, independently of screen scale and pan.
-    func load(_ url: URL) throws -> ReviewImage {
-        try autoreleasepool {
+    func load(_ url: URL, cameraReleased: Bool) throws -> ReviewImage {
+        guard cameraReleased else { throw CameraFailure("Wait for the camera to close.") }
+        try Task.checkCancellation()
+        defer { LRReleaseExportMemory() }
+        return try autoreleasepool {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let tags = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
                   let space = CGColorSpace(name: CGColorSpace.displayP3) else {
@@ -29,18 +32,22 @@ actor ReviewDecoder {
             let w = tags[kCGImagePropertyPixelWidth as String] as? Int ?? 0
             let h = tags[kCGImagePropertyPixelHeight as String] as? Int ?? 0
             guard (1...16384).contains(w), (1...16384).contains(h),
-                  os_proc_available_memory() >= PixelSize(width: w, height: h).headroom else {
+                  w*h <= PixelSize.high.pixels else {
                 throw CameraFailure("Insufficient memory for full-resolution review.")
             }
+            try WorkBudget.check(PixelSize(width: w,height: h))
             let options: [CIImageOption: Any] = [.applyOrientationProperty: true]
             guard let original = CIImage(contentsOf: url, options: options) else {
                 throw CameraFailure("Photos could not decode this original.")
             }
             let context = CIContext(options: [.cacheIntermediates: false])
+            defer { context.clearCaches() }
             let size = original.extent.integral
             let width = Int(size.width), height = Int(size.height)
             guard width > 0, width <= 16384, height > 0, height <= 16384,
                   width * height <= PixelSize.high.pixels else { throw CameraFailure("Invalid review size.") }
+            try Task.checkCancellation()
+            try WorkBudget.check(PixelSize(width: width,height: height))
             let stride = width * 4
             var pixels = Data(count: stride * height)
             var bins = [UInt32](repeating: 0, count: 768)
@@ -79,7 +86,7 @@ actor ReviewDecoder {
             return ReviewImage(image: image, bins: bins, lens: known ? fields[1] : lens,
                                format: kind, resolution: "\(w) × \(h)",
                                fileSize: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file),
-                               exposure: "ISO \(iso)  ·  \(seconds.map(Controls.duration) ?? "—")",
+                               exposure: "ISO \(iso)  ·  \(seconds.map { $0 > 1 ? String(format: "%.2fs",$0) : Controls.duration($0) } ?? "—")",
                                whiteBalance: known ? fields[3] : "—", ratio: known ? fields[2] : "—",
                                gps: tags[kCGImagePropertyGPSDictionary as String] != nil)
         }

@@ -37,7 +37,9 @@ All phases (`PRO`, `LONG EXP`, `HDR`, `ULTRA HD`) compile against this contract 
   - Use `F_NOCACHE` (`fcntl(fd, F_NOCACHE, 1)`) for large sequential `pread`/`pwrite` so iOS unified buffer cache does not inflate `phys_footprint`.
 - **Apple `Compression` Note:** Valid IDs are `LZ4`, `LZ4_RAW`, `LZFSE`, `LZMA`, `ZLIB`, `BROTLI` only (**NO `COMPRESSION_ZSTD`**, NO invented IDs). For DNG `Compression = 8` (Deflate), use **`libz` RFC 1950** (zlib header + Adler-32), NOT raw `COMPRESSION_ZLIB`.
 - **DNG 1.4 / TIFF Critical Tags:** Classic little-endian `II` / `0x002A` (`BigTIFF` gate `> 3.90 GiB`); `PhotometricInterpretation (262) = 34892` (`LinearRaw`); `BaselineExposure (50730)` = **`SRATIONAL`**; `LinearResponseLimit (50734)` = `RATIONAL` (**NEVER `50712`** `LinearizationTable`!); `OpcodeList2 (51009, 0xC741)`; **`OpcodeList3 (51022, 0xC74E)`** (**NEVER `51010`!**); `NoiseProfile (51041, 0xC761)` = 6× `DOUBLE`. Raw single-shot DNG uses `BlackLevel=528, WhiteLevel=4095`; **merged linear DNG uses `BlackLevel=0, WhiteLevel=65535`** (strip `OpcodeList2/3` when `{gainMapApplied, warpApplied}` set!).
-- **HEIF `grid` + ISO 21496-1 `tmap`:** `colr/nclx = (primaries=12 P3-D65, transfer=13 sRGB, matrix=1 BT.709, full_range=1)`; `colr`/`pixi` `essential = 0`; `ispe`/`hvcC` `essential = 1`; `pitm = grid_id` (SDR base) + `grpl/altr [tmap_id, grid_id]`; `tmap` payload = **`62 B` (1-ch) / `142 B` (3-ch)** (`61/141 B` bare without `tmap_version = 0` byte).
+- **HEIF grid and ISO 21496-1**. The measured iOS profile uses an essential `colr` per item. The SDR `pitm` grid carries a Display P3 ICC profile (`prof`). The `tmap` uses full-range `nclx (12,16,6,1)` and the gain grid uses `nclx (2,2,2,1)`. Resolve `iref/dimg` from `tmap` to the base and gain IDs in that order. Resolve its 62 or 142 byte payload through `iloc`. Require alternate headroom ≥ 0.15 EV and a half-width, half-height map for 12 MP export.
+- **Phase 3 noise inversion**. Use the Mäkitalo–Foi 2013 exact unbiased inverse (EUI) lookup described in Phase 3. Its 256 `r32Float` entries take 1 KiB. Exclude censored samples.
+- **Phase 4**. Wronski robustness includes noise-corrected 3×3 local color variance. Use tiled gather and output for every resolution including 48 MP. Two full 8064 × 6048 float4 accumulators alone require 1,488.375 MiB.
 
 ---
 
@@ -84,7 +86,7 @@ Raw Capture (r16Uint bgg4/rgg4, FrameTelemetryRecord.dngScaleFactor/rawShift)
                  └─► [Track 7] Pass B3: Local Lap (splitLevel=3) / Mertens / WGIF + AgX / Oklab P3 Gamut Map
                         └─► Display P3 Linear (1.0 = diffuse white): sdrBase (rgba16Float/bgr10a2Unorm) + edrLinearBranch (rgba16Float)
                                ├─► [Track 8] ISO 21496-1 Gain Map (r8Unorm / rgb8 + 62/142 B tmap payload)
-                               └─► [Track 11-B] Sequential VT Main10 HEIF `grid` Muxer (xf20, nclx 12,13,1,1)
+                               └─► [Track 11-B] Sequential VT Main10 HEIF grid muxer (P3 base ICC, tmap nclx 12,16,6,1)
 ```
 
 **Mandatory Order Guardrails:**

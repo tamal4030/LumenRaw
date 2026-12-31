@@ -85,7 +85,24 @@ struct CameraView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in model.interrupt() }
         .onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { _ in model.interrupt() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in model.interrupt() }
-        .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification).receive(on: DispatchQueue.main)) { _ in model.interrupt() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            model.pressureChanged()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in
+            if ProcessInfo.processInfo.thermalState != .nominal { model.pressureChanged() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification)
+            .receive(on: DispatchQueue.main)) { event in
+            if let session = event.object as? AVCaptureSession {
+                let reason = (event.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber)?.intValue ?? -1
+                model.sessionEvent(ObjectIdentifier(session),reason: reason)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.interruptionEndedNotification)
+            .receive(on: DispatchQueue.main)) { event in
+            if let session = event.object as? AVCaptureSession { model.sessionEvent(ObjectIdentifier(session),reason: nil) }
+        }
         .sheet(isPresented: $model.needsDark, onDismiss: model.closeCalibration) {
             CalibrationSheet(model: model)
                 .presentationDetents([.medium, .large])
@@ -98,14 +115,16 @@ struct CameraView: View {
             Button("Later", role: .cancel) {}
         } message: { Text("The last complete checkpoint can be developed and saved to Photos.") }
         .onChange(of: model.geotag) { model.sensors.track(model.geotag && key.running) }
-        .fullScreenCover(item: $model.panel, onDismiss: { Task { await model.refresh() } }) { panel in
+        .fullScreenCover(item: $model.panel, onDismiss: { model.refresh() }) { panel in
             switch panel {
             case .diagnostics:
                 NavigationStack {
                     if model.cameraReleased { ProbeView { model.panel = nil } }
                     else { ProgressView("Releasing camera…") }
                 }
-            case .review: ReviewView(album: model.album)
+            case .review:
+                if model.cameraReleased { ReviewView(album: model.album,cameraReleased: model.cameraReleased) }
+                else { ProgressView("Releasing camera…") }
             case .logs: LogConsoleView()
             }
         }
@@ -196,6 +215,9 @@ struct CameraView: View {
                     if model.plan.format == kind { Label(title, systemImage: "checkmark") }
                     else { Text(title) }
                 }
+            }
+            if !model.longMode && model.plan.format == .heic {
+                Toggle("EDR Gain Map", isOn: $model.plan.edr)
             }
         } label: {
             Text(model.plan.format == .raw ? "RAW" : model.plan.format.rawValue)

@@ -159,8 +159,8 @@ func readF32BE(_ data: Data, at off: inout Int) throws -> Float {
 - **Chroma-Only NR (leaves 100% fine luma grain intact!):** True 2D `5×5` joint bilateral (`r=2`) + `S=3–4` scale **B3-spline à-trous wavelet** (`h = [1, 4, 6, 4, 1]/16`, hole step `2^s`) with tile-local BayesShrink threshold driven by `sigma2_L` (kills wide purple/green blotches on `0.5×` ISO `1700+` and `1×` ISO `3200–7840`!).
 - **Optional Light Luminance Shaping:** Generalized Anscombe Transform (`a, b` scaled by `1/N_eff` for merged HDR!):
   $$f(y) = \frac{2}{a}\sqrt{\max(ay + \tfrac{3}{8}a^2 + b, 0)}$$
-  Apply light Guided Filter (`r=2`) or `5×5` NLM, invert via **Makitalo & Foi (2013) closed-form unbiased inverse** (`D = max(d, max(2√(0.375 + b/a²), 0.8))`):
-  $$f^{-1}(D) = \tfrac{1}{4}a D^2 + 0.3061862178\,a D^{-1} - 1.375\,a D^{-2} + 0.7654655446\,a D^{-3} - 0.125\,a - b/a$$
+  After a light guided filter (radius 2) or 5×5 NLM, apply the Mäkitalo–Foi 2013 exact unbiased inverse (EUI). For the effective shot and read noise coefficients at the current stack depth, tabulate the monotone expectation of the generalized Anscombe transform under the Poisson–Gaussian model as a function of clean intensity. Invert that expectation numerically. Include the zero-photon expectation and exclude samples at or above the calibrated clip ceiling before filtering.
+  Store 256 uniformly spaced transformed-domain inverse values in a 256×1 `r32Float` LUT (1 KiB per active noise model). Rebuild on model change. Use two integer `read()` taps and linear interpolation. Test near-black bias against quadrature including zero photons and verify the high-end domain. A floor at the transform of zero input biases this estimator.
   Blend back `α_grain ∈ [0.15, 0.35]` so skin pores never turn waxy.
 - **Damped Richardson-Lucy (White 1994) strictly on `Y_lin`:** `1–2` iterations, `σ_PSF ≈ 0.55–0.85 px` Gaussian/Moffat (`5-tap` / `7-tap` separable), **skip when `sigma2_L == BIG_VAR` or local SNR `< th` or Astro mode**, clamp output strictly to local `[min_3×3(Y_in), max_3×3(Y_in)]` (zero Gibbs ringing halos!).
 
@@ -209,17 +209,17 @@ inline float llfRemapEV(float iEV, float gEV, constant LRLLFParams& p) {
 
 ## 6. Optical ISO 21496-1 / Apple EDR HDR Gain Map (Track 8)
 
-- **Path 1 (48 MP ISP Preserve/Crop):** Extract Apple `urn:com:apple:photo:2020:aux:hdrgainmap` via `CGImageSourceCopyAuxiliaryDataInfoAtIndex` (or `AVCapturePhoto.auxiliaryImageData(for:)` — verify exact SDK availability on iOS 27.3), map crop coordinates proportionally across all 8 EXIF orientations, re-attach via `CGImageDestinationAddAuxiliaryDataInfo` / `kCGImageDestinationPreserveGainMap`.
+- **48 MP ISP**. Preserve or crop only a validated ISO map on opt-in. Check delivered dimensions, crop projection, orientation, headroom and final item associations.
 - **Path 2 (Synthesized ISO 21496-1 Gain Map):**
   - Target `G_log2 = log2((I_HDR + k_HDR) / (I_SDR + k_SDR))`, **`k_SDR = k_HDR = 1/64`** (`0.015625` — **never `0`**, prevents near-black noise blowing up to neon glow!).
-  - Display P3 luma `(0.2289746, 0.6917385, 0.0792869)` for **1-ch** HDR/Motion Smooth/Ultra HD; **3-ch RGB** for `Light Trails` & `Low-Light Bulb`.
+  - Use P3 luma weights (0.2289746, 0.6917385, 0.0792869) for a shared gain that preserves hue. Build 14 gates on scene luminance above unity, protects linear SDR shadows through 0.25 and accepts alternate headroom ≥ 0.15 EV.
   - Soft-knee $C^1$ power-rational HDR curve mapping 20–24 stops into display headroom (`altHeadroom ≈ 2.3–3.3 EV`, i.e. `5×–10×` on 1600–2000 nit OLED).
   - Half-res (`2016×1512` @ 12 MP; 1/4-res `2880×2160` @ 100 MP, `4032×3024`/`4096×3072` @ 200 MP) edge-aware `O(N)` guided filter → prevents bright-sky halos bleeding onto dark silhouettes!
 - **Byte-Exact Big-Endian `tmap` Payload (`62 B` 1-ch / `142 B` 3-ch; bare `61 / 141 B`):**
   `[0] tmap_version:u8=0` · `[1..2] minVer:u16=0` · `[3..4] writerVer:u16=0` · `[5] flags:u8` (`0x80` multi-ch, `0x40` useBaseCS, low 6 bits **0**) · `[6..13] baseHeadroom u32/u32` (`0/1`) · `[14..21] altHeadroom u32/u32` (`round(h*65536)/65536`) · per-channel `40 B`: `min i32/u32`, `max i32/u32`, `gamma u32/u32 (>0)`, `baseOffset i32/u32 (≥0)`, `altOffset i32/u32 (≥0)`. *(Golden hex bytes in `TestVectors.json`!)*
   *(JPEG `APP2`: `0xFFE2` + `len` + `"urn:iso:std:iso:ts:21496:-1\0"` [28 B] + bare payload = `93 / 173 B`.)*
 - **Live EDR Preview:** `CAMetalLayer.wantsExtendedDynamicRangeContent = true`, `colorspace = .extendedLinearDisplayP3`, `.rgba16Float`, `≤ 4×` viewfinder cap + asymmetric slew limiter (prevents brightness jumps when `potentialEDRHeadroom` drops thermally).
-- **`[VERIFY-iOS27.3]`:** Test `ImageIO` `tmap_version` byte (`62/142` vs `61/141`), `tmap` `transfer=13` vs `16`/`8`, and exact spelling of `kCGImageDestinationEncodeRequest` / `kCGImagePropertyHDRGainMap*`.
+- **Container check**. The measured iOS profile assigns essential `colr` properties to the SDR grid (P3 ICC), `tmap` (`nclx 12,16,6,1`) and gain grid (`nclx 2,2,2,1`). Verify `iref/dimg` order [base, gain], map dimensions and `iloc` before reading the versioned payload.
 
 ---
 

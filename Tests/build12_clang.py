@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import os
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,12 +19,59 @@ def section(start, end):
 # Stub the pixel source with linear test data. Use the actual kernels for
 # every state update, including texture indexing, gating and decay.
 blend = section('inline float3 opticalSkirt', 'inline float median9')
+# Retired scalar dispatch wrappers remain solely as the host oracle.
+blend += r"""// Single-frame linear P3 entry points retain the Phase 2 bindings.
+kernel void longexp_light_trails_step(FRead frameIn [[texture(0)]], FRW bgMean [[texture(1)]],
+    FRW bgStats [[texture(2)]], FRW trailSum [[texture(3)]], FRW trailMeta [[texture(4)]],
+    constant LRLightTrailParams& p [[buffer(0)]], constant float* rowH [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    (void)rowH;
+    uint2 evenSite=uint2(2u*gid.x,gid.y), oddSite=evenSite+uint2(1,0);
+    float3 bg=p.frameIndex ? bgMean.read(gid).rgb : float3(0);
+    float2 stats=p.frameIndex ? float2(bgStats.read(evenSite).r,bgStats.read(oddSite).r) : float2(0);
+    float4 t(0);
+    float2 meta(0);
+    bool loaded=p.frameIndex==0, changed=loaded;
+    float tau=p.tauTrailAbs;
+    trailObservation(frameIn.read(gid),frameIn,frameIn,gid,nullptr,nullptr,nullptr,false,
+                     p,trailSum,trailMeta,bg,stats,t,meta,loaded,changed,tau);
+    bgMean.write(float4(bg,tau),gid);
+    bgStats.write(float4(stats.x),evenSite);
+    bgStats.write(float4(stats.y),oddSite);
+    if (changed) {
+        trailSum.write(t,gid);
+        trailMeta.write(float4(meta.x),evenSite);
+        trailMeta.write(float4(meta.y),oddSite);
+    }
+}
+
+kernel void longexp_motion_smooth_step(FRead frameIn [[texture(0)]], FRW meanTex [[texture(1)]],
+    FRW varMeta [[texture(2)]], device LRP2State* p2Half [[buffer(0)]],
+    constant LRMotionSmoothParams& p [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    (void)p2Half;
+    float4 mu=p.frameIndex ? meanTex.read(gid) : float4(0);
+    float4 s=p.frameIndex ? varMeta.read(gid) : float4(0);
+    smoothObservation(frameIn.read(gid),mu,s,p);
+    meanTex.write(mu,gid);
+    varMeta.write(s,gid);
+}
+
+"""
 blend = re.sub(r'\[\[.*?\]\]', '', blend)
 blend = blend.replace('int2(g)', '__builtin_convertvector(g,int2)')
 blend = re.sub(r'int2\(([-\d]+),([-\d]+)\)', r'int2{\1,\2}', blend)
 for kind, name in [('float3','total'), ('float4','streak'), ('float4','t'), ('float2','meta')]:
     blend = blend.replace(f'{kind} {name}(', f'{kind} {name}={kind}(')
 
+# Execute the production fractional UV lookup independently of dispatch.
+uv = section("                int2 local=", "                input=float4(videoP3(y,c,color[i]),1);")
+uv = uv.replace("int2(floor(q))","__builtin_convertvector(__builtin_elementwise_floor(q),int2)")
+uv = uv.replace("videoCode(chroma[i],q,0u).xy","direct")
+# The scalar texture shim exercises the general path. The predicted
+# 10x10 tile and border addressing are tested on full planes in build14_host.
+blend = blend[:blend.index("    // Cache a 10x10")] + blend[blend.index("    uint2 evenSite",blend.index("    // Cache a 10x10")):]
+blend = blend.replace("uint2 gid ,\n    uint2 tid , uint2 size )","uint2 gid )")
+blend = blend[:blend.index("        float4 input;")] + "        float4 input=videoPixel(luma[i],chroma[i],gid,color[i],table,warp[i],aligned);\n" + blend[blend.index("        trailObservation(input,"):]
 source = r"""
 #include <algorithm>
 #include <array>
@@ -51,6 +99,13 @@ float2 make2(float a,float b){return {a,b};}
 float2 make2(float v){return (float2)v;}
 float4 make4(float3 a,float b){return {a.x,a.y,a.z,b};}
 float4 make4(float v){return (float4)v;}
+float2 mix(float2 a,float2 b,float f){return a+(b-a)*f;}
+float2 fract(float2 x){return x-__builtin_elementwise_floor(x);}
+bool all(int2 a){return a.x && a.y;}
+float2 lookup(const float2 *uvTile,const int2 *origin,uint i,float2 q,float2 direct){
+""" + uv + r"""
+    return c;
+}
 struct Tex {
     float4 *p;
     uint get_width(){return 1;}
@@ -82,6 +137,20 @@ void step(Fit &state,float *scratch,Params params) {
     state.correction+=rhs[0];
 }
 int main() {
+    float2 tile[600]={};
+    int2 origins[6]={};
+    for(int i=0;i<6;i++){
+        origins[i]={i-1,i*2};
+        for(int y=0;y<10;y++)for(int x=0;x<10;x++)
+            tile[i*100+y*10+x]=make2((i+x)/32.f,y/16.f);
+        for(int y=-1;y<38;y++)for(int x=-1;x<38;x++){
+            float2 q=make2(i-1+.25f*x,i*2+.25f*y);
+            float2 direct=make2(-10.f);
+            auto actual=lookup(tile,origins,i,q,direct);
+            if(x<0 || y<0 || x>=36 || y>=36)assert(actual.x==-10.f);
+            else assert(actual.x==(i+.25f*x)*255/32.f && actual.y==.25f*y*255/16.f);
+        }
+    }
     float scratch[46]={};
     scratch[45]=256;
     scratch[44]=256;
@@ -155,7 +224,8 @@ def run():
         for name, inputs in [('abi',['-std=c11','Tests/ABI.c','Processing/CheckpointCRC.c']),
                              ('shader',['-std=c++17',str(cpp)])]:
             binary = directory/(name+'.exe')
-            subprocess.run([clang,'-I.','-Wall','-Wextra','-Werror','-fno-fast-math',
+            cc = [os.environ['ZIG'],'cc' if name=='abi' else 'c++'] if 'ZIG' in os.environ else [clang]
+            subprocess.run(cc+['-ffp-contract=off','-I.','-Wall','-Wextra','-Werror','-fno-fast-math',
                             *inputs,'-o',str(binary)],cwd=ROOT,check=True)
             subprocess.run([str(binary)],check=True)
             print('PASS strict Clang',name)

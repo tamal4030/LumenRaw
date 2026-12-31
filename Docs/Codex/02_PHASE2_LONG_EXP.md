@@ -4,15 +4,15 @@ Distilled from Tracks 2, 3, 4, and 14. Read alongside `01_CORE_CONTRACTS.md`, `S
 
 ---
 
-## 1. App Mode Switcher & `PRO` Tone Calibration (`Natural` vs. `Flat`)
+## 1. Mode switcher and PRO tone calibration
 
 - **UI Architecture (Portrait & Pro Landscape):** 4-mode rail: `PRO` | `LONG EXP` | `HDR` | `ULTRA HD`.
-- **`PRO` Mode (`Natural` vs. `Flat` Profiles):**
+- **PRO rendering**
   - Input RAW decoded via runtime `(dngScaleFactor, rawShift, rawMask)` from `FrameTelemetryRecord` and normalized against **post-BL physical clip ceilings** (NOT `WhiteLevel = 4095`!):
     - `1× Wide`: `c_clip_norm = 0.83354`, `c_safe = 0.78353` (`0.94 × c_clip_norm`)
     - `0.5× UW`: `c_clip_norm = 0.87716`, `c_safe = 0.82453`
-  - **`Natural` (default):** Mild S-curve / AgX-Natural (`power = 1.18`, `sat = 1.22`), shadow toe anchored to ISO read noise (`L_toe ≈ 2.5 * sigma_read_lin`), slight highlight shoulder starting at `0.78 × c_clip_norm`.
-  - **`Flat` (grading base):** Gentle midtone/shadow lift (`gamma_lift ≈ 1.25–1.35` log-domain shoulder, `power = 1.00`, `sat = 1.05`, no crushed blacks), strictly preserving headroom up to `c_clip_norm` with neutral highlight desaturation above `c_safe`.
+  - The 12 MP HEIC renderer uses the AgX P3 transform with an ISO-dependent toe and calibrated highlight protection.
+  - Natural is the default. Natural-Soft and Classic Chrome use the same input calibration. Native Bayer DNG and processed 48 MP bypass these looks.
 - **Triggers & Ergonomics (Mandatory Phase 2):**
   - Self-Timer (`Off`, `3s`, `10s`) with acoustic/visual countdown; never dim screen before countdown completes.
   - Hardware Volume Shutter (`AVSystemController` / `UIEvent` volume interception or iOS 17.2+ `AVCaptureEventInteraction` — prefer public **`AVCaptureEventInteraction`** on iOS 17.2+/27!).
@@ -100,7 +100,7 @@ Below 50% duty show the optical attenuation needed to restore full shutter, $\ma
 
 ## 4. Float32 Linear Blending Math & Dark-Frame Calibration (Track 4)
 
-### 4.1 Input Linearization (`linearize_raw_bayer` / `linearize_video_yuv_to_p3`)
+### 4.1 Input Linearization (`linearize_raw_bayer` / `videoPixel`)
 - **RAW Bayer (`r16Uint`):** `D = float((raw >> rawShift) & rawMask) * dngScaleFactor; L = (D - B_c) / (W - B_c)` (keep **signed** — never clamp `< 0` per frame!).
 - **10-bit Video (`xf20` / `x420`):**
   - Unpack exact P010 MSB: `d10 = (u16 >> 6) & 0x03FFu`.
@@ -147,9 +147,9 @@ Below 50% duty show the optical attenuation needed to restore full shutter, $\ma
   - **Overscan OB note (`4224×3024` `0.5× UW`):** Do **NOT** assume columns `0..95` / `4128..4223` are optically shielded black pixels until Day-1 dark-frame probe confirms shielding!
 
 ### 4.5 Export Targets
-- **10-bit Display P3 HEIC** (via Track 7 + Track 8 Gain Map: 3-ch RGB for `Light Trails` & `Low-Light Bulb`!)
-- **16-bit TIFF** (linear or P3 via `ImageIO`) / **JPEG**
-- **Optional 16-bit Linear DNG 1.4** (`Low-Light Bulb` RAW stack via Track 11)
+- PRO offers native Bayer DNG or 10-bit Display P3 HEIC. PRO EDR is opt-in for HEIC.
+- All three LONG EXP styles write 10-bit Display P3 HEIC. Trails and Bulb can carry a half-resolution ISO gain map with at least 0.15 EV alternate headroom and unit gain in shadows.
+- Phase 3 reserves 16-bit Linear DNG 1.4 for the Bulb stack. Build 14 has no merged DNG writer.
 
 ---
 
@@ -162,30 +162,19 @@ kernel void linearize_raw_bayer(
     constant LRLinearizeParams&     p        [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]);
 
-kernel void linearize_video_yuv_to_p3(
-    texture2d<uint,  access::read>  yPlane   [[texture(0)]], // r16Uint (xf20/x420) or r8Unorm*255
-    texture2d<uint,  access::read>  cbcr     [[texture(1)]], // rg16Uint
-    texture2d<float, access::write> p3Out    [[texture(2)]], // rgba32Float
-    constant LRLinearizeParams&     p        [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]);
+kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(1)]],
+    FRW trailSum [[texture(2)]], FRW trailMeta [[texture(3)]],
+    array<FRead,LR_VIDEO_BATCH_SIZE> luma [[texture(4)]], array<FRead,LR_VIDEO_BATCH_SIZE> chroma [[texture(10)]],
+    constant LRLightTrailParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
+    device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
+    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]], uint2 size [[threads_per_threadgroup]]);
 
-kernel void longexp_light_trails_step(
-    texture2d<float, access::read>       frameIn  [[texture(0)]], // rgba32Float
-    texture2d<float, access::read_write> bgMean   [[texture(1)]], // rgba32Float
-    texture2d<float, access::read_write> bgStats  [[texture(2)]], // rg32Float (n_bg, M2_Y)
-    texture2d<float, access::read_write> trailSum [[texture(3)]], // rgba32Float (rgb=T_sum, a=Z)
-    texture2d<float, access::read_write> trailMeta[[texture(4)]], // rg32Float (r=m, g=dY_peak)
-    constant LRLightTrailParams&         p        [[buffer(0)]],
-    constant float*                      rowH     [[buffer(1)]], // optional 3024*9 RS table
-    uint2 gid [[thread_position_in_grid]]);
-
-kernel void longexp_motion_smooth_step(
-    texture2d<float, access::read>       frameIn  [[texture(0)]],
-    texture2d<float, access::read_write> meanTex  [[texture(1)]], // rgba32Float
-    texture2d<float, access::read_write> varMeta  [[texture(2)]], // rgba32Float (sumW, M2, rejRun, sumW2)
-    device   LRP2State*                  p2Half   [[buffer(0)]],  // optional (93.02 MiB)
-    constant LRMotionSmoothParams&       p        [[buffer(1)]],
-    uint2 gid [[thread_position_in_grid]]);
+kernel void video_smooth_batch(FRW meanTex [[texture(0)]], FRW varMeta [[texture(1)]],
+    array<FRead,LR_VIDEO_BATCH_SIZE> luma [[texture(4)]], array<FRead,LR_VIDEO_BATCH_SIZE> chroma [[texture(10)]],
+    constant LRMotionSmoothParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
+    device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
+    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]]);
 
 kernel void longexp_bulb_accumulate_ds(
     texture2d<float, access::read>       rawLin   [[texture(0)]], // r32Float
@@ -194,6 +183,7 @@ kernel void longexp_bulb_accumulate_ds(
     texture2d<float, access::read_write> sumHi    [[texture(2)]], // r32Float (MTL_FAST_MATH=NO!)
     texture2d<float, access::read_write> sumLo    [[texture(3)]], // r32Float
     texture2d<float, access::read_write> wValid   [[texture(4)]], // r32Float
+    texture2d<float, access::read_write> peakRaw  [[texture(5)]], // r32Float
     constant LRBulbParams&               p        [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]);
 ```
@@ -216,7 +206,7 @@ Build a lightweight **Diagnostics / Probe Panel** inside Phase 2 so real `iPhone
 
 ## 7. Concrete Swift 6 Module Breakdown
 
-- `Sources/LongExp/LongExpTypes.swift` — Duration presets (`3s`..`BULB`), `LongExpStyle` (`.lightTrails`, `.motionSmooth`, `.lowLightBulb`), `ProToneProfile` (`.natural`, `.flat`), `LRAWCHK1` codec & CRC32C.
+- `Camera/LongExpTypes.swift` defines presets, styles, memory limits and bracket sizes. `Camera/CapturePlan.swift` defines the three looks.
 - `Sources/LongExp/ContinuousCaptureEngine.swift` — `actor` on custom `DispatchSerialQueue`, Format 54 `xf20`/`x420`/`420f` + `1.0 s` RAW Bulb coordinator, `Atomic<Int>` backpressure, `AVCaptureEventInteraction`, OLED dimming, `beginBackgroundTask` flush.
 - `Sources/LongExp/GyroAligner.swift` — `SPSCRingBuffer<LrawGyroSample>` (96 B), `R_cam←dev`, SLERP/RK4 `rowH[3024]`, auto-tripod hysteresis, Metal `SL(3)` IC-LK pyramid dispatch.
 - `Sources/LongExp/LongExpBlender.swift` — Metal compute pipelines (compiled with `MTL_FAST_MATH = NO` for Mode C!), Welford / Huber / Tukey / Neumaier double-single, chunk swapper & rolling compaction (`≤ 1.45 GiB`), dark-frame library manager.

@@ -55,7 +55,9 @@ enum ProbeChecks {
 
     private static func checkContainers() {
         func box(_ name: String, _ bytes: [UInt8]) -> [UInt8] {
-            [0, 0, 0, UInt8(bytes.count + 8)] + Array(name.utf8) + bytes
+            let size = bytes.count + 8
+            let header: [UInt8] = [0, 0, UInt8(size >> 8), UInt8(truncatingIfNeeded: size)]
+            return header + Array(name.utf8) + bytes
         }
         let flags: [UInt8] = [0, 0, 0, 0]
         let tile = box("infe", [2, 0, 0, 0, 0, 1, 0, 0] + Array("hvc1".utf8))
@@ -71,5 +73,32 @@ enum ProbeChecks {
         }
         let garbage = Data([0, 0, 0, 1] + Array("meta".utf8) + Array(repeating: UInt8.max, count: 8))
         precondition(HEIFInspector.primaryItemType(garbage) == nil)
+        let tone = box("infe",[2,0,0,0,0,3,0,0] + Array("tmap".utf8))
+        let gain = box("infe",[2,0,0,0,0,4,0,0] + Array("grid".utf8))
+        let info = box("iinf",flags + [0,3] + grid + tone + gain)
+        let payload: [UInt8] = [0,0,0,0,0,64, 0,0,0,0, 0,0,0,1, 0,0,0,15, 0,0,0,100]
+        let data = box("idat",payload + [UInt8](repeating: 0,count: 40))
+        let extent = box("iloc",[1,0,0,0,68,0,0,1, 0,3,0,1,0,0,0,1, 0,0,0,0,0,0,0,62])
+        var profile = [UInt8](repeating: 0,count: 128)
+        profile.replaceSubrange(36..<40,with: "acsp".utf8)
+        let base = box("colr",Array("prof".utf8) + profile)
+        let aux = box("colr",Array("nclx".utf8) + [0,2,0,2,0,2,128])
+        func sample(_ transfer: UInt8, _ essential: UInt8, _ first: UInt8) -> Data {
+            let alt = box("colr",Array("nclx".utf8) + [0,12,0,transfer,0,6,128])
+            let ipco = box("ipco",base + alt + aux)
+            let ipma = box("ipma",flags + [0,0,0,3, 0,2,1,129, 0,3,1,essential, 0,4,1,131])
+            let refs = box("iref",flags + box("dimg",[0,3,0,2,0,first,0,4]))
+            let prefix = flags + primary + info + refs
+            let suffix = box("iprp",ipco + ipma) + extent + data
+            return Data(box("meta",prefix + suffix))
+        }
+        let valid = sample(16,130,2)
+        precondition(HEIFInspector.isoHeadroom(valid) == 0.15)
+        precondition(HEIFInspector.isoHeadroom(sample(13,130,2)) == nil)
+        precondition(HEIFInspector.isoHeadroom(sample(16,2,2)) == nil)
+        precondition(HEIFInspector.isoHeadroom(sample(16,130,4)) == nil)
+        for count in 0..<valid.count {
+            precondition(HEIFInspector.isoHeadroom(Data(valid.prefix(count))) == nil)
+        }
     }
 }

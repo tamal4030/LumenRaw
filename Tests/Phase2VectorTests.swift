@@ -17,6 +17,20 @@ enum Phase2VectorTests {
         precondition(MemoryLayout<LrawCheckpointHeader>.stride == 128)
         precondition(MemoryLayout<LRP2State>.stride == 32)
         precondition(MemoryLayout<LRSparseDarkEntry>.stride == 8)
+        for seconds in LongSettings.durations {
+            let plan = LongSettings(style: .lowLightBulb,seconds: seconds)
+            for elevated in [false,true] {
+                var frames = 0
+                while frames < (seconds == 0 ? 60 : seconds) {
+                    let n = plan.bracketSize(completed: frames,maximum: 5,elevated: elevated)
+                    precondition((2...4).contains(n))
+                    frames += n
+                }
+                if seconds > 0 {
+                    precondition(frames == seconds && plan.bracketSize(completed: frames,maximum: 5,elevated: elevated) == 0)
+                }
+            }
+        }
         let path = "Docs/Codex/Verification/TestVectors.json"
         let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
         let root = try JSONSerialization.jsonObject(with: bytes) as! Object

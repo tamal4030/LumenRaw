@@ -181,12 +181,13 @@ enum Phase13Checks {
 
     private static func gainMaps() throws {
         for format in OutputKind.allCases {
-            let isp = CapturePlan(high: true, format: format)
-            precondition(!isp.rendersBayer && isp.usesISPGainMap == (format == .heic || format == .jpeg))
+            let isp = CapturePlan(high: true, format: format, edr: true)
+            precondition(!isp.rendersBayer && isp.usesISPGainMap == (format == .heic))
             let standard = CapturePlan(format: format)
             precondition(standard.rendersBayer == (format != .raw) && !standard.usesISPGainMap)
         }
-        let padded = Data((0..<600).map { UInt8(truncatingIfNeeded: $0) })
+        precondition(!CapturePlan(high: true,format: .heic).usesISPGainMap)
+        let padded = Data((0..<568).map { UInt8(truncatingIfNeeded: $0) })
         let layout: [String: Any] = [kCGImagePropertyWidth as String: 24, kCGImagePropertyHeight as String: 18,
             kCGImagePropertyBytesPerRow as String: 32, kCGImagePropertyPixelFormat as String: kCVPixelFormatType_OneComponent8]
         let dataKey = kCGImageAuxiliaryDataInfoData as String

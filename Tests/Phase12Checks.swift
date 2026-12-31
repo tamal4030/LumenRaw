@@ -156,7 +156,7 @@ enum Phase12Checks {
 
     static func shaders(_ device: MTLDevice, _ profile: BayerCalibration,
                         _ layout: SensorLayout, _ storage: [UInt16], edge: Bool = false,
-                        scale: Float = 1, look: ZeroProcessLook = .flat, ramp: Bool = false) throws {
+                        scale: Float = 1, look: ZeroProcessLook = .natural, ramp: Bool = false) throws {
         let common = try String(contentsOfFile: "Metal/BayerPipeline.h", encoding: .utf8)
         let source = try String(contentsOfFile: "Metal/Demosaic.metal", encoding: .utf8)
             .replacingOccurrences(of: "#include \"BayerPipeline.h\"", with: common)

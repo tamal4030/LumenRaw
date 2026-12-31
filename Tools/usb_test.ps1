@@ -132,7 +132,7 @@ try {
     $failed = @()
     foreach ($entry in ($manifest.files.PSObject.Properties | Sort-Object { $_.Value })) {
         $path = $entry.Name
-        if ($path -notmatch '^(report\.json|probes\.json|session\.log|images/[a-z0-9_-]+\.(json|jpg|heic|tiff|dng))$') {
+        if ($path -notmatch '^(report\.json|probes\.json|session\.log|images/[a-z0-9_-]+\.(json|png|jpg|heic|tiff|dng))$') {
             throw "Unexpected diagnostics path $path"
         }
         $expected = [long]$entry.Value
@@ -145,6 +145,12 @@ try {
     if ($report.runID -ne $script:startedRun) { throw 'Report does not match this launch.' }
     $report.steps | Select-Object name,status,@{n='Sec';e={[math]::Round($_.seconds,2)}},frames,
         @{n='Drops';e={$_.capture.dropped}},@{n='Buffers';e={$_.capture.outOfBuffers}},
+        @{n='GPU p95 ms';e={
+            if ($_.capture.batchMS) {
+                $times = @($_.capture.batchMS | Sort-Object)
+                [math]::Round($times[[int][math]::Ceiling($times.Count*0.95)-1],2)
+            }
+        }},
         @{n='Peak P3';e={if ($_.linearP3) { [math]::Round(($_.linearP3.maximum | Measure-Object -Maximum).Maximum,4) }}},
         @{n='Peak MiB';e={[math]::Round($_.peakFootprintMB/1.048576,1)}} | Format-Table -AutoSize
     foreach ($path in @('probes.json','report.json','session.log','images')) { Write-Host (Join-Path $destination $path) }

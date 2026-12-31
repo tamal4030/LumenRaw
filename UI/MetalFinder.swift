@@ -18,6 +18,7 @@ struct MetalFinder: UIViewRepresentable {
             model?.meter(CGPoint(x: p.x / bounds.width, y: p.y / bounds.height), hold: hold)
         }
 
+        var rotationTask: Task<Void,Never>?
         var rotated: ((UInt32) -> Void)?
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -25,8 +26,9 @@ struct MetalFinder: UIViewRepresentable {
         }
 
         @objc func orientationChanged() {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(400))
+            rotationTask?.cancel()
+            rotationTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
                 self?.syncOrientation()
             }
         }
@@ -68,6 +70,16 @@ struct MetalFinder: UIViewRepresentable {
         }
         view.addInteraction(hardware)
         return view
+    }
+
+    static func dismantleUIView(_ view: Finder, coordinator: ()) {
+        NotificationCenter.default.removeObserver(view,name: UIDevice.orientationDidChangeNotification,object: nil)
+        view.rotationTask?.cancel()
+        view.rotated = nil
+        if let surface = view.model?.surface, surface.snapshot().layer === view.layer {
+            surface.attach(nil,flags: surface.snapshot().flags)
+        }
+        view.model = nil
     }
 
     func updateUIView(_ view: Finder, context: Context) {

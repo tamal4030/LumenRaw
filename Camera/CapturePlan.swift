@@ -49,23 +49,20 @@ enum FrameRatio: String, CaseIterable, Sendable {
 }
 
 enum OutputKind: String, CaseIterable, Sendable {
-    case raw = "DNG", tiff = "TIFF", heic = "HEIC", jpeg = "JPEG"
+    case raw = "DNG", heic = "HEIC"
     var label: String {
         switch self {
         case .raw: "RAW (DNG)"
-        case .tiff: "16-bit TIFF"
         case .heic: "10-bit HEIC"
-        case .jpeg: "JPEG"
         }
     }
 }
 
 enum ZeroProcessLook: String, CaseIterable, Sendable {
-    case natural = "Natural", soft = "Natural-Soft", chrome = "Classic Chrome", flat = "Flat"
+    case natural = "Natural", soft = "Natural-Soft", chrome = "Classic Chrome"
 
     var index: UInt32 {
         switch self {
-        case .flat: 0
         case .natural: 1
         case .soft: 2
         case .chrome: 3
@@ -79,10 +76,11 @@ struct CapturePlan: Equatable, Sendable {
     var high = false
     var format = OutputKind.raw
     var look = ZeroProcessLook.natural
+    var edr = false
     func label(for kind: OutputKind) -> String { high && kind == .heic ? "HEIC · Camera" : kind.label }
     var formatLabel: String { label(for: format) }
     var rendersBayer: Bool { !high && format != .raw }
-    var usesISPGainMap: Bool { high && (format == .heic || format == .jpeg) }
+    var usesISPGainMap: Bool { edr && high && format == .heic }
     var dimensions: PixelSize { high ? .high : .gate }
     var formats: [OutputKind] { OutputKind.allCases.filter { !high || $0 != .raw } }
     func deliveryNotice(_ delivered: PixelSize) -> String? {
@@ -169,6 +167,9 @@ struct Reading: Sendable {
     var tint = 0.0
     var focus = 0.5
     var offset = 0.0
+    var exposureBias = 0.0
+    var manualWB = false
+    var aperture: Double?
 }
 
 struct Shot: Sendable {

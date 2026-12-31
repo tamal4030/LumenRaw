@@ -107,7 +107,7 @@ final class ExposureControl: Sendable {
             if spilled { $0.metrics.spilledFrames += 1 }
         }
     }
-    func gpuBatch(start: Double, end: Double) {
+    func gpuBatch(start: Double, end: Double, trace: Bool) {
         guard start.isFinite, end.isFinite, start > 0, end >= start else { return }
         let seconds = end - start
         state.withLock {
@@ -116,6 +116,7 @@ final class ExposureControl: Sendable {
             $0.firstGPUStart = first
             $0.lastGPUEnd = max($0.lastGPUEnd,end)
             $0.metrics.gpuSpanSeconds = $0.lastGPUEnd - first
+            if trace { $0.metrics.batchMS.append(seconds*1000) }
             $0.metrics.gpuBatches += 1
             $0.metrics.gpuSeconds += seconds
             $0.metrics.maxBatchMS = max($0.metrics.maxBatchMS, 1000*seconds)
@@ -187,6 +188,8 @@ final class ExposureControl: Sendable {
             $0.lastProgress = ProcessInfo.processInfo.systemUptime
         }
     }
+    func bracketCompleted(_ count: Int) { state.withLock { $0.metrics.brackets.append(count) } }
+    func bracketFailed() { state.withLock { $0.metrics.bracketErrors += 1 } }
     func receivedPhoto() {
         state.withLock { $0.lastProgress = ProcessInfo.processInfo.systemUptime }
     }
@@ -200,6 +203,9 @@ final class ExposureControl: Sendable {
 
 struct CaptureMetrics: Sendable, Codable {
     var format = ""
+    var batchMS = [Double]()
+    var brackets = [Int]()
+    var bracketErrors = 0
     var fps = 0
     var currentFPS = 0
     var requestedShutter: Double?

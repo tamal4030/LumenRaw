@@ -32,7 +32,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.lumenraw.app
         PRODUCT_NAME: LumenRaw
         MARKETING_VERSION: "2.0.2"
-        CURRENT_PROJECT_VERSION: "13"
+        CURRENT_PROJECT_VERSION: "14"
         SWIFT_OBJC_BRIDGING_HEADER: App/LumenRaw-Bridging-Header.h
         GCC_ENABLE_OBJC_EXCEPTIONS: YES
         GENERATE_INFOPLIST_FILE: NO
@@ -47,6 +47,8 @@ targets:
         SWIFT_STRICT_CONCURRENCY: complete
         SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
         GCC_TREAT_WARNINGS_AS_ERRORS: YES
+        GCC_FAST_MATH: NO
+        OTHER_CFLAGS: "$(inherited) -fno-fast-math -Werror"
         MTL_TREAT_WARNINGS_AS_ERRORS: YES
         MTL_FAST_MATH: NO
         MTL_MATH_MODE: safe

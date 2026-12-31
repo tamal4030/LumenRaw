@@ -3,8 +3,9 @@ import SwiftUI
 @main
 struct LumenRawApp: App {
     init() {
+        CrashHandler.install()
+        PhotoAlbum.sweepTemporaryFiles()
         DispatchQueue.global(qos: .userInitiated).async {
-            CrashHandler.install()
             _ = try? PipelineCache.shared()
         }
         precondition(MemoryLayout<FrameTelemetryRecord>.stride == 136 &&
@@ -15,7 +16,10 @@ struct LumenRawApp: App {
                      MemoryLayout<LRMotionSmoothParams>.stride == 64 &&
                      MemoryLayout<LRP2State>.stride == 32 &&
                      MemoryLayout<LRSparseDarkEntry>.stride == 8 &&
-                     MemoryLayout<LRBulbParams>.stride == 96)
+                     MemoryLayout<LRBulbParams>.stride == 96 &&
+                     MemoryLayout<LRLLFParams>.stride == 32 &&
+                     MemoryLayout<LRGainMapSynthParams>.stride == 48 &&
+                     MemoryLayout<LRMFSRGatherUniforms>.stride == 128)
         DispatchQueue.global(qos: .utility).async {
             let system = SystemSnapshot.read()
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"

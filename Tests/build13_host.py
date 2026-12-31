@@ -28,8 +28,13 @@ def compile_shaders(tmp):
     code += section(header,'constant float3x3 AGX_P3_IN','inline float3 encodeP3')+'}\n'
     code += section(shader,'inline float codeAtSite','kernel void prepareBayer')
     code += section(shader,'inline float lowPass','kernel void demosaicBayer')
+    old = section(shader,'inline float greenAt','inline float2 differencePair')
+    old = old.replace('max(1.0f-stationary,smoothstep(3.0f*sigma,5.0f*sigma,span))','1.0f-stationary')
+    code += old.replace('greenAt','legacyGreenAt').replace('min(1.0f,1.5f*iso)','iso').replace(
+        '7.0f*sigma,14.0f*sigma,max(0.5f*same,span)','3.0f*sigma,6.0f*sigma,max(same,span)')
     cpp = Path('Tests/optics_host.cpp').read_text().replace('// INSERT',code)
-    rgb = section(shader,'    float G=green[i];','    rgb.write(')
+    rgb = section(shader,'    float G=green[i];','    out=cleanChroma(')
+    rgb = rgb.replace('float flat=', 'float flat=mode==0 ? 0.0f : ')
     cpp = cpp.replace('// RGB',re.sub('    float eps=.*','',rgb))
     src = tmp/'check.cpp'
     src.write_text(cpp)
@@ -228,7 +233,7 @@ def schedule():
                 stack = max(stack,sensor)+.1*batch
                 done += batch
             assert done==total and stack<total*4
-            if total==60: print('60 frames at rearm',overhead,'elapsed',stack,'duty',60/stack)
+            if total==60: print('Historical B13 model, 60 frames at rearm',overhead,'elapsed',stack,'duty',60/stack)
     assert 311118000+W*H*54+4224*3024*18+288*2**20 < 1450*2**20
     assert (W*H*16)//(W*H*3//2)+3-1-2 >= 9
 
@@ -237,7 +242,7 @@ def bindings():
     sources = shader + Path('Metal/LongExpShaders.metal').read_text() + Path('Metal/Viewfinder.metal').read_text()
     for name,textures,buffers in [
             ('prepareBayer',2,1), ('demosaicBayer',3,2), ('developBayer',2,2),
-            ('resolveBayer',1,2), ('long_master',0,5), ('viewPixel',2,3)]:
+            ('resolveBayer',1,2), ('long_master',0,4), ('viewPixel',2,3)]:
         declaration = section(sources,name+'(', '{')
         for resource,count in [('texture',textures), ('buffer',buffers)]:
             actual = re.findall(resource+r'\((\d+)\)',declaration)
@@ -251,8 +256,7 @@ def bindings():
             '"demosaicBayer",[states[0],states[1],cameraRGB]', 'setUniform(Float(frames??count),e,1)',
             '"resolveBayer",[cameraRGB]', 'setBuffer(snapshot,offset:0,index:0)setUniform(calibration,e,1)'],
         'Export/PhotoExporter.swift': ['setBuffer(image.buffer,offset:0,index:0)', 'setBuffer(out,offset:0,index:1)',
-            'setBytes(&region,length:16,index:2)', 'setBytes(&style,length:16,index:3)',
-            'setBuffer(companion,offset:0,index:4)'],
+            'setBytes(&region,length:16,index:2)', 'setBytes(&style,length:16,index:3)'],
         'Metal/Preview.swift': ['setFragmentTexture(luma,index:0)', 'setFragmentTexture(chroma,index:1)',
             'setFragmentBytes(&options,length:16,index:0)', 'setFragmentBytes(&viewport,length:16,index:1)',
             'setFragmentBuffer(clipBuffer??counters[0],offset:0,index:2)']
@@ -263,7 +267,9 @@ def bindings():
     tile = section(shader,'kernel void demosaicBayer','kernel void developBayer')
     size = sum(int(n)*4 for line in tile.splitlines() if 'threadgroup float ' in line
                for n in re.findall(r'\[(\d+)\]',line))
-    assert size == 5408 and size <= 32768
+    size += sum(int(n)*8 for line in tile.splitlines() if 'threadgroup float2 ' in line
+                for n in re.findall(r'\[(\d+)\]',line))
+    assert size == 8736 and size <= 32768
     print('Metal slots, Swift bindings, demosaic threadgroup bytes',size)
 
 

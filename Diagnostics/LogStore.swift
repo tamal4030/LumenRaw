@@ -42,9 +42,9 @@ struct LogRing {
     var ordered: [LogEntry] { Array(entries[head...] + entries[..<head]) }
 }
 
-/// App events go through this single sink. The lock serializes ring and file
+/// App events go through this single sink. The lock serializes ring
 /// updates across the UI, session, video and export queues. Fatal handlers never
-/// take this lock. Synchronous appends keep the last pre-call entry on disk.
+/// take this lock. The serial writer owns file handles, rotation and length.
 final class LogStore: @unchecked Sendable {
     static let shared = LogStore(directory: URL.applicationSupportDirectory
         .appending(path: "LumenRaw/logs", directoryHint: .isDirectory))
@@ -63,15 +63,14 @@ final class LogStore: @unchecked Sendable {
     private let background = DispatchQueue(label: "com.lumenraw.log", qos: .utility)
 
     func beginDiagnosticLog(_ url: URL) throws {
-        try lock.withLock {
+        try background.sync {
             try Data().write(to: url)
             diagnosticLog = try FileHandle(forWritingTo: url)
         }
     }
 
     func endDiagnosticLog() throws {
-        background.sync {}
-        try lock.withLock {
+        try background.sync {
             defer { diagnosticLog = nil }
             try diagnosticLog?.close()
         }
@@ -137,9 +136,9 @@ final class LogStore: @unchecked Sendable {
     func error(_ message: String) { record(LogEntry(.error, message)) }
 
     private func record(_ entry: LogEntry) {
-        if Thread.isMainThread && self === Self.shared {
+        if self === Self.shared {
             background.async { [self] in append(entry) }
-        } else { append(entry) }
+        } else { background.sync { append(entry) } }
     }
 
     private func append(_ entry: LogEntry) {
@@ -151,34 +150,34 @@ final class LogStore: @unchecked Sendable {
         lock.withLock {
             revision += 1
             ring.append(entry)
-            do {
-                let data = Data((entry.text + "\n").utf8)
-                try diagnosticLog?.write(contentsOf: data)
-                let files = FileManager.default
-                if length > 0 && length + data.count > limit {
-                    try stream?.close()
-                    stream = nil
-                    if files.fileExists(atPath: previous.path) { try files.removeItem(at: previous) }
-                    try files.moveItem(at: active, to: previous)
-                    length = 0
-                }
-                if stream == nil {
-                    if !files.fileExists(atPath: active.path) { try Data().write(to: active) }
-                    let handle = try FileHandle(forWritingTo: active)
-                    length = Int(try handle.seekToEnd())
-                    stream = handle
-                }
-                try stream?.write(contentsOf: data)
-                length += data.count
-            } catch {
+        }
+        do {
+            let data = Data((entry.text + "\n").utf8)
+            try diagnosticLog?.write(contentsOf: data)
+            let files = FileManager.default
+            if length > 0 && length + data.count > limit {
+                try stream?.close()
                 stream = nil
-                ring.append(LogEntry(.error, "Log write failed | \(error.localizedDescription)"))
+                if files.fileExists(atPath: previous.path) { try files.removeItem(at: previous) }
+                try files.moveItem(at: active, to: previous)
+                length = 0
             }
+            if stream == nil {
+                if !files.fileExists(atPath: active.path) { try Data().write(to: active) }
+                let handle = try FileHandle(forWritingTo: active)
+                length = Int(try handle.seekToEnd())
+                stream = handle
+            }
+            try stream?.write(contentsOf: data)
+            length += data.count
+        } catch {
+            stream = nil
+            lock.withLock { ring.append(LogEntry(.error, "Log write failed | \(error.localizedDescription)")) }
         }
     }
 
     func clear() throws {
-        try lock.withLock {
+        try background.sync {
             try stream?.close()
             stream = nil
             let files = FileManager.default
@@ -187,10 +186,12 @@ final class LogStore: @unchecked Sendable {
             }
             // Leave the empty, pre-opened crash descriptor in place.
             length = 0
-            ring = LogRing(capacity: ring.capacity)
-            reports.removeAll()
-            unseen = false
-            revision += 1
+            lock.withLock {
+                ring = LogRing(capacity: ring.capacity)
+                reports.removeAll()
+                unseen = false
+                revision += 1
+            }
         }
     }
 }

@@ -295,7 +295,7 @@ struct DeviceProbeRunner: View {
     @State private var step = 0
     @State private var watts = ""
     private let instructions = [
-        "Cover both rear lenses. Record packing, black levels, Format 54, overscan and DNG opcodes.",
+        "Cover both rear lenses. Record packing, black levels, the active format, overscan and DNG opcodes.",
         "Probe 5 flats. Run the capped sweep first. Illuminate a uniform diffuser with a flicker-free DC LED. Avoid PWM. Keep steady through both lenses.",
         "Pan left and right across one vertical high-contrast edge for 14 seconds. Keep the phone in landscape.",
         "Unplug the charger. Run 30 fps for two minutes on each lens.",

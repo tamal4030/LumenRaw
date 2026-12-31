@@ -1,15 +1,27 @@
 import Photos
 import SwiftUI
 
+// Both the viewer and activity completion retain the same lease. The last
+// owner removes the file, including after cancellation or sheet dismissal.
+private final class ReviewOriginal: Sendable {
+    let url: URL
+    init(_ url: URL) { self.url = url }
+    deinit {
+        let file = url
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: file) }
+    }
+}
+
 struct ReviewView: View {
     let album: PhotoAlbum
+    let cameraReleased: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var decoder = ReviewDecoder()
     @State private var items: [AlbumItem] = []
     @State private var index = 0
     @State private var loaded = false
     @State private var detail: ReviewImage?
-    @State private var original: URL?
+    @State private var original: ReviewOriginal?
     @State private var share = false
     @State private var info = false
     @State private var zoomed = false
@@ -77,10 +89,10 @@ struct ReviewView: View {
             clear()
             guard let item = selected else { return }
             do {
-                let file = try await album.original(item)
-                guard !Task.isCancelled else { releaseOriginal(file); return }
+                let file = ReviewOriginal(try await album.original(item))
+                try Task.checkCancellation()
                 original = file
-                let image = try await decoder.load(file)
+                let image = try await decoder.load(file.url,cameraReleased: cameraReleased)
                 guard !Task.isCancelled else { return }
                 detail = image
             } catch {
@@ -88,7 +100,7 @@ struct ReviewView: View {
             }
         }
         .sheet(isPresented: $share) {
-            if let original { ActivitySheet(url: original) }
+            if let original { ActivitySheet(file: original) }
         }
         .onDisappear { clear() }
         .onChange(of: error) { if let error { LogStore.shared.error("Review | \(error)") } }
@@ -100,12 +112,7 @@ struct ReviewView: View {
         index += delta
     }
 
-    private func releaseOriginal(_ file: URL) {
-        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: file) }
-    }
-
     private func clear() {
-        if let original { releaseOriginal(original) }
         original = nil
         detail = nil
         zoomed = false
@@ -144,9 +151,11 @@ struct ReviewView: View {
 }
 
 private struct ActivitySheet: UIViewControllerRepresentable {
-    let url: URL
+    let file: ReviewOriginal
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let activity = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
+        activity.completionWithItemsHandler = { [file] _,_,_,_ in withExtendedLifetime(file) {} }
+        return activity
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

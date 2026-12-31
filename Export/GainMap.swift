@@ -50,7 +50,8 @@ struct GainMap {
             default: throw bad
             }
             let rect = try crop.projected(from: full, onto: size)
-            guard stride >= size.width * unit, stride <= bytes.count / size.height else { throw bad }
+            guard stride >= size.width * unit, bytes.count >= size.width * unit,
+                  size.height == 1 || stride <= (bytes.count-size.width*unit)/(size.height-1) else { throw bad }
             let rowBytes = rect.size.width * unit
             var data = Data(count: rowBytes * rect.size.height)
             data.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in

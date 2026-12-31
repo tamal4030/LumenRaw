@@ -100,6 +100,10 @@ inline float2 direction(threadgroup const float* t,int i,int d,float crossISO,fl
     }
     return float2(estimate,diff*diff+variance+risk);
 }
+inline float greenVariance(threadgroup const float* t,int i,float g,float2 noise) {
+    float mean4=0.25f*(t[i-1]+t[i+1]+t[i-26]+t[i+26]);
+    return max(1e-12f,g*g*noise.y+g*noise.x*max(mean4,0.0f));
+}
 inline float greenAt(threadgroup const float* t,int i,float iso,float variance) {
     float2 h=direction(t,i,1,iso,variance),v=direction(t,i,26,iso,variance);
     float w=h.y/(h.y+v.y);
@@ -118,12 +122,14 @@ inline float greenAt(threadgroup const float* t,int i,float iso,float variance) 
     // observations to avoid counting that center twice.
     float same=max(max(abs(c-t[i-2]),abs(c-t[i+2])),max(abs(c-t[i-52]),abs(c-t[i+52])));
     float sigma=sqrt(variance);
-    float stationary=1.0f-smoothstep(3.0f*sigma,6.0f*sigma,max(same,span));
+    float stationary=1.0f-smoothstep(7.0f*sigma,14.0f*sigma,max(0.5f*same,span));
     float mean=0.25f*(t[i-1]+t[i+1]+t[i-26]+t[i+26]);
-    g=mix(g,mean,iso*stationary);
+    g=mix(g,mean,min(1.0f,1.5f*iso)*stationary);
     float tolerance=min(0.02f*span,2.0f*sigma);
     float agree=1.0f-smoothstep(tolerance,max(tolerance*2.0f,1e-7f),max(greenError,oppositeError));
-    float stepWeight=smoothstep(0.01f,0.05f,span)*agree*(1.0f-stationary);
+    // Retain a corroborated neutral step even inside the noise transition.
+    float support=max(1.0f-stationary,smoothstep(3.0f*sigma,5.0f*sigma,span));
+    float stepWeight=smoothstep(0.01f,0.05f,span)*agree*support;
     return mix(clamp(g,lo,hi),c,stepWeight);
 }
 inline float2 differencePair(threadgroup const float* t,threadgroup const float* green,
@@ -135,12 +141,84 @@ inline float2 differencePair(threadgroup const float* t,threadgroup const float*
     return float2(mix(t[i-d]-l,t[i+d]-r,w),abs(l-r)+abs(t[i-d]-t[i+d])+eps);
 }
 
+// The eleven-tap binomial has equal mass (512) on each parity. Estimate
+// color differences on independent CFA observations in the existing halo.
+// Project corrections off the camera-space P3 luminance vector so that
+// neither denoising nor defringing changes the signed luminance sample.
+inline float2 chromaRow(threadgroup const float* t,int i) {
+    constexpr float k[11]={1,10,45,120,210,252,210,120,45,10,1};
+    float2 row(0);
+    for (int x=-5;x<=5;x++) row[x&1]+=k[x+5]*t[i+x];
+    return row;
+}
+
+inline float3 cleanChroma(threadgroup const float* t,threadgroup const float2* rows,
+                          int i,uint site,float3 rgb,
+                          constant Calibration& c,float2 noise) {
+    float3 wb=c.gains.xyz;
+    float sigma=sqrt(max(1e-12f,noise.y+noise.x*max(rgb.g,0.0f)));
+    float limit=max(c.limits.z,2.0f*sigma);
+    float spread=max(max(abs(t[i]-t[i-2]),abs(t[i]-t[i+2])),
+                     max(abs(t[i]-t[i-52]),abs(t[i]-t[i+52])));
+    // Guard the whole binomial support. A step three to five pixels
+    // away can be invisible to the inner cross yet contaminate one phase.
+    float outer=max(max(abs(t[i-135]-t[i-27]),abs(t[i+135]-t[i+27])),
+                    max(abs(t[i-125]-t[i-25]),abs(t[i+125]-t[i+25])));
+    outer=max(outer,max(max(abs(t[i-4]-t[i]),abs(t[i+4]-t[i])),
+                        max(abs(t[i-104]-t[i]),abs(t[i+104]-t[i]))));
+    spread=max(spread,outer);
+    float amount=mix(c.geometry.z==0u ? 0.75f : 0.35f,1.0f,c.optics.noise.z);
+    float w=amount*(1.0f-smoothstep(5.0f*limit,10.0f*limit,spread));
+    float3 delta(0);
+    if (w>0.0f) {
+        constexpr float k[11]={1,10,45,120,210,252,210,120,45,10,1};
+        float4 sites(0);
+        for (int y=-5;y<=5;y++) {
+            float2 row=rows[y*16];
+            uint parity=site^uint((y&1)*2);
+            sites[parity]+=row.x*k[y+5];
+            sites[parity^1u]+=row.y*k[y+5];
+        }
+        float3 local=float3(sites.x,0.5f*(sites.y+sites.z),sites.w)*(1.0f/262144.0f);
+        float3 diff=local-rgb;
+        float disagreement=max(abs(diff.r-diff.g),abs(diff.b-diff.g));
+        w*=1.0f-smoothstep(4.0f*limit,8.0f*limit,disagreement);
+        delta=w*diff;
+    }
+    float3 luma=float3(dot(c.transform*float3(1,0,0),bayer::p3Luma),
+                       dot(c.transform*float3(0,1,0),bayer::p3Luma),
+                       dot(c.transform*float3(0,0,1),bayer::p3Luma));
+    luma/=max(dot(luma,float3(1)),1e-6f);
+    float3 result=rgb+delta-dot(delta,luma);
+    float3 p3=c.transform*result;
+    float purple=min(p3.r,p3.b)-p3.g;
+    if (purple>0.0f) {
+        // Require a supported near-clipped pair on one ray, never a
+        // lone hot pixel or a uniformly purple patch.
+        float nearby=0.0f;
+        constexpr int dirs[4]={-26,-1,1,26};
+        for (int j=0;j<4;j++) {
+            int d=dirs[j];
+            uint adjacent=site^(j==0 || j==3 ? 2u : 1u);
+            float gain=wb[adjacent==3u ? 2u : min(adjacent,1u)];
+            float a=t[i+d]/gain,b=t[i+3*d]/gain;
+            nearby=max(nearby,min(a,b));
+        }
+        float center=t[i]/wb[site==3u ? 2u : min(site,1u)];
+        float edge=smoothstep(c.limits.x,c.limits.y,nearby)*smoothstep(0.22f,0.55f,nearby-center);
+        float mask=smoothstep(0.015f,0.09f,purple/max(0.05f,dot(p3,bayer::p3Luma)));
+        result=mix(result,float3(dot(result,luma)),0.88f*mask*edge);
+    }
+    return result;
+}
+
 kernel void demosaicBayer(texture2d<float,access::read> hi [[texture(0)]],
     texture2d<float,access::read> lo [[texture(1)]],texture2d<float,access::write> rgb [[texture(2)]],
     constant Calibration& c [[buffer(0)]],constant float& frames [[buffer(1)]],
     uint2 g [[thread_position_in_grid]],uint2 tid [[thread_position_in_threadgroup]],
     uint2 size [[threads_per_threadgroup]]) {
     threadgroup float t[676],green[676];
+    threadgroup float2 rows[416];
     int2 origin=int2(g-tid)-5;
     int2 last=int2(hi.get_width(),hi.get_height())-1;
     uint id=tid.x+tid.y*size.x,stepCount=size.x*size.y;
@@ -155,13 +233,17 @@ kernel void demosaicBayer(texture2d<float,access::read> hi [[texture(0)]],
         t[j]=value*c.gains[bayer::channel(q,c.geometry.z)];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // 16 columns and 26 rows include the five-site vertical halo.
+    // Horizontal pairs are shared by up to eleven output pixels.
+    for (uint j=id;j<416u;j+=stepCount)
+        rows[j]=chromaRow(t,int((j/16u)*26u+j%16u)+5);
     float2 noise=c.optics.noise.xy/max(1.0f,frames);
     for (uint j=id;j<324u;j+=stepCount) {
         int2 q=int2(j%18u,j/18u)+4;
         int i=q.y*26+q.x;
-        float variance=max(1e-12f,noise.y+noise.x*max(t[i],0.0f));
-        green[i]=bayer::channel(origin+q,c.geometry.z)==1u ? t[i] :
-            greenAt(t,i,c.optics.noise.z,variance);
+        uint channel=bayer::channel(origin+q,c.geometry.z);
+        green[i]=channel==1u ? t[i] :
+            greenAt(t,i,c.optics.noise.z,greenVariance(t,i,c.gains[channel],noise));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     int i=(int(tid.y)+5)*26+int(tid.x)+5;
@@ -178,6 +260,26 @@ kernel void demosaicBayer(texture2d<float,access::read> hi [[texture(0)]],
         float opposite=G+mix(a.x,b.x,a.y/(a.y+b.y));
         out=site==0u ? float3(t[i],G,opposite) : float3(opposite,G,t[i]);
     }
+    // On the noise floor prefer the symmetric differences. Directional
+    // weights correlated with a noisy center can otherwise bias luma.
+    float bound=max(c.limits.z,eps);
+    float contrast=max(max(abs(green[i-1]-G),abs(green[i+1]-G)),
+                       max(abs(green[i-26]-G),abs(green[i+26]-G)));
+    float flat=min(1.0f,1.5f*c.optics.noise.z)*(1.0f-smoothstep(4.0f*bound,8.0f*bound,contrast));
+    if (flat>0.0f) {
+        float3 symmetric;
+        if (site==1u || site==2u) {
+            float h=G+0.5f*(t[i-1]-green[i-1]+t[i+1]-green[i+1]);
+            float v=G+0.5f*(t[i-26]-green[i-26]+t[i+26]-green[i+26]);
+            symmetric=site==1u ? float3(h,G,v) : float3(v,G,h);
+        } else {
+            float o=G+0.25f*(t[i-25]-green[i-25]+t[i+25]-green[i+25]+
+                             t[i-27]-green[i-27]+t[i+27]-green[i+27]);
+            symmetric=site==0u ? float3(t[i],G,o) : float3(o,G,t[i]);
+        }
+        out=mix(out,symmetric,flat);
+    }
+    out=cleanChroma(t,rows+(tid.y+5u)*16u+tid.x,i,site,out,c,noise);
     rgb.write(float4(out*max(frames,1.0f),1),g);
 }
 
@@ -192,7 +294,7 @@ kernel void developBayer(texture2d<float,access::read> camera [[texture(0)]],
     float scale=dot(c.transform*float3(1),bayer::p3Luma)/c.limits.w;
     float2 noise=c.optics.noise.xy*float2(scale,scale*scale);
     float3 display=bayer::tone(linear/c.limits.w,c.geometry.w,noise);
-    target.write(float4(bayer::encodeP3(display),1),at);
+    target.write(float4(bayer::encodeP3(display),bayer::gainCode(linear/c.limits.w,display)),at);
 }
 
 kernel void resolveBayer(texture2d<float,access::read> camera [[texture(0)]],

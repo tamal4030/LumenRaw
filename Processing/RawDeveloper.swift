@@ -3,10 +3,6 @@ import CoreGraphics
 import Metal
 import simd
 
-protocol StillDeveloping {
-    func develop(_ still: CapturedStill) throws -> CGImage
-}
-
 func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: MTLTexture?) throws -> Calibration {
     let size = PixelSize.gate
     let log = LogStore.shared
@@ -80,16 +76,15 @@ func inspect(_ buffer: CVPixelBuffer, dng: NativeDNG, shot: Shot, raw: MTLTextur
     return profile.constants(crop: crop, scale: scale.factor, look: shot.plan.look, iso: shot.reading.iso)
 }
 
-struct RawDeveloper: StillDeveloping {
+struct RawDeveloper {
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private let color: MTLComputePipelineState
 
     init(_ device: MTLDevice) throws {
         let cache = try PipelineCache.shared()
-        guard let queue = device.makeCommandQueue() else { throw CameraFailure("Metal is busy.") }
         self.device = device
-        self.queue = queue
+        self.queue = cache.exportQueue
         color = try cache.pipeline("developBayer")
     }
 
@@ -98,15 +93,11 @@ struct RawDeveloper: StillDeveloping {
         catch { LogStore.shared.warning("DNG inspection skipped | \(error.localizedDescription)") }
     }
 
-    func develop(_ still: CapturedStill) throws -> CGImage {
-        try develop(still) { _ in }
-    }
-
-    func develop(_ still: CapturedStill, report: (LinearP3Stats) -> Void) throws -> CGImage {
+    func develop(_ still: CapturedStill, report: (LinearP3Stats, GainPlanes?) -> Void) throws -> CGImage {
         try autoreleasepool { try render(still, report: report) }
     }
 
-    private func render(_ still: CapturedStill, report: (LinearP3Stats) -> Void) throws -> CGImage {
+    private func render(_ still: CapturedStill, report: (LinearP3Stats, GainPlanes?) -> Void) throws -> CGImage {
         let size = PixelSize.gate
         let crop = still.shot.plan.ratio.crop(size)
         func texture(_ format: MTLPixelFormat, _ dimensions: PixelSize) throws -> MTLTexture {
@@ -184,9 +175,10 @@ struct RawDeveloper: StillDeveloping {
         }
         let first = samples.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         let stats = try LinearP3Stats(Array(UnsafeBufferPointer(start: first, count: count)))
-        report(stats)
+        let gain = still.shot.plan.edr ? GainPlanes.make(pixels.contents(),rowBytes: rowBytes,size: crop.size) : nil
+        report(stats,gain)
         LogStore.shared.notice("Metal linear P3 before shoulder n=\(count) min/median/max \(stats)")
-        // Preserve the encoded 16-bit master, including in TIFF. The first
+        // Preserve the encoded 16-bit master. The first
         // sensor row is the top CGImage row. EXIF supplies camera orientation.
         let owner = Unmanaged.passRetained(pixels as AnyObject)
         guard let provider = CGDataProvider(dataInfo: owner.toOpaque(),data: pixels.contents(),size: pixels.length,

@@ -19,6 +19,8 @@ struct USBImageMetrics: Encodable, Sendable {
     let modeCode: Int
     let modeFraction: Double
     let gainMap: String?
+    let altHeadroomEV: Double?
+    let missingLongTags: [String]
     let whitePixels: Int
     let whiteFraction: Double
     let brightFraction: Double
@@ -66,11 +68,11 @@ enum USBInspection {
                   let pixels = bitmap.data?.assumingMemoryBound(to: UInt8.self) else { throw error }
             let folder = url.deletingLastPathComponent()
             let name = url.deletingPathExtension().lastPathComponent
-            let preview = folder.appending(path: "preview_\(name).jpg")
-            guard let writer = CGImageDestinationCreateWithURL(preview as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            let preview = folder.appending(path: "preview_\(name).png")
+            guard let writer = CGImageDestinationCreateWithURL(preview as CFURL, UTType.png.identifier as CFString, 1, nil) else {
                 throw error
             }
-            CGImageDestinationAddImage(writer, thumb, [kCGImageDestinationLossyCompressionQuality: 0.86] as CFDictionary)
+            CGImageDestinationAddImage(writer, thumb, nil)
             guard CGImageDestinationFinalize(writer) else { throw error }
             bitmap.draw(thumb, in: CGRect(x: 0, y: 0, width: thumb.width, height: thumb.height))
             let n = thumb.width * thumb.height
@@ -89,6 +91,25 @@ enum USBInspection {
                 if min(r,g,b) >= 245 { bright += 1 }
             }
             let exif = tags[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            let tiff = tags[kCGImagePropertyTIFFDictionary as String] as? [String:Any]
+            let requiredTIFF = [kCGImagePropertyTIFFMake,kCGImagePropertyTIFFModel,kCGImagePropertyTIFFSoftware,
+                                kCGImagePropertyTIFFDateTime,kCGImagePropertyTIFFImageDescription]
+            let requiredEXIF = [kCGImagePropertyExifDateTimeOriginal,kCGImagePropertyExifDateTimeDigitized,
+                kCGImagePropertyExifSubsecTime,kCGImagePropertyExifSubsecTimeOriginal,kCGImagePropertyExifSubsecTimeDigitized,
+                kCGImagePropertyExifOffsetTime,kCGImagePropertyExifOffsetTimeOriginal,kCGImagePropertyExifOffsetTimeDigitized,
+                kCGImagePropertyExifLensMake,kCGImagePropertyExifLensModel,kCGImagePropertyExifLensSpecification,
+                kCGImagePropertyExifFNumber,kCGImagePropertyExifFocalLength,kCGImagePropertyExifFocalLenIn35mmFilm,
+                kCGImagePropertyExifExposureBiasValue,kCGImagePropertyExifWhiteBalance,kCGImagePropertyExifColorSpace]
+            var missing = requiredTIFF.map { $0 as String }.filter { tiff?[$0] == nil }
+            missing += requiredEXIF.map { $0 as String }.filter { exif?[$0] == nil }
+            let gain = url.pathExtension == "heic" ? GainMap.read(source) : nil
+            var ev: Double?
+            if let gain {
+                ev = HEIFInspector.isoHeadroom(try Data(contentsOf: url,options: .alwaysMapped))
+                guard gain.size == PixelSize(width: 2016,height: 1512), (ev ?? 0) >= GainPlanes.threshold else {
+                    throw CameraFailure("Invalid ISO map shape, associations or headroom.")
+                }
+            }
             let modal = gray.max() ?? 0
             let metrics = USBImageMetrics(file: url.lastPathComponent,
                 width: tags[kCGImagePropertyPixelWidth as String] as? Int ?? 0,
@@ -101,7 +122,7 @@ enum USBInspection {
                 rgbHistogram: (0..<3).map { Array(bins[($0*256)..<(($0+1)*256)]) },
                 clippedChannels: [bins[255], bins[511], bins[767]],
                 modeCode: gray.firstIndex(of: modal) ?? 0, modeFraction: Double(modal)/Double(n),
-                gainMap: url.pathExtension == "heic" ? GainMap.read(source)?.label : nil, whitePixels: white,
+                gainMap: gain?.label,altHeadroomEV: ev,missingLongTags: stats == nil ? [] : missing,whitePixels: white,
                 whiteFraction: Double(white) / Double(n), brightFraction: Double(bright) / Double(n), linearP3: stats)
             try write(metrics, to: folder.appending(path: "\(name).json"))
             return metrics
@@ -125,7 +146,7 @@ enum USBInspection {
             width: 1, height: 1, mipmapped: false)
         descriptor.storageMode = .shared
         descriptor.usage = [.shaderRead, .shaderWrite]
-        guard let queue = cache.device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
+        guard let cmd = cache.exportQueue.makeCommandBuffer(),
               let mean = cache.device.makeTexture(descriptor: descriptor),
               let variance = cache.device.makeTexture(descriptor: descriptor) else { throw failure }
         let region = MTLRegionMake2D(0, 0, 1, 1)
@@ -208,7 +229,7 @@ enum USBInspection {
         base.replace(region: pair,mipmapLevel: 0,withBytes: &dark,bytesPerRow: 2)
         flash.replace(region: pair,mipmapLevel: 0,withBytes: &hit,bytesPerRow: 2)
         uv.replace(region: MTLRegionMake2D(0,0,1,1),mipmapLevel: 0,withBytes: &neutral,bytesPerRow: 2)
-        guard let queue = device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
+        guard let cmd = cache.exportQueue.makeCommandBuffer(),
               let rows = device.makeBuffer(length: RegistrationSlot.rowBytes*LongSettings.batchSize,options: .storageModeShared),
               let warp = device.makeBuffer(length: RegistrationSlot.warpBytes*LongSettings.batchSize,options: .storageModeShared),
               let out = device.makeBuffer(length: 32,options: .storageModeShared) else { throw error }
@@ -270,7 +291,7 @@ enum USBInspection {
         let pipeline = try cache.pipeline("highlightRamp")
         let count = 8192
         guard let buffer = cache.device.makeBuffer(length: count*16, options: .storageModeShared),
-              let queue = cache.device.makeCommandQueue(), let cmd = queue.makeCommandBuffer(),
+              let cmd = cache.exportQueue.makeCommandBuffer(),
               let encoder = cmd.makeComputeCommandEncoder() else { throw CameraFailure("Cannot run the highlight ramp.") }
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(buffer, offset: 0, index: 0)
@@ -286,9 +307,9 @@ enum USBInspection {
         for i in 1..<count {
             let sample = output[i]
             let delta = sample.x - output[i-1].x
-            let flatPeak = Float(i)/Float(count-1)
+            let reference = Float(i)/Float(count-1)
             guard delta > -0.00001, delta < 0.0006, sample.x <= 1,
-                  abs(sample.y - sample.z) < 0.00001, abs(sample.w-flatPeak) < 0.00001 else {
+                  abs(sample.y - sample.z) < 0.00001, abs(sample.w-reference) < 0.00001 else {
                 throw CameraFailure("Discontinuous highlight ramp at sample \(i).")
             }
             maxDelta = max(maxDelta, delta)
@@ -317,9 +338,9 @@ extension USBInspection {
         let cache = try PipelineCache.shared()
         let device = cache.device
         let error = CameraFailure("Cannot run the Metal highlight patches.")
-        let w = 64, h = 8
+        let w = 80, h = 8
         let region = MTLRegionMake2D(0,0,w,h)
-        guard let queue = device.makeCommandQueue(), let cmd = queue.makeCommandBuffer() else { throw error }
+        guard let cmd = cache.exportQueue.makeCommandBuffer() else { throw error }
         func texture(_ format: MTLPixelFormat, height: Int = 8) throws -> MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,width: w,height: height,mipmapped: false)
             d.storageMode = .shared
@@ -344,7 +365,8 @@ extension USBInspection {
         let clip: Float = wide ? 0.83354 : 0.87716
         let red: UInt32 = wide ? 3 : 0
         let patches: [SIMD3<Float>] = [SIMD3(0.62,clip,0.72), SIMD3(0.36,0.64,safe-0.002),
-            SIMD3(safe,0.53,0.35), SIMD3(repeating: clip+0.01), SIMD3(0.34,safe,0.47)]
+            SIMD3(safe,0.53,0.35), SIMD3(repeating: clip+0.01), SIMD3(0.34,safe,0.47),
+            SIMD3(clip+0.01,clip+0.01,0.52)]
         var words = [UInt16]()
         for y in 0..<h {
             for x in 0..<w {
@@ -360,7 +382,7 @@ extension USBInspection {
         let limits = SIMD4<Float>(safe,clip,0.001875,clip)
         var calibration = Calibration(black: SIMD4(repeating: 528),reciprocalRange: SIMD4(repeating: 1.0/3567),
             gains: gains,transform: matrix,geometry: SIMD4(0,0,red,1),limits: limits)
-        let samples = try buffer(5*16)
+        let samples = try buffer(patches.count*16)
         let frame = try texture(.r32Float), dark = try texture(.r32Float,height: 48)
         let rgb = try texture(.rgba32Float)
         func prepare(_ input: MTLTexture) throws {
@@ -390,13 +412,13 @@ extension USBInspection {
         bp.sigmaReadLin = 0.00075
         bp.kNegGuard = 6
         var empty = LRSparseDarkEntry()
-        let zeros = [Float](repeating: 0,count: 64*48)
-        zeros.withUnsafeBytes { dark.replace(region: MTLRegionMake2D(0,0,64,48),mipmapLevel: 0,
-                                             withBytes: $0.baseAddress!,bytesPerRow: 256) }
-        // The final patch only reaches the safety knee in frame one. Clear it for
+        let zeros = [Float](repeating: 0,count: w*48)
+        zeros.withUnsafeBytes { dark.replace(region: MTLRegionMake2D(0,0,w,48),mipmapLevel: 0,
+                                             withBytes: $0.baseAddress!,bytesPerRow: w*4) }
+        // Patch four only reaches the safety knee in frame one. Clear it for
         // exposures two and three so dividing by N loses the evidence.
         let dimRaw = try texture(.r16Uint)
-        for i in words.indices where i%w >= 53 { words[i] = 528*4 }
+        for i in words.indices where (53..<68).contains(i%w) { words[i] = 528*4 }
         words.withUnsafeBytes { dimRaw.replace(region: region,mipmapLevel: 0,withBytes: $0.baseAddress!,bytesPerRow: w*2) }
         for i in 0..<3 {
             if i == 1 {
@@ -408,7 +430,7 @@ extension USBInspection {
                 e.setBytes(&bp,length: MemoryLayout<LRBulbParams>.stride,index: 1)
             }
         }
-        let scene = try buffer(w*h*16), master = try buffer(w*h*8), hdr = try buffer(w*h*8)
+        let scene = try buffer(w*h*16), master = try buffer(w*h*8)
         try develop(states[0],states[1],3)
         try dispatch("resolveBayer",[rgb]) { e in
             e.setBuffer(scene,offset: 0,index: 0)
@@ -421,7 +443,6 @@ extension USBInspection {
             e.setBuffer(master,offset: 0,index: 1)
             e.setBytes(&crop,length: 16,index: 2)
             e.setBytes(&style,length: 16,index: 3)
-            e.setBuffer(hdr,offset: 0,index: 4)
         }
         cmd.commit()
         cmd.waitUntilCompleted()
@@ -445,11 +466,9 @@ extension USBInspection {
         var worst = SIMD2<Float>(repeating: 1)
         for i in patches.indices {
             let x = i*15
-            let multiplier: Float = i == patches.count-1 ? 1 : 3
+            let multiplier: Float = i == 4 ? 1 : 3
             guard abs(additive[x].y-multiplier*linear[i].y) < 0.001 else { throw CameraFailure("Incorrect Bulb photon sum.") }
             let light = SIMD3(linear[i].x,linear[i].y,linear[i].z)
-            let companion = hdr.contents().assumingMemoryBound(to: SIMD4<Float16>.self)[x]
-            guard companion.min() >= 0, companion.max().isFinite else { throw error }
             if i == 3 {
                 worst.x = try max(worst.x,ratio(linear[i]),ratio(SIMD4<Float>(pixels[x])/65535))
                 worst.y = try max(worst.y,ratio(additive[x]),ratio(SIMD4<Float>(encoded[x])/65535))

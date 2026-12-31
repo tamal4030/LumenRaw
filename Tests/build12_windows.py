@@ -37,7 +37,7 @@ assert plist['CFBundleVersion'] == settings['CURRENT_PROJECT_VERSION']
 assert plist['CFBundleShortVersionString'] == settings['MARKETING_VERSION']
 assert settings['MTL_FAST_MATH'] is False and settings['MTL_MATH_MODE'] == 'safe'
 for flag in ['-Werror', '-fno-fast-math']:
-    assert flag in settings['MTL_COMPILER_FLAGS']
+    assert flag in settings['MTL_COMPILER_FLAGS'] and flag in settings['OTHER_CFLAGS']
 assert plist['LSSupportsOpeningDocumentsInPlace'] and plist['UIFileSharingEnabled']
 for key in ['SWIFT', 'GCC', 'MTL']:
     assert settings[key+'_TREAT_WARNINGS_AS_ERRORS'] is True
@@ -62,6 +62,7 @@ for file in Path('Metal').glob('*.metal'):
         assert file.name == 'Viewfinder.metal' and f'texture2d<half> {texture} ' in code
 for name in names:
     assert '"'+name+'"' in cache, name
+    assert '"'+name+'"' in swift.replace(cache,''), name
 shader = Path('Metal/LongExpShaders.metal').read_text(encoding='utf8')
 assert shader.count('luma [[texture(4)]]') == shader.count('chroma [[texture(10)]]') == 2
 assert shader.count('array<FRead,LR_VIDEO_BATCH_SIZE>') == 4
@@ -69,4 +70,9 @@ assert 'sizeof(WarpState)==112' in shader and 'static let warpBytes = 112' in sw
 scratch = re.findall(r'threadgroup float \w+\[(\d+)\]', shader)
 assert scratch and sum(map(int, scratch))*4 <= 32768
 assert 'bulb_video' not in shader+swift
+assert 'threadgroup float2 uvTile[600]' in shader and 'threadgroup int2 origin[6]' in shader
+assert 'state.staticThreadgroupMemoryLength <= 32768' in cache
+assert all(term not in swift for term in ['.jpeg', '.tiff', 'case flat =', 'formats[54]', 'import CoreML'])
+assert swift.count('CIContext(mtlDevice:') == 1
+assert 'batchMS.append' in swift and 'step("bulb_5s")' in swift and 'if idle >= 300' in swift
 print('PASS GPU pipeline names, batch bindings, scratch and half-only preview sampling', len(names))

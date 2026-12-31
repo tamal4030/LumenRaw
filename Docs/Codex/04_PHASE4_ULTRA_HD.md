@@ -88,7 +88,8 @@ kernel void mfsr_gather_splat_chunk(
 ```
 
 ### 2.4 Per-Frame Robustness Masking (Wronski §5 — Do NOT Swap `s1`/`s2`!)
-- Local `3×3` RGB mean/var on `L0` quad grid (`μ_0`, NOT noisy `y_0`, to eliminate Poisson bias!). Color distance `d = ‖μ_0(p) − μ_n(q)‖₂`; expected variance from Track 6 `NoiseProfile (51041)` (`α_R=α_B=1.0`, `α_G=0.5`) + residual-gradient tolerance `(0.10 · ‖∇μ_0‖)²`.
+- Compute reference and aligned 3×3 RGB means on the L0 quad grid. Use `d² = ‖μ₀ − μₙ‖²`. Predict per-channel noise at the local means from NoiseProfile, with half variance for two averaged green sites. Propagate the weights of both means into `σ²_noise`.
+- Compute `var_local` as the trace of the reference 3×3 sample covariance minus its expected sensor noise trace, floored at zero. Use `σ²_eff = max(ε, σ²_noise + α_aliased · var_local + (0.10 · ‖∇μ₀‖)²)`. Calibrate the dimensionless alias tolerance on near-Nyquist bars, flat fields and moving edges. Propagate independent post-merge variance per channel as `Σ(wᵢ² σᵢ²)/(Σwᵢ)²` using the final masked weights.
 - Motion strength `M = sqrt((max v_x − min v_x)² + (max v_y − min v_y)²)` over `3×3` tiles:
   $$s = \begin{cases} s_1 = 2.0 & \text{if } M > 0.8\text{ px (strict ghost reject)} \\ s_2 = 12.0 & \text{if } M \le 0.8\text{ px (lenient static SNR)} \end{cases},\qquad R_n = \operatorname{clamp}\!\big(s\,e^{-d^2/\sigma_{\text{eff}}^2} - 0.12,\; 0,\; 1\big)$$
 - Erode with **`3×3` min-filter** default (`5×5` min-filter if `mean(M) > 1.2 px` → requires `a_A = 48 px`!). `R_0 ≡ 1.0`.
@@ -98,6 +99,8 @@ kernel void mfsr_gather_splat_chunk(
 ## 3. Tiled Out-of-Core Engine (`200 MP` in `1,044.0 MiB` — Track 10)
 
 ### 3.1 Decoupled Pass A / Pass B Architecture & Exact Aprons
+
+Tile **every** resolution starting at 48 MP. At 8064 × 6048 the numerator and denominator alone occupy 1,488.375 MiB at 32 bytes per pixel, exceeding the 1,450 MiB process cap. Keep both accumulators tile-local and stream the resolved interiors.
 - **Why decoupled:** A naive full-frame `16384×12288` `rgba32Float` plane = `3.22 GB` (instant jetsam!). Decoupling writes compact `.lrawtmp` (`rgba16Float` EV-anchored + `r32Float` variance) using `F_NOCACHE` `pread`/`pwrite` (**never dirty `mmap`**, which inflates `phys_footprint`!).
 - **Pass A (T9 MFSR):** `T = 1024`, **`a_A = 40 px`** (`P_A = 1104`, `10` Bayer px @ `4×`; **`48 px`** w/ `5×5` min-filter, `P_A = 1120`) + inline exact `1/8` global base (`2048×1536` @ 200 MP).
 - **Pass B (`B1→B2→B3`):** `T = 1024`, **`a_B = 80 px`** (`P = 1184`: `48 px` T13 + `32 px` T7 `splitLevel = 3`, `η = 1.337`).
@@ -170,7 +173,7 @@ Both `Heap[0]` and `Heap[1]` are `MTLHeapType.placement` + `MTLHazardTrackingMod
 | `grpl/altr` | FullBox | `[tmap_id, grid_id]` | **Preferred HDR FIRST** |
 | `hvcC` | Box | Verbatim 23 B header + VPS/SPS/PPS arrays from `VT` atom (`lengthSizeMinusOne == 3` → 4 B BE NALU lengths) | Hash-compare every tile! |
 | `ispe` | FullBox v0 | `image_width:u32`, `image_height:u32` (pre-rotation!) | `20 B` (**`essential = 1`**) |
-| `colr` | Box | `'nclx'`, `primaries:u16=12`, `transfer:u16=13`, `matrix:u16=1`, `full_range:u8=0x80` | `19 B` (**`essential = 0`**) |
+| `colr` | Box | SDR grid `prof` with Display P3 ICC, `tmap` full-range `nclx (12,16,6,1)`, gain grid `nclx (2,2,2,1)` | `essential = 1` per item, 19 B for each `nclx` |
 | `pixi` | FullBox v0 | `num_ch:u8=3`, `bits:u8[3]=[10,10,10]` (8-bit mono GM: `1`, `[8]`) | `16 B` / `14 B` (**`essential = 0`**) |
 | `irot` / `imir` | Box | `irot`: CCW `0..3 × 90°`; `imir`: `axis=0` (top↔bottom), `axis=1` (left↔right) | `9 B` (**`essential = 1`**; prefer baked upright!) |
 | `auxC` | FullBox v0 | `"urn:com:apple:photo:2020:aux:hdrgainmap\0"` (Apple legacy option) | `52 B` (**`essential = 1`**) |
@@ -179,7 +182,7 @@ Both `Heap[0]` and `Heap[1]` are `MTLHeapType.placement` + `MTLHazardTrackingMod
 | `grid` payload | Raw `mdat` | `v=0`, `flags=0` (`u16` dims ≤65535), `rows_minus_1:u8`, `cols_minus_1:u8`, `outW:u16BE`, `outH:u16BE` | `8 B` (`columns*512 ≥ outW`) |
 
 - **200 MP Output Sizes & Muxer Peak:** `16384×12288` = `768` tiles (`0%` waste), **`19.2–48.0 MiB` HEIC**, muxer peak **`~115.4 MiB`** (`~136 MiB` w/ `+30 MiB` VT safety reserve; **`131.4 MiB`** DNG16 sequential!). Save via `PHAssetCreationRequest` with `shouldMoveFile = true`.
-- **Offline Validation:** `heif-info`, `exiftool`, `dng_validate`, Apple Photos `PHPhotoLibrary`, Lightroom Classic/Mobile; confirm zero tile seams and HDR glow on `iPhone15,5` OLED (`tmap` `62/142 B` + `nclx (12,13,1,1)`).
+- Validate with `heif-info`, `exiftool`, `dng_validate`, Apple Photos and Lightroom. Inspect tile seams, orientation and shadow gain on iPhone15,5. Resolve each essential color association and both `dimg` inputs before parsing the 62 or 142 byte `tmap`.
 
 ---
 

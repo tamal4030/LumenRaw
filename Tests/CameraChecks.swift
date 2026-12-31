@@ -10,6 +10,8 @@ enum CameraChecks {
         precondition(FourCC(RearLens.ultraWide.bayer.rawValue).fourCC == "rgg4")
         precondition(Bayer(rawValue: 0x34323066) == nil)
         precondition(PixelSize.gate.headroom == 951_619_584)
+        precondition(OutputKind.allCases == [.raw,.heic])
+        precondition(ZeroProcessLook.allCases == [.natural,.soft,.chrome])
         var plan = CapturePlan()
         precondition(!plan.high && plan.format == .raw && plan.dimensions == .gate)
         plan.high = true

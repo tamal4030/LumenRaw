@@ -12,6 +12,7 @@ using std::pow;
 using std::sqrt;
 using std::exp2;
 using std::log2;
+using std::isfinite;
 using uint=unsigned;
 using int2=int __attribute__((ext_vector_type(2)));
 using uint2=uint __attribute__((ext_vector_type(2)));
@@ -60,12 +61,18 @@ int2 abs(int2 a){return __builtin_elementwise_abs(a);}
 #else
 #define API extern "C"
 #endif
+API void gainCodes(float *scene,float *base,float *out,int n,float scale){
+    for(int i=0;i<n;i++){
+        float3 s={scene[3*i],scene[3*i+1],scene[3*i+2]};
+        out[i]=bayer::gainCode(s*scale,(float3)base[i]);
+    }
+}
 API void curve(float *inputs,float *outputs,int n,uint look){
     for(int i=0;i<n;i++){
         float3 a={inputs[3*i],inputs[3*i+1],inputs[3*i+2]};
         float2 noise=look==4 ? float2{0.000462403f,1.04298e-6f} : float2{0,0};
         auto b=bayer::tone(a,look==4 ? 1u : look,noise);
-        auto hdr=bayer::hdrPair(a,b);
+        auto hdr=b*bayer::hdrGain(a,b);
         for(int j=0;j<3;j++){outputs[6*i+j]=b[j];outputs[6*i+j+3]=hdr[j];}
     }
 }
@@ -82,7 +89,12 @@ API void optics(float *params,float *out,float r,float alpha){
     auto w=bayer::cubic(r);
     for(int i=0;i<4;i++)out[2+i]=w[i];
 }
-API void mosaic(float *src,float *dest,int width,int height,uint red,float iso,float variance){
+API void process(float *src,float *dest,int width,int height,uint red,float iso,float variance,
+                 float shot,float r,float b,float limit,int mode){
+    Calibration c{};
+    c.transform=float3x3(v3(1,0,0),v3(0,1,0),v3(0,0,1));
+    c.geometry.z=red;c.gains={r,1,b,1};c.limits={.78353f,.83354f,limit,1};c.optics.noise.z=iso;
+    float2 noise={shot,variance};
     for(int y=0;y<height;y+=16)for(int x=0;x<width;x+=16){
         float t[676],green[676];
         for(int j=0;j<676;j++){
@@ -90,18 +102,26 @@ API void mosaic(float *src,float *dest,int width,int height,uint red,float iso,f
             xx=width-1-std::abs(width-1-xx);yy=height-1-std::abs(height-1-yy);
             t[j]=src[yy*width+xx];
         }
+        float2 rows[416];
+        if(mode==2)for(int j=0;j<416;j++)rows[j]=chromaRow(t,(j/16)*26+j%16+5);
         for(int j=0;j<324;j++){
             int i=(4+j/18)*26+4+j%18;
-            green[i]=bayer::channel(int2{j%18,j/18},red)==1u?t[i]:greenAt(t,i,iso,variance);
+            uint ch=bayer::channel(int2{j%18,j/18},red);
+            float v=mode>0?greenVariance(t,i,c.gains[ch],noise):max(1e-12f,variance+shot*max(0.f,t[i]));
+            green[i]=ch==1u?t[i]:(mode==0?legacyGreenAt(t,i,iso,v):greenAt(t,i,iso,v));
         }
         for(int py=0;py<16;py++)for(int px=0;px<16;px++){
             int i=(py+5)*26+px+5;
             uint site=bayer::site(int2{px,py})^red;
-            float eps=sqrt(variance);
+            float eps=max(1e-6f,sqrt(variance+shot*max(0.f,green[i])));
             // RGB
+            if(mode==2)out=cleanChroma(t,rows+(py+5)*16+px,i,site,out,c,noise);
             for(int k=0;k<3;k++)dest[3*((y+py)*width+x+px)+k]=out[k];
         }
     }
+}
+API void mosaic(float *src,float *dest,int width,int height,uint red,float iso,float variance){
+    process(src,dest,width,height,red,iso,variance,0,1,1,.0069f,1);
 }
 API void reconstruct(uint16_t *src,float *out,int w,int h,float r,float b){
     Mosaic m{src,w,h};
