@@ -239,6 +239,9 @@ extension BayerCalibration {
         if o.noise.x <= 0 { o.noise.x = rn*0.1 }
         if o.noise.y <= 0 { o.noise.y = rn*rn }
         o.noise.z = Self.smooth(0,1,Float(log2(max(1,iso)/400)))
+        // Keep the measured 0.5x and lower-ISO paths unchanged. Bridge
+        // to equal-variance sampling over the final third-stop before ISO 2000.
+        o.noise.w = redSite == 3 ? Self.smooth(1600,2000,Float(iso)) : 0
         o.tangent.w = 1 - 0.5*Self.smooth(0,3,Float(log2(max(1,iso)/200)))
         return Calibration(black: black, reciprocalRange: SIMD4<Float>(repeating: 1) / (SIMD4(repeating: white) - black),
             gains: SIMD4(gains, scale), transform: transform,

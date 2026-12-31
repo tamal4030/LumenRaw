@@ -214,6 +214,7 @@ private struct Submission: @unchecked Sendable {
 struct RegistrationSlot: @unchecked Sendable {
     let rows: MTLBuffer
     let warp: MTLBuffer
+    let terms: MTLBuffer?
     let staging: [[MTLTexture]]
     static let warpBytes = 112
     static let rowBytes = 3024*9*4
@@ -221,9 +222,14 @@ struct RegistrationSlot: @unchecked Sendable {
 
 private struct Observation: @unchecked Sendable {
     let planes: OwnedMTLTexture
-    let color: LRLinearizeParams
-    let aligned: Bool
-    let rms: Double
+    let input: VideoMetadata
+    var color: LRLinearizeParams { input.color }
+    var aligned = false
+    var rms = 0.0
+    var smear: Double?
+    var visualOnly = false
+    var liveK = false
+    var calibrated = false
 }
 
 private func setUniform<T>(_ value: T, _ encoder: MTLComputeCommandEncoder, _ index: Int) {
@@ -376,7 +382,8 @@ final class MetalComputeEngine: @unchecked Sendable {
                 try [texture(.r8Unorm,shared: true),texture(.rg8Unorm,2016,1512,shared: true)]
             }
             return try RegistrationSlot(rows: buffer(RegistrationSlot.rowBytes*LongSettings.batchSize),
-                warp: buffer(RegistrationSlot.warpBytes*LongSettings.batchSize), staging: planes)
+                warp: buffer(RegistrationSlot.warpBytes*LongSettings.batchSize),
+                terms: opt.tripod ? nil : buffer(LongSettings.registrationTermsBytes), staging: planes)
         }
         available = OSAllocatedUnfairLock(initialState: slots)
         var levels = [[MTLTexture]]()
@@ -401,7 +408,7 @@ final class MetalComputeEngine: @unchecked Sendable {
         encoder.setComputePipelineState(pso)
         for (i,t) in textures.enumerated() { encoder.setTexture(t,index: i) }
         bind(encoder)
-        let tg = name == "iclk" ? MTLSize(width: 256,height: 1,depth: 1) : MTLSize(width: 16,height: 16,depth: 1)
+        let tg = name.hasPrefix("iclk") ? MTLSize(width: 256,height: 1,depth: 1) : MTLSize(width: 16,height: 16,depth: 1)
         encoder.dispatchThreads(MTLSize(width: width,height: height,depth: 1),threadsPerThreadgroup: tg)
         encoder.endEncoding()
     }
@@ -409,7 +416,16 @@ final class MetalComputeEngine: @unchecked Sendable {
     private func registration(_ cmd: MTLCommandBuffer, _ sample: Observation,
                               _ slot: RegistrationSlot, index: Int) throws {
         guard !pyr.isEmpty, sample.aligned || !referenceReady else { return }
+        guard let terms = slot.terms else { throw CameraFailure("Missing registration scratch.") }
         let rows = slot.rows, warp = slot.warp
+        let base = index*RegistrationSlot.warpBytes
+        let ptr = warp.contents().advanced(by: base)
+        ptr.storeBytes(of: Float(-1),toByteOffset: 56,as: Float.self)
+        ptr.storeBytes(of: Float(-1),toByteOffset: 60,as: Float.self)
+        if (sample.smear ?? 0) > LongMath.blurLimit {
+            ptr.storeBytes(of: UInt32(1),toByteOffset: 52,as: UInt32.self)
+            return
+        }
         let y = sample.planes.luma, ten = sample.color.is10Bit
         let levels = pyr[referenceReady ? 1 : 0]
         for (i,level) in levels.enumerated() {
@@ -419,17 +435,29 @@ final class MetalComputeEngine: @unchecked Sendable {
             }
         }
         guard referenceReady else { referenceReady = true; return }
-        warp.contents().advanced(by: index*RegistrationSlot.warpBytes).storeBytes(of: matrix_identity_float3x3,as: simd_float3x3.self)
-        warp.contents().advanced(by: index*RegistrationSlot.warpBytes).storeBytes(of: Float(1e10),toByteOffset: 48,as: Float.self)
-        warp.contents().advanced(by: index*RegistrationSlot.warpBytes).storeBytes(of: UInt32(0),toByteOffset: 52,as: UInt32.self)
+        ptr.storeBytes(of: matrix_identity_float3x3,as: simd_float3x3.self)
+        ptr.storeBytes(of: Float(1e10),toByteOffset: 48,as: Float.self)
+        ptr.storeBytes(of: UInt32(0),toByteOffset: 52,as: UInt32.self)
         for i in levels.indices.reversed() {
             for j in 0..<4 {
-                try encode(cmd,"iclk",[pyr[0][i],levels[i]],256,1) { e in
+                let parameters = SIMD4<UInt32>(4032,3024,UInt32(j),UInt32(1 << (i+1)))
+                try encode(cmd,"iclk_terms",[pyr[0][i],levels[i]],4096,1) { e in
                     e.setBuffer(rows,offset: index*RegistrationSlot.rowBytes,index: 0)
-                    e.setBuffer(warp,offset: index*RegistrationSlot.warpBytes,index: 1)
-                    setUniform(SIMD4<UInt32>(4032,3024,UInt32(j),UInt32(1 << (i+1))),e,2)
+                    e.setBuffer(warp,offset: base,index: 1)
+                    setUniform(parameters,e,2)
+                    e.setBuffer(terms,offset: 0,index: 3)
+                }
+                try encode(cmd,"iclk",[],256,1) { e in
+                    e.setBuffer(terms,offset: 0,index: 0)
+                    e.setBuffer(warp,offset: base,index: 1)
+                    setUniform(parameters,e,2)
                 }
             }
+        }
+        try encode(cmd,"iclk_quality",[pyr[0][0],levels[0]],256,1) { e in
+            e.setBuffer(rows,offset: index*RegistrationSlot.rowBytes,index: 0)
+            e.setBuffer(warp,offset: base,index: 1)
+            setUniform(Float(sample.smear ?? -1),e,2)
         }
     }
 
@@ -459,14 +487,6 @@ final class MetalComputeEngine: @unchecked Sendable {
             p.cometDecay = Float(exp2(-(input.pts-previous)/4))
         }
         return VideoMetadata(pts: input.pts, intrinsics: input.k, samples: run.ring.drain(), color: p)
-    }
-
-    private func observation(_ input: VideoMetadata, _ slot: RegistrationSlot, _ owned: OwnedMTLTexture) -> Observation {
-        let index = batch.count
-        let aligned = !pyr.isEmpty && gyro.table(input.samples,pts: input.pts,shutter: run.shot.reading.seconds,
-            lens: run.shot.plan.lens,intrinsics: input.intrinsics,destination: slot.rows,first: count+index == 0,
-            offsetBytes: index*RegistrationSlot.rowBytes)
-        return Observation(planes: owned,color: input.color,aligned: aligned,rms: gyro.rms)
     }
 
     private func raw(_ cmd: MTLCommandBuffer, _ still: CapturedStill) throws {
@@ -677,7 +697,7 @@ final class MetalComputeEngine: @unchecked Sendable {
                         }
                         guard let slot = building else { throw CameraFailure("Missing video staging slot.") }
                         let planes = try backlog.load(ticket,into: slot.staging[batch.count])
-                        batch.append(observation(info,slot,planes))
+                        batch.append(Observation(planes: planes,input: info))
                         if batch.count >= LongSettings.batchLimit(control.cadence) || last {
                             try commitBatch(slot,pressure: CapturePressure.current)
                         }
@@ -696,7 +716,7 @@ final class MetalComputeEngine: @unchecked Sendable {
             }
             guard let slot = available.withLock({ $0.popLast() }) else { throw CameraFailure("Missing P010 slot.") }
             let planes = try OwnedMTLTexture(video,cache: cache,ten: true)
-            batch.append(observation(info,slot,planes))
+            batch.append(Observation(planes: planes,input: info))
             try commitBatch(slot,pressure: pressure)
         }
         if last { control.end(.stop) }
@@ -704,20 +724,36 @@ final class MetalComputeEngine: @unchecked Sendable {
 
     private func commitBatch(_ slot: RegistrationSlot, pressure: CapturePressure) throws {
         let control = run.control
-        let observations = batch
         building = nil
-        batch.removeAll(keepingCapacity: true)
         var committed = false
         defer {
             if !committed {
+                batch.removeAll(keepingCapacity: true)
                 available.withLock { $0.append(slot) }
                 slots.signal()
             }
         }
         guard let cmd = queue.makeCommandBuffer() else { throw CameraFailure("Cannot schedule capture.") }
-        for (index,sample) in observations.enumerated() {
-            try registration(cmd,sample,slot,index: index)
+        if !pyr.isEmpty {
+            // Delay row preparation until the batch is staged. Later frames
+            // supply IMU coverage without retaining a camera buffer or waiting.
+            for sample in batch { gyro.append(sample.input.samples) }
+            for index in batch.indices {
+                let input = batch[index].input
+                let warp = gyro.table(pts: input.pts,shutter: run.shot.reading.seconds,
+                    lens: run.shot.plan.lens,intrinsics: input.intrinsics,destination: slot.rows,
+                    first: !referenceReady,offsetBytes: index*RegistrationSlot.rowBytes)
+                batch[index].smear = gyro.smear
+                batch[index].aligned = warp
+                batch[index].rms = gyro.rms
+                batch[index].visualOnly = gyro.visualOnly
+                batch[index].liveK = gyro.liveK
+                batch[index].calibrated = gyro.measuredReadout
+                try registration(cmd,batch[index],slot,index: index)
+            }
         }
+        let observations = batch
+        batch.removeAll(keepingCapacity: true)
         try blend(cmd, slot: slot, batch: observations)
         // Reserve the snapshot until the disk writer has consumed it. Skip a
         // checkpoint under I/O pressure instead of stalling the camera queue.
@@ -746,12 +782,20 @@ final class MetalComputeEngine: @unchecked Sendable {
                 if checkpoint { snapshotFree.signal() }
                 return
             }
-            control.gpuBatch(start: command.gpuStartTime,end: command.gpuEndTime,trace: run.options.diagnostic)
+            control.gpuBatch(start: command.gpuStartTime,end: command.gpuEndTime,frames: observations.count,trace: run.options.diagnostic)
             var accepted = 0
             var lastRMS = 0.0
             for (index,sample) in observations.enumerated() {
-                if sample.aligned && slot.warp.contents().load(fromByteOffset: index*RegistrationSlot.warpBytes+52, as: UInt32.self) != 0 {
-                    control.drop("Registration rejected")
+                let ptr = slot.warp.contents().advanced(by: index*RegistrationSlot.warpBytes)
+                let drop = sample.aligned ? ptr.load(fromByteOffset: 52,as: UInt32.self) : 0
+                if !run.options.tripod {
+                    let before = sample.aligned ? ptr.load(fromByteOffset: 56,as: Float.self) : -1
+                    let after = sample.aligned ? ptr.load(fromByteOffset: 60,as: Float.self) : -1
+                    control.registration(samples: sample.input.samples,smear: sample.smear,pre: before,post: after,
+                                         visualOnly: sample.visualOnly,liveK: sample.liveK,calibrated: sample.calibrated)
+                }
+                if drop != 0 {
+                    control.drop(drop == 1 ? "Intra-frame blur" : (drop == 3 ? "OOB/crop" : "Alignment residual"))
                 } else {
                     accepted += 1
                     lastRMS = sample.rms
@@ -922,7 +966,10 @@ final class MetalComputeEngine: @unchecked Sendable {
                 inFlight.notify(queue: .global(qos: .userInitiated)) { done.resume() }
             }
         }
-        if !run.options.raw { count = run.control.progress.count }
+        if !run.options.raw {
+            count = run.control.progress.count
+            run.control.summarizeVideo(handheld: !run.options.tripod)
+        }
     }
 
     func abort() async {

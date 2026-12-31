@@ -7,7 +7,7 @@ struct OpticalParams {
     float4 k0,k1,k2,k3;
     float4 warp,tangent;
     float4 radial,vignette;
-    float4 noise; // green S, O, ISO crossover, reserved
+    float4 noise; // green S, O, ISO crossover, high-ISO green balance
 };
 struct Calibration {
     float4 black, reciprocalRange, gains;

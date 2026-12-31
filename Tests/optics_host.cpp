@@ -94,6 +94,8 @@ API void process(float *src,float *dest,int width,int height,uint red,float iso,
     Calibration c{};
     c.transform=float3x3(v3(1,0,0),v3(0,1,0),v3(0,0,1));
     c.geometry.z=red;c.gains={r,1,b,1};c.limits={.78353f,.83354f,limit,1};c.optics.noise.z=iso;
+    c.optics.noise.w=mode>=3 ? 1.f : 0.f;
+    if(mode>=3)mode-=2;
     float2 noise={shot,variance};
     for(int y=0;y<height;y+=16)for(int x=0;x<width;x+=16){
         float t[676],green[676];
@@ -108,7 +110,7 @@ API void process(float *src,float *dest,int width,int height,uint red,float iso,
             int i=(4+j/18)*26+4+j%18;
             uint ch=bayer::channel(int2{j%18,j/18},red);
             float v=mode>0?greenVariance(t,i,c.gains[ch],noise):max(1e-12f,variance+shot*max(0.f,t[i]));
-            green[i]=ch==1u?t[i]:(mode==0?legacyGreenAt(t,i,iso,v):greenAt(t,i,iso,v));
+            green[i]=ch==1u?measuredGreen(t,i,c.optics.noise.w,noise,limit):(mode==0?legacyGreenAt(t,i,iso,v):greenAt(t,i,iso,v));
         }
         for(int py=0;py<16;py++)for(int px=0;px<16;px++){
             int i=(py+5)*26+px+5;
@@ -123,16 +125,19 @@ API void process(float *src,float *dest,int width,int height,uint red,float iso,
 API void mosaic(float *src,float *dest,int width,int height,uint red,float iso,float variance){
     process(src,dest,width,height,red,iso,variance,0,1,1,.0069f,1);
 }
-API void reconstruct(uint16_t *src,float *out,int w,int h,float r,float b){
+API void reconstructCFA(uint16_t *src,float *out,int w,int h,float r,float b,uint red){
     Mosaic m{src,w,h};
     Calibration c{};
-    c.gains={r,1,b,.25f};c.geometry.z=3;
+    c.gains={r,1,b,.25f};c.geometry.z=red;
     c.black=(float4)528.f;c.reciprocalRange=(float4)(1.f/3567);
-    c.limits={.78353f,.83354f,0,0};
+    c.limits={red?.78353f:.82453f,red?.83354f:.87716f,0,0};
     for(int y=0;y<h;y++)for(int x=0;x<w;x++){
         int2 p={x,y};
         float v=codeAtSite(m,p,c);
-        out[y*w+x]=inpaint(m,p,v,c)*c.gains[bayer::channel(p,3)];
+        out[y*w+x]=inpaint(m,p,v,c)*c.gains[bayer::channel(p,red)];
     }
+}
+API void reconstruct(uint16_t *src,float *out,int w,int h,float r,float b){
+    reconstructCFA(src,out,w,h,r,b,3);
 }
 API float opposedMean(float a,float b){return bayer::opposed(a,b);}

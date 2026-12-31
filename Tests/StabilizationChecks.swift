@@ -3,11 +3,75 @@ import simd
 
 enum StabilizationChecks {
     static func run() throws {
+        gyro()
         try exposure()
         try raw()
         try Phase12Checks.run()
         try logs()
         print("PASS  Phase 1.1 exposure transitions, sample alignment, DNG color and persistent log recovery")
+    }
+
+    private static func gyro() {
+        let d = LongMath.cameraFromDevice
+        for axis in 0..<3 {
+            var path = GyroPath()
+            var samples = [LrawGyroSample]()
+            for index in 0...100 {
+                var s = LrawGyroSample()
+                s.timestampHostSec = Double(index)/100
+                if axis == 0 { s.rx = 0.025 }
+                if axis == 1 { s.ry = 0.025 }
+                if axis == 2 { s.rz = 0.025 }
+                samples.append(s)
+            }
+            path.append(samples)
+            precondition(path.pose(at: -0.001) == nil && path.pose(at: 1.001) == nil)
+            let relative = path.pose(at: 0.503)!.inverse * path.pose(at: 0.103)!
+            for f in [2980.0,1485.0] {
+                let k = simd_double3x3(columns: (SIMD3(f,0,0),SIMD3(0,f,0),SIMD3(2016,1512,1)))
+                let h = LongMath.projectRotation(relative,destination: k*d,sourceInverse: d.transpose*k.inverse)
+                let v = h * SIMD3<Double>(axis == 2 ? 2116 : 2016,1512,1)
+                let x = v.x/v.z-2016, y = v.y/v.z-1512
+                if axis == 0 { precondition(abs(x-f*tan(0.01)) < 1e-7 && abs(y) < 1e-7) }
+                if axis == 1 { precondition(abs(y+f*tan(0.01)) < 1e-7 && abs(x) < 1e-7) }
+                if axis == 2 { precondition(abs(y-100*sin(0.01)) < 1e-7) }
+            }
+            if axis == 0 {
+                // A 30 px offset at a 2 ms shutter is still sharp. Changing
+                // just the shutter to 125 ms gives 9.31 px of actual smear.
+                let drift = path.smear(start: 0.103,duration: 0.002,focal: 2980)!
+                precondition(abs(drift-0.149)<1e-9 && drift < LongMath.blurLimit)
+                precondition(path.smear(start: 0.103,duration: 0.125,focal: 2980)! > LongMath.blurLimit)
+            }
+        }
+        // Trimming the history must not discard the integrated prefix.
+        var pan = GyroPath()
+        for index in 0...600 {
+            var s = LrawGyroSample()
+            s.timestampHostSec = Double(index)/100
+            s.rx = 0.002
+            pan.append([s])
+        }
+        precondition(abs(pan.pose(at: 6)!.vector.x-sin(0.006))<1e-9)
+        var tremor = GyroPath()
+        var trace = [LrawGyroSample]()
+        for i in 0...100 {
+            var s = LrawGyroSample()
+            s.timestampHostSec = Double(i)/100
+            s.rx = 0.12*sin(16*Double.pi*s.timestampHostSec)
+            trace.append(s)
+        }
+        tremor.append(trace)
+        precondition(abs(tremor.pose(at: 1)!.vector.x)<1e-9)
+        precondition(tremor.smear(start: 0,duration: 1,focal: 2980)! > 200)
+        var gap = LrawGyroSample()
+        gap.timestampHostSec = 1.1
+        tremor.append([gap])
+        precondition(tremor.pose(at: 1.05) == nil && tremor.generation == 1)
+        for fps in [10,15,30] {
+            let budget = LongMath.lockBudget(period: 1/Double(fps),previous: 1/30,shutter: LongPace.exposure(fps))
+            precondition(budget >= 1 && budget <= 6)
+        }
     }
 
     private static func exposure() throws {

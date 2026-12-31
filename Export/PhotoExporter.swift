@@ -6,6 +6,18 @@ import ImageIO
 import Metal
 import UniformTypeIdentifiers
 
+private func shotEXIF(_ tags: [String:Any], _ date: Date) -> [String:Any] {
+    var exif = tags[kCGImagePropertyExifDictionary as String] as? [String:Any] ?? [:]
+    let original = kCGImagePropertyExifSubsecTimeOriginal as String
+    let digitized = kCGImagePropertyExifSubsecTimeDigitized as String
+    let fraction = exif[original] ?? exif[digitized] ??
+        String(format: "%03d",Calendar.current.component(.nanosecond,from: date)/1_000_000)
+    exif[kCGImagePropertyExifSubsecTime as String] = fraction
+    exif[original] = fraction
+    exif[digitized] = exif[digitized] ?? fraction
+    return exif
+}
+
 /// Change only the shot tags when AVFoundation packages the camera HEIC.
 /// Keep the camera's maker notes (including Apple HDR headroom) and attachments.
 private final class CameraTags: NSObject, AVCapturePhotoFileDataRepresentationCustomizer {
@@ -14,6 +26,7 @@ private final class CameraTags: NSObject, AVCapturePhotoFileDataRepresentationCu
 
     nonisolated func replacementMetadata(for photo: AVCapturePhoto) -> [String: Any]? {
         var tags = photo.metadata
+        tags[kCGImagePropertyExifDictionary as String] = shotEXIF(tags,shot.date)
         tags[kCGImagePropertyOrientation as String] = shot.orientation
         tags[kCGImagePropertyGPSDictionary as String] = shot.location?.gps
         var tiff = tags[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
@@ -103,35 +116,69 @@ actor PhotoExporter: PhotoExporting {
             // Keep the processed route even for 12 MP. Admission for the larger
             // request has already succeeded before capture.
             if plan.usesISPGainMap {
-                let data = still.photo.fileDataRepresentation(with: CameraTags(shot)) ?? still.photo.fileDataRepresentation()
-                let source = data.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }
-                let captured = source.flatMap(GainMap.read)
-                LogStore.shared.notice("ISP HDR captured=\(captured?.label ?? (source == nil ? "unreadable" : "none"))")
-                if let captured, let source, let data,
-                   let headroom = HEIFInspector.isoHeadroom(data), headroom >= GainPlanes.threshold,
-                   captured.size == Self.half(delivered) {
-                    guard let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
-                          info[kCGImagePropertyPixelWidth as String] as? Int == delivered.width,
-                          info[kCGImagePropertyPixelHeight as String] as? Int == delivered.height else {
-                        throw CameraFailure("HDR source dimensions differ from the camera image.")
+                // Try the customized and untouched containers independently.
+                // Do not require an 8-bit camera base to already be Main10 when
+                // transplanting a validated auxiliary onto our encoded base.
+                for original in [false,true] {
+                    let data = original ? still.photo.fileDataRepresentation() :
+                        still.photo.fileDataRepresentation(with: CameraTags(shot))
+                    guard let data, let source = CGImageSourceCreateWithData(data as CFData,nil),
+                          let info = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] else {
+                        LogStore.shared.warning("ISP HDR original=\(original) unreadable source")
+                        continue
                     }
-                    if crop.size == delivered,
+                    guard info[kCGImagePropertyPixelWidth as String] as? Int == delivered.width,
+                          info[kCGImagePropertyPixelHeight as String] as? Int == delivered.height else {
+                        LogStore.shared.warning("ISP HDR original=\(original) source differs from \(delivered.label)")
+                        continue
+                    }
+                    guard let captured = GainMap.read(source) else {
+                        LogStore.shared.warning("ISP HDR original=\(original) no auxiliary")
+                        continue
+                    }
+                    let expected = Self.half(delivered)
+                    LogStore.shared.notice("ISP HDR original=\(original) captured=\(captured.label) expected=\(expected.label)")
+                    guard captured.size == expected else {
+                        LogStore.shared.warning("ISP HDR rejected auxiliary size")
+                        continue
+                    }
+                    guard let headroom = HEIFInspector.isoHeadroom(data) else {
+                        LogStore.shared.warning("ISP HDR missing/unsupported ISO item associations, color or headroom")
+                        continue
+                    }
+                    guard headroom >= GainPlanes.threshold else {
+                        LogStore.shared.warning("ISP HDR altH=\(headroom) EV below \(GainPlanes.threshold) EV")
+                        continue
+                    }
+                    if !original, crop.size == delivered,
                        info[kCGImagePropertyDepth as String] as? Int == 10,
                        (info[kCGImagePropertyProfileName as String] as? String)?.contains("P3") == true,
                        let exif = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
                        exif[kCGImagePropertyExifISOSpeedRatings as String] != nil,
+                       exif[kCGImagePropertyExifSubsecTime as String] != nil,
+                       exif[kCGImagePropertyExifSubsecTimeOriginal as String] != nil,
+                       exif[kCGImagePropertyExifSubsecTimeDigitized as String] != nil,
                        CGImageSourceGetType(source) as String? == UTType.heic.identifier,
                        (info[kCGImagePropertyOrientation as String] as? Int ?? 1) == shot.orientation,
                        (info[kCGImagePropertyGPSDictionary as String] != nil) == (shot.location != nil) {
                         try data.write(to: url)
-                        LogStore.shared.notice("ISP native HEIC depth=\(info[kCGImagePropertyDepth as String] as? Int ?? 0)")
+                        LogStore.shared.notice("ISP native Main10 altH=\(headroom) EV")
                         return delivered
                     }
-                    let maker = kCGImagePropertyMakerAppleDictionary as String
-                    makerNotes = info[maker] ?? still.photo.metadata[maker]
-                    gainMap = try? captured.cropped(crop, from: delivered, orientation: shot.orientation)
-                    if gainMap == nil { makerNotes = nil }
+                    do {
+                        let map = try captured.cropped(crop,from: delivered,orientation: shot.orientation)
+                        guard map.size == Self.half(crop.size) else {
+                            LogStore.shared.warning("ISP HDR crop not half resolution")
+                            continue
+                        }
+                        gainMap = map
+                        let maker = kCGImagePropertyMakerAppleDictionary as String
+                        makerNotes = info[maker] ?? still.photo.metadata[maker]
+                        LogStore.shared.notice("ISP HDR attachment altH=\(headroom) EV")
+                        break
+                    } catch { LogStore.shared.warning("ISP HDR crop | \(error.localizedDescription)") }
                 }
+                if gainMap == nil { LogStore.shared.warning("ISP HDR omitted after source checks. Encoding SDR Main10.") }
             }
             guard let cropped = native.cropping(to: CGRect(x: crop.x, y: crop.y,
                                                            width: crop.size.width, height: crop.size.height)) else {
@@ -224,7 +271,7 @@ actor PhotoExporter: PhotoExporting {
         tiff[kCGImagePropertyTIFFOrientation as String] = shot.orientation
         tiff[kCGImagePropertyTIFFCompression as String] = nil
         tiff[kCGImagePropertyTIFFPhotometricInterpretation as String] = nil
-        var exif = metadata[kCGImagePropertyExifDictionary as String] as? [String:Any] ?? [:]
+        var exif = shotEXIF(metadata,shot.date)
         exif[kCGImagePropertyExifPixelXDimension as String] = crop.size.width
         exif[kCGImagePropertyExifPixelYDimension as String] = crop.size.height
         exif[kCGImagePropertyExifColorSpace as String] = 65535
@@ -239,6 +286,7 @@ actor PhotoExporter: PhotoExporting {
         let base = CIImage(cgImage: master).settingProperties(tags)
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         let map = planes?.auxiliary(ctx,p3: p3,linear: linear)
+        if planes != nil && map == nil { LogStore.shared.warning("EDR omitted. Half-size auxiliary failed validation.") }
         if cameraGain == nil {
             var options: [CIImageRepresentationOption:Any] = [quality:0.95]
             if let map { options[.hdrGainMapImage] = map }

@@ -68,7 +68,7 @@ An uncaught Objective-C exception records its name, reason and symbolic stack. F
 
 ## Build and validation
 
-Version 2.0.2 is build 14. Codemagic runs `bash Tests/run.sh` on the macOS host before Xcode. The tests cover capture plans, exposure transitions, DNG tags, Bayer normalization, P3 color, log persistence, both landscape transforms, a 4224 × 3024 Ultra Wide fixture, highlight ramps, gain-map cropping and all five fatal signals in isolated child processes. Hosts with a Metal device also run the production demosaic kernels on padded frames and dark edges. Swift 6 complete concurrency and warnings as errors are enabled. XcodeGen reads `project.yml`. The unsigned arm64 build verifies the executable, icon catalog, Metal library and IPA structure.
+Version 2.0.2 is build 15. See [Build 15 verification](Docs/Build15-Verification.md). Codemagic runs `bash Tests/run.sh` on the macOS host before Xcode. The tests cover capture plans, exposure transitions, DNG tags, Bayer normalization, P3 color, log persistence, both landscape transforms, a 4224 × 3024 Ultra Wide fixture, highlight ramps, gain-map cropping and all five fatal signals in isolated child processes. Hosts with a Metal device also run the production demosaic kernels on padded frames and dark edges. Swift 6 complete concurrency and warnings as errors are enabled. XcodeGen reads `project.yml`. The unsigned arm64 build verifies the executable, icon catalog, Metal library and IPA structure.
 
 The Codemagic M2 workflow listens for pushes to main through the repository webhook. It checks for Xcode 27 and packages a Release build. Download the unsigned LumenRaw.ipa and sign it for the target device. No signing credentials are stored in the project.
 

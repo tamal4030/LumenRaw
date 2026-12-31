@@ -85,7 +85,7 @@ struct CapturePlan: Equatable, Sendable {
     var formats: [OutputKind] { OutputKind.allCases.filter { !high || $0 != .raw } }
     func deliveryNotice(_ delivered: PixelSize) -> String? {
         guard high, delivered.pixels < dimensions.pixels else { return nil }
-        if delivered.photoClass == "12MP" { return "Saved 12 MP · Hardware binned" }
+        if delivered.photoClass == "12MP" { return "Saved 12 MP · 48 MP requested" }
         return "Saved \(delivered.label) · Reduced resolution"
     }
 

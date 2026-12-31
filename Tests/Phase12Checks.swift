@@ -41,7 +41,7 @@ enum Phase12Checks {
             }
         }
         let high = CapturePlan(high: true, format: .heic)
-        precondition(high.deliveryNotice(.gate) == "Saved 12 MP · Hardware binned")
+        precondition(high.deliveryNotice(.gate) == "Saved 12 MP · 48 MP requested")
         precondition(high.deliveryNotice(.high) == nil && CapturePlan().deliveryNotice(.gate) == nil)
         precondition(high.ratio.crop(.gate).size == .gate)
     }

@@ -80,9 +80,11 @@ inline float3 videoP3(float y, float2 c, constant LRLinearizeParams& p) {
 }
 // All warps are inverse gathers in unrotated sensor coordinates. The solver
 // composes its correction in [-1,1] before applying the per-row gyro seed.
-struct WarpState { float3x3 correction; float error; uint drop; float3x3 best; };
+struct WarpState { float3x3 correction; float error; uint drop; float prePx; float postPx; float3x3 best; };
 static_assert(sizeof(WarpState)==112, "WarpState stride");
 static_assert(__builtin_offsetof(WarpState, drop)==52, "WarpState drop");
+static_assert(__builtin_offsetof(WarpState, prePx)==56, "WarpState pre");
+static_assert(__builtin_offsetof(WarpState, postPx)==60, "WarpState post");
 static_assert(__builtin_offsetof(WarpState, best)==64, "WarpState best");
 inline float2 project(float3 v) { return v.xy/v.z; }
 inline float2 warpPoint(float2 uv, device const float* rows, device const WarpState& warp, float2 dim) {
@@ -111,9 +113,10 @@ inline float4 videoPixel(FRead y, FRead uv, uint2 g, constant LRLinearizeParams&
                          device const float* rows, device const WarpState& warp, bool aligned) {
     float2 q=float2(g);
     if (aligned) {
+        if (warp.drop) return float4(0);
         float2 dim=float2(float(y.get_width()),float(y.get_height()));
         q=warpPoint((q+0.5f)/dim,rows,warp,dim);
-        if (warp.drop || !all(isfinite(q)) || any(q<0) || any(q>dim-1)) return float4(0);
+        if (!all(isfinite(q)) || any(q<0) || any(q>dim-1)) return float4(0);
     }
     float l=aligned ? videoCode(y,q,p.is10Bit).x :
         (p.is10Bit ? unpack(y,int2(g),1u).x : y.read(g).r*255.0f);
@@ -198,35 +201,9 @@ kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(
     array<FRead,LR_VIDEO_BATCH_SIZE> luma [[texture(4)]], array<FRead,LR_VIDEO_BATCH_SIZE> chroma [[texture(10)]],
     constant LRLightTrailParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
     device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
-    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]], uint2 size [[threads_per_threadgroup]]) {
-    // Cache a 10x10 UV footprint per 16x16 group and observation. The
-    // center warp only predicts cache placement. Every pixel still uses
-    // its exact row transform and falls back on a cache miss.
-    threadgroup float2 uvTile[600];
-    threadgroup int2 origin[6];
-    bool tiled=color[0].is10Bit==0u && all(size==uint2(16,16));
-    if (tiled) {
-        uint id=tid.x+16u*tid.y;
-        if (id<batch.x) {
-            int2 start=int2((gid-tid)/2u)-1;
-            if ((batch.y & (1u<<id))!=0u) {
-                float2 dim=float2(luma[id].get_width(),luma[id].get_height());
-                float2 center=warpPoint((float2(gid-tid)+8.0f)/dim,rows+id*LR_WIDE_HEIGHT*9,warp[id],dim);
-                if (all(isfinite(center)) && all(center>=0) && all(center<dim))
-                    start=int2(floor(center*0.5f+float2(color[id].chromaOffsetX,-0.25f)))-4;
-            }
-            origin[id]=start;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k=id;k<batch.x*100u;k+=256u) {
-            uint f=k/100u;
-            int2 at=origin[f]+int2(k%10u,(k/10u)%10u);
-            uint2 dim=uint2(chroma[f].get_width(),chroma[f].get_height());
-            uvTile[k]=chroma[f].read(clampU2(at,dim)).xy;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    // Direct, clamped FP32 interpolation. No group-wide UV preload,
+    // dynamic tile origin or synchronization for the six independent warps.
     uint2 evenSite=uint2(2u*gid.x,gid.y), oddSite=evenSite+uint2(1,0);
     float3 bg=p.frameIndex ? bgMean.read(gid).rgb : float3(0);
     float2 stats=p.frameIndex ? float2(bgStats.read(evenSite).r,bgStats.read(oddSite).r) : float2(0);
@@ -237,27 +214,7 @@ kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(
     for (uint i=0; i<batch.x; ++i) {
         bool aligned=(batch.y & (1u<<i))!=0;
         device const float* table=rows+i*LR_WIDE_HEIGHT*9;
-        float4 input;
-        if (tiled) {
-            float2 dim=float2(luma[i].get_width(),luma[i].get_height());
-            float2 at=float2(gid);
-            if (aligned) at=warpPoint((at+0.5f)/dim,table,warp[i],dim);
-            input=float4(0);
-            if (!aligned || (!warp[i].drop && all(isfinite(at)) && all(at>=0) && all(at<=dim-1))) {
-                float y=aligned ? videoCode(luma[i],at,0u).x : luma[i].read(gid).r*255.0f;
-                float2 q=at*0.5f+float2(color[i].chromaOffsetX,-0.25f);
-                int2 local=int2(floor(q))-origin[i];
-                float2 c;
-                if (all(local>=0) && all(local<9)) {
-                    uint j=i*100u+uint(local.x)+10u*uint(local.y);
-                    float2 f=fract(q);
-                    c=mix(mix(uvTile[j],uvTile[j+1],f.x),mix(uvTile[j+10],uvTile[j+11],f.x),f.y)*255.0f;
-                } else c=videoCode(chroma[i],q,0u).xy;
-                input=float4(videoP3(y,c,color[i]),1);
-            }
-        } else {
-            input=videoPixel(luma[i],chroma[i],gid,color[i],table,warp[i],aligned);
-        }
+        float4 input=videoPixel(luma[i],chroma[i],gid,color[i],table,warp[i],aligned);
         trailObservation(input,luma[i],chroma[i],gid,color+i,table,warp+i,aligned,
                          p,trailSum,trailMeta,bg,stats,t,meta,loaded,changed,tau);
     }
@@ -434,67 +391,95 @@ kernel void long_master(device const float4* src [[buffer(0)]], device ushort4* 
 kernel void gyro_luma(FRead y [[texture(0)]], FWrite dst [[texture(1)]],
     constant uint& ten [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     int2 q=int2(g)*2;
+    if (!ten) {
+        uint2 p=uint2(q);
+        float sum=y.read(p).r+y.read(p+1u).r+y.read(p+uint2(0,1)).r+y.read(p+uint2(1,0)).r;
+        dst.write(float4(sum*0.25f),g);
+        return;
+    }
     float f=unpack(y,q,ten).r+unpack(y,q+1,ten).r+
             unpack(y,q+int2(0,1),ten).r+unpack(y,q+int2(1,0),ten).r;
     dst.write(float4(f/(ten ? 4092.0f : 1020.0f)),g);
 }
-kernel void gyro_down(FRead src [[texture(0)]], FWrite dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
-    // Separable binomial, centered at 2g. Fuse the horizontal pass to
-    // avoid an intermediate texture. L1 already centers at sensor 2g+1.
+kernel void gyro_down(FRead src [[texture(0)]], FWrite dst [[texture(1)]], uint2 g [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]], uint2 extent [[threads_per_threadgroup]]) {
+    // A 16x16 output group needs 35x35 inputs, including the binomial
+    // apron. Two passes keep the original FP32 summation order.
+    threadgroup float tile[1225];
+    threadgroup float horizontal[560];
+    uint2 size=uint2(src.get_width(),src.get_height());
+    int2 start=int2(g-tid)*2-2;
+    uint id=tid.y*extent.x+tid.x, count=extent.x*extent.y;
     constexpr float taps[5]={1.0f,4.0f,6.0f,4.0f,1.0f};
-    uint2 size(src.get_width(),src.get_height());
-    float sum=0.0f;
-    for (int j=0;j<5;++j) {
-        float row=0.0f;
-        for (int i=0;i<5;++i) {
-            uint2 at=clampU2(int2(g)*2+int2(i-2,j-2),size);
-            row+=taps[i]*src.read(at).r;
-        }
-        sum+=taps[j]*row;
+    for (uint j=id;j<1225u;j+=count) {
+        int2 p=start+int2(j%35u,j/35u);
+        tile[j]=src.read(clampU2(p,size)).r;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j=id;j<560u;j+=count) {
+        uint p=(j/16u)*35u+2u*(j%16u);
+        float row=0;
+        for (uint i=0;i<5u;i++) row+=taps[i]*tile[p+i];
+        horizontal[j]=row;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum=0;
+    for (uint j=0;j<5u;j++) sum+=taps[j]*horizontal[(2u*tid.y+j)*16u+tid.x];
     dst.write(float4(sum*(1.0f/256.0f)),g);
 }
 
-// A single 8-SIMD-group solve per iteration. Pack 36 upper-triangle Hessian
-// terms, 8 normal-equation terms, SSE and count. All reductions use FP32.
-kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
-    device const float* rows [[buffer(0)]], device WarpState& state [[buffer(1)]],
-    constant uint4& params [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float scratch[368];
-    float accum[46]={0};
+// Distribute 4096 samples over 16 independent threadgroups. Every SIMD
+// group produces one of 128 rows. No pixel thread owns a matrix solve.
+kernel void iclk_terms(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
+    device const float* rows [[buffer(0)]], device const WarpState& state [[buffer(1)]],
+    constant uint4& params [[buffer(2)]], device float* terms [[buffer(3)]],
+    uint k [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     float2 level = float2(float(ref.get_width()),float(ref.get_height()));
     float2 dim = float2(float(params.x), float(params.y));
     // The odd final height is ceil(3024/32). Use the true decimation
     // factor and coordinate origin in both the warp and its Jacobian.
     float stepPx=float(params.w);
-    for (uint k=tid;k<4096;k+=256) {
-        float2 xy=round((float2(float(k%64),float(k/64))+0.5f)*(level-4)/64.0f)+1;
-        float2 uv=(xy*stepPx+1.0f)/dim;
-        float2 q=(warpPoint(uv,rows,state,dim)-0.5f)/stepPx;
-        if (!all(isfinite(q)) || any(q<1) || any(q>level-2)) continue;
-        uint2 at=clamp(uint2(xy),uint2(1),uint2(level)-2u);
-        float err=readBilinearR32F(cur,q)-ref.read(at).r;
-        float dx=(ref.read(at+uint2(1,0)).r-ref.read(at-uint2(1,0)).r)*dim.x*(0.25f/stepPx);
-        float dy=(ref.read(at+uint2(0,1)).r-ref.read(at-uint2(0,1)).r)*dim.y*(0.25f/stepPx);
-        float2 u=uv*2-1;
-        float r=dx*u.x+dy*u.y;
-        float J[8]={dx,dy,dx*u.y,dy*u.x,dx*u.x+r,dy*u.y+r,-r*u.x,-r*u.y};
-        float w=min(1.0f,0.06f/max(abs(err),1e-6f));
-        int n=0;
-        for(int i=0;i<8;i++) {
-            for(int j=i;j<8;j++) accum[n++]+=w*J[i]*J[j];
-            accum[36+i]+=w*J[i]*err;
+    float2 xy=round((float2(float(k%64),float(k/64))+0.5f)*(level-4)/64.0f)+1;
+    float2 uv=(xy*stepPx+1.0f)/dim;
+    float2 q=(warpPoint(uv,rows,state,dim)-0.5f)/stepPx;
+    bool valid=all(isfinite(q)) && all(q>=1) && all(q<=level-2);
+    uint2 at=clamp(uint2(xy),uint2(1),uint2(level)-2u);
+    float err=valid ? readBilinearR32F(cur,q)-ref.read(at).r : 0.0f;
+    float dx=(ref.read(at+uint2(1,0)).r-ref.read(at-uint2(1,0)).r)*dim.x*(0.25f/stepPx);
+    float dy=(ref.read(at+uint2(0,1)).r-ref.read(at-uint2(0,1)).r)*dim.y*(0.25f/stepPx);
+    float2 u=uv*2-1;
+    float r=dx*u.x+dy*u.y;
+    float J[8]={dx,dy,dx*u.y,dy*u.x,dx*u.x+r,dy*u.y+r,-r*u.x,-r*u.y};
+    float w=valid ? min(1.0f,0.06f/max(abs(err),1e-6f)) : 0.0f;
+    device float* line=terms+(k/32u)*46u;
+    int n=0;
+    if (params.z!=3u) {
+        for (int i=0;i<8;i++) {
+            for (int j=i;j<8;j++) {
+                float v=simd_sum(w*J[i]*J[j]);
+                if (lane==0) line[n]=v;
+                n++;
+            }
+            float rhs=simd_sum(w*J[i]*err);
+            if (lane==0) line[36+i]=rhs;
         }
-        accum[44]+=w*err*err; accum[45]+=w;
     }
-    for(int i=0;i<46;i++) {
-        float sum=simd_sum(accum[i]);
-        if(lane==0) scratch[46*group+i]=sum;
+    float loss=simd_sum(w*err*err), support=simd_sum(w);
+    if (lane==0) { line[44]=loss; line[45]=support; }
+}
+
+kernel void iclk(device const float* terms [[buffer(0)]], device WarpState& state [[buffer(1)]],
+    constant uint4& params [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float scratch[184];
+    if (tid<184u) {
+        uint col=tid%46u, block=tid/46u;
+        float sum=0;
+        if (params.z!=3u || col>=44u)
+            for (uint j=block;j<128u;j+=4u) sum+=terms[j*46u+col];
+        scratch[tid]=sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Preserve the summation order, but reduce all 46 columns in parallel.
-    if (tid<46u) for(uint j=1;j<8;j++) scratch[tid]+=scratch[j*46u+tid];
+    if (tid<46u) for(uint j=1;j<4;j++) scratch[tid]+=scratch[j*46u+tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid!=0) return;
     // correction is a trial until this evaluation. Compare only within
@@ -557,12 +542,54 @@ kernel void iclk(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
     update=update*pow(scale,-1.0f/3.0f);
     if (!all(isfinite(update[0])) || !all(isfinite(update[1])) || !all(isfinite(update[2])) ||
         !(abs(update[2].z)>1e-6f)) { state.correction=state.best; return; }
-    if (length(project(update[2])*dim*0.5f)>16.0f) {
-        state.correction=state.best;
-        if (params.z==0u) state.drop=1u;
-        return;
-    }
+    // The first proposal is not a verdict. A bad trial is rolled back
+    // on evaluation. The final gate checks overlap and measured residual.
     state.correction=update;
+}
+
+inline uint registrationDrop(float support, float error, float postPx, float smear) {
+    if (support<0.85f*4096.0f) return 3u;
+    // A negative postPx means insufficient edges for a residual estimate.
+    if (smear>4.0f && postPx>1.0f) return 1u;
+    if (!isfinite(error) || error>=1e9f || !isfinite(postPx) || postPx>1.5f) return 2u;
+    return 0u;
+}
+
+// Measure robust normal-flow error in sensor pixels on textured L1
+// samples. Clip isolated moving subjects at four pixels. No division by
+// noise-floor gradients, no displacement cutoff on an intermediate fit.
+kernel void iclk_quality(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
+    device const float* rows [[buffer(0)]], device WarpState& state [[buffer(1)]],
+    constant float& smear [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float4 sums[8];
+    float4 total(0);
+    float2 dim=float2(4032,3024), level=dim*0.5f;
+    for (uint k=tid;k<4096u;k+=256u) {
+        float2 xy=round((float2(float(k%64),float(k/64))+0.5f)*(level-4)/64.0f)+1;
+        float2 q=(warpPoint((xy*2+1)/dim,rows,state,dim)-0.5f)*0.5f;
+        if (!all(isfinite(q)) || any(q<1) || any(q>level-2)) continue;
+        total.w+=1;
+        uint2 at=uint2(xy);
+        float dx=ref.read(at+uint2(1,0)).r-ref.read(at-uint2(1,0)).r;
+        float dy=ref.read(at+uint2(0,1)).r-ref.read(at-uint2(0,1)).r;
+        float grad=0.25f*length(float2(dx,dy));
+        if (grad<0.015f) continue;
+        float base=ref.read(at).r;
+        total.x+=min(4.0f,abs(cur.read(at).r-base)/grad);
+        total.y+=min(4.0f,abs(readBilinearR32F(cur,q)-base)/grad);
+        total.z+=1;
+    }
+    float4 part=float4(simd_sum(total.x),simd_sum(total.y),simd_sum(total.z),simd_sum(total.w));
+    if (lane==0) sums[group]=part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid!=0) return;
+    float4 result=sums[0];
+    for (uint j=1;j<8;j++) result+=sums[j];
+    bool textured=result.z>=64;
+    state.prePx=textured ? result.x/result.z : -1;
+    state.postPx=textured ? result.y/result.z : -1;
+    state.drop=registrationDrop(result.w,state.error,state.postPx,smear);
 }
 
 kernel void dark_copy(FRead src [[texture(0)]], device float* stack [[buffer(0)]],

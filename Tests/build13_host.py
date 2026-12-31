@@ -28,7 +28,7 @@ def compile_shaders(tmp):
     code += section(header,'constant float3x3 AGX_P3_IN','inline float3 encodeP3')+'}\n'
     code += section(shader,'inline float codeAtSite','kernel void prepareBayer')
     code += section(shader,'inline float lowPass','kernel void demosaicBayer')
-    old = section(shader,'inline float greenAt','inline float2 differencePair')
+    old = section(shader,'inline float greenAt','// At an observed green')
     old = old.replace('max(1.0f-stationary,smoothstep(3.0f*sigma,5.0f*sigma,span))','1.0f-stationary')
     code += old.replace('greenAt','legacyGreenAt').replace('min(1.0f,1.5f*iso)','iso').replace(
         '7.0f*sigma,14.0f*sigma,max(0.5f*same,span)','3.0f*sigma,6.0f*sigma,max(same,span)')

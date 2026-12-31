@@ -41,14 +41,17 @@ enum Phase13Checks {
             if byte == 255 { jpeg.append(0) }
             bits.removeFirst(8)
         }
-        var data = Data([73,73,42,0,8,0,0,0,8,0])
+        var data = Data([73,73,42,0,8,0,0,0,9,0])
         func put(_ n: Int, _ count: Int = 4) {
             for i in 0..<count { data.append(UInt8(truncatingIfNeeded: n >> (8 * i))) }
         }
         let entries = [(256,4224), (257,3024), (258,12), (259,7), (262,32803),
-                       (273,110), (278,3024), (279,jpeg.count)]
+                       (273,130), (278,3024), (279,jpeg.count)]
         for (tag, value) in entries { put(tag, 2); put(4, 2); put(1); put(value) }
+        // Apple leaves NoiseReductionApplied unknown as an unsigned 0/0.
+        put(50935,2); put(5,2); put(1); put(122)
         put(0)
+        put(0); put(0)
         data.append(contentsOf: jpeg)
         return try NativeDNG(data)
     }
@@ -91,6 +94,8 @@ enum Phase13Checks {
         }
         precondition(stats.minimum == 1905 && stats.median == 2168 && stats.maximum == 10214 && stats.usedBits == 0x3fff)
         let dng = try strip(border: 96)
+        let noiseReduction = try dng.tag(50935)
+        precondition(noiseReduction.isEmpty)
         let codes = try dng.referenceCodes(layout: layout, samples: stats)
         precondition(codes == [UInt16](repeating: 542, count: 16))
         let c = try profile(.rggb)

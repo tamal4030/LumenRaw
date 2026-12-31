@@ -132,6 +132,19 @@ inline float greenAt(threadgroup const float* t,int i,float iso,float variance) 
     float stepWeight=smoothstep(0.01f,0.05f,span)*agree*support;
     return mix(clamp(g,lo,hi),c,stepWeight);
 }
+// At an observed green, use the four diagonal greens plus the center.
+// 0.4 + 4*0.15 = 1 and 0.4² + 4*0.15² = 1/4, matching the four axial
+// observations at R/B. Preserve resolved edges and the signed noise floor.
+inline float measuredGreen(threadgroup const float* t,int i,float strength,float2 noise,float floorSigma) {
+    float g=t[i];
+    if (strength<=0.0f) return g;
+    float a=t[i-27],b=t[i+27],c=t[i-25],d=t[i+25];
+    float pooled=0.4f*g+0.15f*(a+b+c+d);
+    float sigma=max(floorSigma,sqrt(max(1e-12f,noise.y+noise.x*max(pooled,0.0f))));
+    float span=max(max(abs(g-a),abs(g-b)),max(abs(g-c),abs(g-d)));
+    float edge=smoothstep(5.0f*sigma,9.0f*sigma,span);
+    return mix(g,pooled,strength*(1.0f-edge));
+}
 inline float2 differencePair(threadgroup const float* t,threadgroup const float* green,
                              int i,int d,float eps) {
     float l=green[i-d],r=green[i+d],g=green[i];
@@ -143,8 +156,8 @@ inline float2 differencePair(threadgroup const float* t,threadgroup const float*
 
 // The eleven-tap binomial has equal mass (512) on each parity. Estimate
 // color differences on independent CFA observations in the existing halo.
-// Project corrections off the camera-space P3 luminance vector so that
-// neither denoising nor defringing changes the signed luminance sample.
+// Project chroma corrections off camera-space P3 luminance. The high-ISO
+// Wide path separately matches flat-field luminance noise across phases.
 inline float2 chromaRow(threadgroup const float* t,int i) {
     constexpr float k[11]={1,10,45,120,210,252,210,120,45,10,1};
     float2 row(0);
@@ -190,6 +203,10 @@ inline float3 cleanChroma(threadgroup const float* t,threadgroup const float2* r
                        dot(c.transform*float3(0,0,1),bayer::p3Luma));
     luma/=max(dot(luma,float3(1)),1e-6f);
     float3 result=rgb+delta-dot(delta,luma);
+    // In flat high-ISO regions the measured red or blue contributes
+    // extra luma variance only at its own phase. Carry the matched green
+    // detail through the same local color estimate, preserving R-G and B-G.
+    result+=c.optics.noise.w*w*(rgb.g-result.g);
     float3 p3=c.transform*result;
     float purple=min(p3.r,p3.b)-p3.g;
     if (purple>0.0f) {
@@ -242,7 +259,7 @@ kernel void demosaicBayer(texture2d<float,access::read> hi [[texture(0)]],
         int2 q=int2(j%18u,j/18u)+4;
         int i=q.y*26+q.x;
         uint channel=bayer::channel(origin+q,c.geometry.z);
-        green[i]=channel==1u ? t[i] :
+        green[i]=channel==1u ? measuredGreen(t,i,c.optics.noise.w,noise,c.limits.z) :
             greenAt(t,i,c.optics.noise.z,greenVariance(t,i,c.gains[channel],noise));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

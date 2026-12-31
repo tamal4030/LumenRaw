@@ -35,6 +35,7 @@ function Invoke-MobileCommand {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $output = [Text.StringBuilder]::new()
     $writer = $null
+    $lastOutput = 0.0
     try {
         if ($Console) {
             $writer = [IO.StreamWriter]::new($consoleFile, $false, $utf8)
@@ -53,6 +54,7 @@ function Invoke-MobileCommand {
                 $pending[$i] = $readers[$i].ReadLineAsync()
                 $line = $line -replace $ansi, ''
                 if ($Console) {
+                    $lastOutput = $clock.Elapsed.TotalSeconds
                     $writer.WriteLine($line)
                     Write-Host $line
                     if ($line -match '\[USB_TEST_START\] run_id=([0-9a-f-]{36})\s') {
@@ -63,6 +65,9 @@ function Invoke-MobileCommand {
                         return $Matches[2]
                     }
                 } else { $null = $output.AppendLine($line) }
+            }
+            if ($Console -and $script:startedRun -and ($clock.Elapsed.TotalSeconds - $lastOutput) -gt 45) {
+                throw 'No console progress for 45 seconds. Checking the on-device manifest.'
             }
             if (!$progress) { Start-Sleep -Milliseconds 25 }
         }
@@ -100,6 +105,40 @@ function Receive-LumenFile {
     if ($Expected -ge 0 -and (Get-Item -LiteralPath $Local).Length -ne $Expected) { throw "Incomplete file $Remote" }
 }
 
+function Wait-LumenManifest {
+    param([string]$Latest, [string]$Finished, [Diagnostics.Stopwatch]$RunClock)
+    # The app publishes report and file lengths before atomically replacing
+    # latest.json. Never snapshot a running manifest or import a previous run.
+    $probe = Join-Path $destination 'manifest.pending'
+    try {
+        do {
+            $manifest = $null
+            try {
+                Receive-LumenFile 'Documents/USBDiagnostics/latest.json' $probe
+                $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $probe | ConvertFrom-Json
+            } catch { Write-Warning "Retrying manifest transfer. $_" }
+            if ($manifest) {
+                if ($manifest.runID -ne $script:startedRun -or $manifest.runID -notmatch '^[0-9a-f-]{36}$') {
+                    throw 'Refusing to import stale USB results.'
+                }
+                if ($manifest.status -in @('pass','fail')) {
+                    if ($finished -and $finished -ne $manifest.status) { throw 'Console and manifest disagree.' }
+                    $finished = $manifest.status
+                    Move-Item -LiteralPath $probe -Destination $latest
+                    break
+                }
+                if ($manifest.status -ne 'running') { throw 'Invalid diagnostic status.' }
+            }
+            if ($runClock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw 'No terminal manifest before timeout.' }
+            if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe }
+            Start-Sleep -Seconds 3
+        } while ($true)
+    } finally {
+        if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe }
+    }
+    return $manifest
+}
+
 $script:afcOnly = $false
 $script:startedRun = $null
 $installed = Invoke-MobileCommand -Arguments @('apps','list','--type','User')
@@ -114,20 +153,18 @@ Write-Host "LumenRaw $Mode on $BundleId"
 Write-Host "Local results in $destination"
 $null = Invoke-MobileCommand -Arguments @('mounter','auto-mount') -Seconds 300
 $finished = $null
+$runClock = [Diagnostics.Stopwatch]::StartNew()
 try {
     try {
         $finished = Invoke-MobileCommand -Arguments @('developer','core-device','launch-application',
             '--kill-existing',$BundleId,'--console','--',"--usb-$Mode") -Console -Seconds $TimeoutSeconds
     } catch {
         if (!$script:startedRun) { throw }
-        Write-Warning "$_ Attempting to recover partial output."
+        Write-Warning "$_ Waiting for the final on-device manifest."
     }
     $latest = Join-Path $destination 'latest.json'
-    Receive-LumenFile 'Documents/USBDiagnostics/latest.json' $latest
-    $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $latest | ConvertFrom-Json
-    if ($manifest.runID -ne $script:startedRun -or $manifest.runID -notmatch '^[0-9a-f-]{36}$') {
-        throw 'Refusing to import stale USB results.'
-    }
+    $manifest = Wait-LumenManifest -Latest $latest -Finished $finished -RunClock $runClock
+    $finished = $manifest.status
     $null = New-Item -ItemType Directory -Path (Join-Path $destination 'images')
     $failed = @()
     foreach ($entry in ($manifest.files.PSObject.Properties | Sort-Object { $_.Value })) {
@@ -136,18 +173,17 @@ try {
             throw "Unexpected diagnostics path $path"
         }
         $expected = [long]$entry.Value
-        if (!$finished -and $path -eq 'session.log') { $expected = -1 }
         try {
             Receive-LumenFile "Documents/USBDiagnostics/$script:startedRun/$path" (Join-Path $destination $path) $expected
         } catch { $failed += $path; Write-Warning "$_" }
     }
     $report = Get-Content -LiteralPath (Join-Path $destination 'report.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($report.runID -ne $script:startedRun) { throw 'Report does not match this launch.' }
+    if ($report.runID -ne $script:startedRun -or $report.status -ne $finished) { throw 'Report does not match this launch.' }
     $report.steps | Select-Object name,status,@{n='Sec';e={[math]::Round($_.seconds,2)}},frames,
         @{n='Drops';e={$_.capture.dropped}},@{n='Buffers';e={$_.capture.outOfBuffers}},
         @{n='GPU p95 ms';e={
-            if ($_.capture.batchMS) {
-                $times = @($_.capture.batchMS | Sort-Object)
+            if ($_.capture.fullBatchMS) {
+                $times = @($_.capture.fullBatchMS | Sort-Object)
                 [math]::Round($times[[int][math]::Ceiling($times.Count*0.95)-1],2)
             }
         }},

@@ -48,6 +48,7 @@ struct LongSettings: Sendable {
     }
     var stallTimeout: Double { raw ? max(10,Double(bracketLimit)*1.5+4) : 10 }
     static let batchSize = Int(LR_VIDEO_BATCH_SIZE)
+    static let registrationTermsBytes = 128*46*MemoryLayout<Float>.stride
     // Longer runs own a separate snapshot. Trade the second GPU batch for
     // six queued frames plus two async write slots and a dedicated read slot.
     static let backlogFrames = batchSize + 3
@@ -73,6 +74,8 @@ struct LongSettings: Sendable {
         let blend = pixels * (calibration ? 5*4+4 : states+16) // train + hot or state + snapshot
         var registration = 0
         if !raw && !tripod && !calibration {
+            // SIMD partials, rolling reference poses and 512 integrated knots.
+            registration += gpuSlots*Self.registrationTermsBytes + 3024*MemoryLayout<simd_quatd>.stride + 512*96
             for i in 1...5 {
                 let div = 1 << i
                 registration += (4032/div) * ((3024+div-1)/div) * 2 * 2
@@ -91,10 +94,10 @@ struct LongSettings: Sendable {
 
     // Avoid a one-photo bracket tail. Keep a three-frame group for
     // odd totals even under reduced pressure when the hardware permits.
-    func bracketSize(completed: Int, maximum: Int, elevated: Bool) -> Int {
+    func bracketSize(completed: Int, maximum: Int, elevated: Bool, fairHeadroom: Bool = false) -> Int {
         let left = calibration ? 5-completed : (seconds == 0 ? bracketLimit : seconds-completed)
         var limit = min(maximum,bracketLimit)
-        if elevated && !calibration { limit = min(limit,left.isMultiple(of: 2) ? 2 : 3) }
+        if elevated && !calibration { limit = min(limit,!fairHeadroom && left.isMultiple(of: 2) ? 2 : 3) }
         let count = min(limit,left)
         return count > 2 && left-count == 1 ? count-1 : max(count,0)
     }
@@ -214,6 +217,10 @@ struct TripodBypass {
 }
 
 enum LongMath {
+    // Eight sensor pixels span four samples even at the finest LK level.
+    // Between 4 and 8 px require visual evidence before rejecting (Wide OIS).
+    static let blurLimit = 8.0
+
     // Portrait device +x points right and +y up. FinderGeometry.sensor
     // maps those axes to -sensor Y and -sensor X. Rear optical Z points in.
     static let cameraFromDevice = simd_double3x3(rows: [
@@ -226,10 +233,28 @@ enum LongMath {
         return max(0,Int(min(intervals.rounded(),Double(Int32.max)))-1-reported)
     }
 
-    // Timestamps are sensor times. Callback arrival can be batched.
-    static func validBracket(_ times: [Double], expected: Int) -> Bool {
+    // Allow for the old preview period, the new cadence and pipeline depth.
+    // This is a deadline only. A stable lock normally returns much earlier.
+    static func lockBudget(period: Double, previous: Double, shutter: Double) -> Double {
+        let old = previous.isFinite ? previous.bounded(0...1) : period
+        return min(6, max(1, 2*old + 4*period + shutter + 0.25))
+    }
+
+    // Only a recorded request boundary can include serialized drain and rearm.
+    static func validBracket(_ times: [Double], expected: Int, groups: [Int] = []) -> Bool {
         guard expected > 1, times.count == expected, times.allSatisfy(\.isFinite) else { return false }
-        return zip(times,times.dropFirst()).allSatisfy { (0.98...1.5).contains($0.1 - $0.0) }
+        var start = 0
+        for count in groups.isEmpty ? [expected] : groups {
+            guard count >= 2, count <= Int(LR_MAX_BRACKET_PER_CALL), count <= expected-start else { return false }
+            for index in start..<(start+count) where index > 0 {
+                let gap = times[index]-times[index-1]
+                // Five-shot smoke max 1.662 s. Extended, checkpointed runs reached 2.104 s.
+                let limit = index == start ? (expected <= 5 ? 1.75 : 2.2) : 1.05
+                guard (0.98...limit).contains(gap) else { return false }
+            }
+            start += count
+        }
+        return start == expected
     }
 
     static func displayScale(median: Float, frames: Int) -> Float {

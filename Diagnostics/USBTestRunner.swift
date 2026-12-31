@@ -155,7 +155,8 @@ actor USBTestRunner {
         }
         source = nil
         await engine.stop()
-        report.status = report.errors.isEmpty && !report.steps.isEmpty ? "pass" : "fail"
+        let complete = !report.steps.isEmpty && report.steps.allSatisfy { $0.status == "pass" }
+        report.status = report.errors.isEmpty && complete ? "pass" : "fail"
         do {
             line("ARTIFACT", "path=report.json")
             line("ARTIFACT", "path=probes.json")
@@ -389,7 +390,7 @@ actor USBTestRunner {
     private func inspect(_ url: URL, _ stats: LinearP3Stats?) throws {
         current.linearP3 = stats
         line("ARTIFACT", "path=images/\(url.lastPathComponent)")
-        let image = try USBInspection.inspect(url, stats: stats)
+        let image = try autoreleasepool { try USBInspection.inspect(url, stats: stats) }
         current.image = image
         let expectedDepth = url.pathExtension == "heic" ? 10 : 16
         if image.depth != expectedDepth || image.width != 4032 || image.height != 3024 ||
@@ -450,7 +451,7 @@ actor USBTestRunner {
                 current.errors.append("Incomplete or rejected consecutive RAW brackets.")
             }
             let times = metrics.rawTimestamps
-            if !LongMath.validBracket(times, expected: image.frames) {
+            if !LongMath.validBracket(times,expected: image.frames,groups: metrics.brackets) {
                 current.errors.append("Missing or irregular one-second RAW bracket timestamps.")
             }
             let target = iso ?? metrics.requestedISO ?? 0
@@ -458,23 +459,34 @@ actor USBTestRunner {
                 current.errors.append("RAW EXIF does not confirm the requested ISO.")
             }
         } else {
+            if metrics.fps < options.targetFPS {
+                if metrics.startThermal >= ProcessInfo.ThermalState.fair.rawValue {
+                    current.status = "thermal-degraded"
+                } else {
+                    current.status = metrics.startPressure >= CapturePressure.fair.rawValue ? "pressure-degraded" : "exposure-limited"
+                }
+                current.warnings.append("Started at \(metrics.fps) fps, pressure=\(metrics.startPressure) thermal=\(metrics.startThermal). \(options.targetFPS) fps gate untested.")
+            }
             let expected = metrics.fps*options.seconds
             let period = 1.0/Double(max(metrics.fps,1))
-            if metrics.format == "420f" {
-                let size = LongSettings.batchLimit(metrics.fps)
-                if metrics.gpuBatches != (expected+size-1)/size || metrics.queuedFrames != 0 || metrics.gpuSeconds <= 0 {
-                    current.errors.append("Unexpected GPU batch count or undrained video queue.")
+            let size = metrics.batchSize
+            if metrics.gpuBatches != (expected+size-1)/size || metrics.queuedFrames != 0 || metrics.gpuSeconds <= 0 {
+                current.errors.append("Unexpected GPU batch count or undrained video queue.")
+            }
+            if metrics.batchMS.count != metrics.gpuBatches || metrics.batchMS.contains(where: { !$0.isFinite || $0 <= 0 }) {
+                current.errors.append("Incomplete GPU timing trace.")
+            } else if metrics.fullBatchMS.count != expected/size || metrics.fullBatchMS.isEmpty {
+                current.errors.append("Missing complete GPU batches.")
+            } else {
+                let sorted = metrics.fullBatchMS.sorted()
+                let p95 = sorted[Int(ceil(Double(sorted.count)*0.95))-1]
+                let budget = 900 * Double(size) * period
+                if p95 >= budget {
+                    current.errors.append("\(style.title) full batch p95 \(p95) ms exceeds \(budget) ms at \(metrics.fps) fps.")
                 }
-                if metrics.batchMS.count != metrics.gpuBatches || metrics.batchMS.contains(where: { !$0.isFinite || $0 <= 0 }) {
-                    current.errors.append("Incomplete GPU timing trace.")
-                } else if style == .lightTrails && metrics.fps == 30 && !metrics.batchMS.isEmpty {
-                    let sorted = metrics.batchMS.sorted()
-                    let p95 = sorted[Int(ceil(Double(sorted.count)*0.95))-1]
-                    if p95 >= 180 { current.errors.append("Trails batch p95 reached \(p95) ms.") }
-                }
-                if metrics.spilledFrames > 0 {
-                    current.warnings.append("Temporary video staging used for \(metrics.spilledFrames) frames. Check sustained throughput.")
-                }
+            }
+            if metrics.spilledFrames > 0 {
+                current.errors.append("Temporary video staging used for \(metrics.spilledFrames) frames. Check sustained throughput.")
             }
             if metrics.fps <= 0 || metrics.currentFPS != metrics.fps || image.frames != expected ||
                 metrics.deliveredFrames != expected || metrics.dropped != 0 || metrics.maxFrameGapMS > 1500*period ||

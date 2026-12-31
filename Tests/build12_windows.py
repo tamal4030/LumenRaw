@@ -70,7 +70,21 @@ assert 'sizeof(WarpState)==112' in shader and 'static let warpBytes = 112' in sw
 scratch = re.findall(r'threadgroup float \w+\[(\d+)\]', shader)
 assert scratch and sum(map(int, scratch))*4 <= 32768
 assert 'bulb_video' not in shader+swift
-assert 'threadgroup float2 uvTile[600]' in shader and 'threadgroup int2 origin[6]' in shader
+assert 'uvTile' not in shader and 'iclk_terms' in shader and 'iclk_quality' in shader
+for name, terms in [('iclk_terms', ['rows','state','params','terms']), ('iclk',['terms','state','params']),
+                    ('iclk_quality',['rows','state','smear'])]:
+    signature = shader.split('kernel void '+name+'(')[1].split(') {')[0]
+    for i,term in enumerate(terms):
+        assert f'{term} [[buffer({i})]]' in signature
+    assert f'encode(cmd,"{name}"' in swift
+assert 'buffer(LongSettings.registrationTermsBytes)' in swift and 'offset: base,index: 1' in swift
+assert '128*46*MemoryLayout<Float>.stride' in swift
+assert 'terms+(k/32u)*46u' in shader and 'state.threadExecutionWidth == 32' in cache
+assert 'guard !pyr.isEmpty' in swift and 'terms: opt.tripod ? nil' in swift
+assert 'if !opt.raw && !opt.tripod && !opt.calibration' in swift
+assert 'if !options.tripod && !options.calibration' in swift
+assert 'Double(size) * period' in swift and 'thermal-degraded' in swift
+assert settings['CURRENT_PROJECT_VERSION']=='15' and settings['MARKETING_VERSION']=='2.0.2'
 assert 'state.staticThreadgroupMemoryLength <= 32768' in cache
 assert all(term not in swift for term in ['.jpeg', '.tiff', 'case flat =', 'formats[54]', 'import CoreML'])
 assert swift.count('CIContext(mtlDevice:') == 1

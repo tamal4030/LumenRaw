@@ -13,6 +13,55 @@ enum StreamCode {
 
 enum CaptureExit: Sendable { case running, stop, discard, interrupted }
 
+// Fixed storage even for an open shutter. Quantiles resolve 0.001 rad/s
+// and 0.01 px. Keep the unquantized mean and maximum separately.
+private struct CaptureDistribution {
+    let scale: Double
+    private var bins: [Int]
+    private var sum = 0.0
+    private(set) var count = 0
+    private(set) var peak = 0.0
+    init(scale: Double, capacity: Int = 1025) {
+        self.scale = scale
+        bins = [Int](repeating: 0,count: capacity)
+    }
+    mutating func add(_ value: Double) {
+        guard value.isFinite, value >= 0 else { return }
+        let index = Int(min(Double(bins.count-1),(value*scale).rounded()))
+        bins[index] += 1
+        count += 1
+        sum += value
+        peak = max(peak,value)
+    }
+    var mean: Double? { count == 0 ? nil : sum/Double(count) }
+    var p95: Double? {
+        guard count > 0 else { return nil }
+        var rank = Int(ceil(0.95*Double(count)))
+        for (index,n) in bins.enumerated() {
+            rank -= n
+            if rank <= 0 { return Double(index)/scale }
+        }
+        return nil
+    }
+}
+
+struct RegistrationMetrics: Sendable, Codable {
+    var gyroHz: Double?
+    var meanRadSec: Double?
+    var p95RadSec: Double?
+    var maxSmearPx: Double?
+    var p95SmearPx: Double?
+    var preMaxPx: Double?
+    var preP95Px: Double?
+    var postMaxPx: Double?
+    var postP95Px: Double?
+    var residualFrames = 0
+    var visualOnlyFrames = 0
+    var estimatedIntrinsics = 0
+    var estimatedReadout = 0
+    var missingShutterCoverage = 0
+}
+
 final class ExposureControl: Sendable {
     private struct State {
         var exit = CaptureExit.running
@@ -27,6 +76,15 @@ final class ExposureControl: Sendable {
         var metrics = CaptureMetrics()
         var firstGPUStart: Double?
         var lastGPUEnd = 0.0
+        // Round up to 0.25 ms in manual logs. Tests keep the exact trace.
+        var batchTime = CaptureDistribution(scale: 4,capacity: 4097)
+        var speed = CaptureDistribution(scale: 1000)
+        var blur = CaptureDistribution(scale: 100)
+        var before = CaptureDistribution(scale: 100)
+        var after = CaptureDistribution(scale: 100)
+        var firstGyro = Double.infinity
+        var lastGyro = -Double.infinity
+        var registration = RegistrationMetrics()
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     var exit: CaptureExit { state.withLock { $0.exit } }
@@ -107,7 +165,7 @@ final class ExposureControl: Sendable {
             if spilled { $0.metrics.spilledFrames += 1 }
         }
     }
-    func gpuBatch(start: Double, end: Double, trace: Bool) {
+    func gpuBatch(start: Double, end: Double, frames: Int, trace: Bool) {
         guard start.isFinite, end.isFinite, start > 0, end >= start else { return }
         let seconds = end - start
         state.withLock {
@@ -116,6 +174,10 @@ final class ExposureControl: Sendable {
             $0.firstGPUStart = first
             $0.lastGPUEnd = max($0.lastGPUEnd,end)
             $0.metrics.gpuSpanSeconds = $0.lastGPUEnd - first
+            if frames == $0.metrics.batchSize {
+                $0.batchTime.add(ceil(seconds*4000)/4)
+                if trace { $0.metrics.fullBatchMS.append(seconds*1000) }
+            }
             if trace { $0.metrics.batchMS.append(seconds*1000) }
             $0.metrics.gpuBatches += 1
             $0.metrics.gpuSeconds += seconds
@@ -136,9 +198,11 @@ final class ExposureControl: Sendable {
         }
         if warn { LogStore.shared.warning("LONG EXP exposure lock drifted to \(seconds)s ISO \(iso)") }
     }
-    func setTarget(_ pace: LongPace, physicalND: Bool) {
+    func setTarget(_ pace: LongPace, physicalND: Bool, pressure: CapturePressure) {
         state.withLock {
             $0.target = pace
+            $0.metrics.startPressure = pressure.rawValue
+            $0.metrics.startThermal = ProcessInfo.processInfo.thermalState.rawValue
             $0.metrics.requestedISO = pace.iso
             $0.metrics.requestedShutter = pace.seconds
             $0.metrics.meterExcessEV = pace.excessStops
@@ -157,15 +221,59 @@ final class ExposureControl: Sendable {
         }
     }
     func drop(_ reason: String, reported: Bool = false) {
-        let count = state.withLock { s in
+        state.withLock { s in
             if reported { s.reportedGaps += 1 }
             s.metrics.dropped += 1
-            s.metrics.dropReasons[reason, default: 0] += 1
+            s.metrics.dropReasons[reason,default: 0] += 1
             if reason.contains("OutOfBuffers") { s.metrics.outOfBuffers += 1 }
-            return s.metrics.dropped
         }
-        if count <= 4 || count.isMultiple(of: 100) {
-            LogStore.shared.warning("LONG EXP dropped \(count) | \(reason)")
+    }
+    func registration(samples: [LrawGyroSample], smear: Double?, pre: Float, post: Float,
+                      visualOnly: Bool, liveK: Bool, calibrated: Bool) {
+        state.withLock { s in
+            for v in samples where v.timestampHostSec.isFinite {
+                s.speed.add(simd_length(SIMD3(v.rx,v.ry,v.rz)))
+                s.firstGyro = min(s.firstGyro,v.timestampHostSec)
+                s.lastGyro = max(s.lastGyro,v.timestampHostSec)
+            }
+            if let smear { s.blur.add(smear) } else { s.registration.missingShutterCoverage += 1 }
+            s.before.add(Double(pre))
+            s.after.add(Double(post))
+            if visualOnly { s.registration.visualOnlyFrames += 1 }
+            if !liveK { s.registration.estimatedIntrinsics += 1 }
+            if !calibrated { s.registration.estimatedReadout += 1 }
+        }
+    }
+    // Called after the last completion handler, including stop and abort.
+    func summarizeVideo(handheld: Bool) {
+        let metrics = state.withLock { s -> CaptureMetrics in
+            s.metrics.fullBatchP95MS = s.batchTime.p95
+            if handheld {
+                var r = s.registration
+                if s.lastGyro > s.firstGyro && s.speed.count > 1 {
+                    r.gyroHz = Double(s.speed.count-1)/(s.lastGyro-s.firstGyro)
+                }
+                r.meanRadSec = s.speed.mean
+                r.p95RadSec = s.speed.p95
+                r.maxSmearPx = s.blur.count > 0 ? s.blur.peak : nil
+                r.p95SmearPx = s.blur.p95
+                r.residualFrames = s.after.count
+                r.preMaxPx = s.before.count > 0 ? s.before.peak : nil
+                r.postMaxPx = s.after.count > 0 ? s.after.peak : nil
+                r.preP95Px = s.before.p95
+                r.postP95Px = s.after.p95
+                s.metrics.registration = r
+            }
+            return s.metrics
+        }
+        let timing = metrics.fullBatchP95MS.map { $0 >= 1024 ? ">=1024" : String($0) } ?? "n/a"
+        let summary = "LONG EXP delivered=\(metrics.deliveredFrames) accepted=\(metrics.measuredFrames) dropped=\(metrics.dropped) " +
+            "reasons=\(metrics.dropReasons) fps=\(metrics.fps)->\(metrics.currentFPS) spills=\(metrics.spilledFrames) " +
+            "fullBatchP95MS=\(timing) maxBatchMS=\(metrics.maxBatchMS)"
+        if metrics.dropped > 0 { LogStore.shared.warning(summary) }
+        else { LogStore.shared.notice(summary) }
+        if let r = metrics.registration, let bytes = try? JSONEncoder().encode(r) {
+            LogStore.shared.notice("Handheld \(String(decoding: bytes,as: UTF8.self))")
         }
     }
     // Return the same prefix that was published, inside one critical section.
@@ -203,6 +311,13 @@ final class ExposureControl: Sendable {
 
 struct CaptureMetrics: Sendable, Codable {
     var format = ""
+    var registration: RegistrationMetrics?
+    var startPressure = 0
+    var startThermal = 0
+    var fullBatchP95MS: Double?
+    // P010 passes a single owned CVMetalTexture pair straight through.
+    var batchSize: Int { format == "420f" ? LongSettings.batchLimit(fps) : 1 }
+    var fullBatchMS = [Double]()
     var batchMS = [Double]()
     var brackets = [Int]()
     var bracketErrors = 0

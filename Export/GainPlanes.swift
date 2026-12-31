@@ -18,7 +18,10 @@ struct GainPlanes: Sendable {
 
     static func make(_ address: UnsafeRawPointer, rowBytes: Int, size: PixelSize) -> Self? {
         let width = size.width/2, height = size.height/2
-        guard width*2 == size.width, height*2 == size.height, rowBytes >= size.width*8 else { return nil }
+        guard width*2 == size.width, height*2 == size.height, rowBytes >= size.width*8 else {
+            LogStore.shared.warning("EDR omitted. Invalid half-size geometry or row stride.")
+            return nil
+        }
         let pixels = address.assumingMemoryBound(to: SIMD4<UInt16>.self)
         let stride = rowBytes/8
         // A gain below 2^0.15 cannot give 0.15 EV of alternate
@@ -31,7 +34,10 @@ struct GainPlanes: Sendable {
                 break search
             }
         }
-        guard exceedsSDR else { return nil }
+        guard exceedsSDR else {
+            LogStore.shared.notice("EDR omitted. No pixel reaches \(threshold) EV of gain.")
+            return nil
+        }
         let bytes = width*height*8
         let reserve = 2*bytes+384*1024*1024
         let footprint = LRProcessFootprint()
@@ -76,7 +82,10 @@ struct GainPlanes: Sendable {
                 }
             }
         }
-        guard Double(peak) >= exp2(threshold) else { return nil }
+        guard Double(peak) >= exp2(threshold) else {
+            LogStore.shared.notice("EDR omitted. Half-size peak \(peak) below \(threshold) EV headroom.")
+            return nil
+        }
         return GainPlanes(size: PixelSize(width: width,height: height),base: base,alternate: alternate)
     }
 

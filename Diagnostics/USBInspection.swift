@@ -100,6 +100,12 @@ enum USBInspection {
                 kCGImagePropertyExifLensMake,kCGImagePropertyExifLensModel,kCGImagePropertyExifLensSpecification,
                 kCGImagePropertyExifFNumber,kCGImagePropertyExifFocalLength,kCGImagePropertyExifFocalLenIn35mmFilm,
                 kCGImagePropertyExifExposureBiasValue,kCGImagePropertyExifWhiteBalance,kCGImagePropertyExifColorSpace]
+            if url.pathExtension == "heic" {
+                for key in [kCGImagePropertyExifSubsecTime,kCGImagePropertyExifSubsecTimeOriginal,
+                            kCGImagePropertyExifSubsecTimeDigitized] where exif?[key as String] == nil {
+                    throw CameraFailure("Missing HEIC subsecond tag \(key).")
+                }
+            }
             var missing = requiredTIFF.map { $0 as String }.filter { tiff?[$0] == nil }
             missing += requiredEXIF.map { $0 as String }.filter { exif?[$0] == nil }
             let gain = url.pathExtension == "heic" ? GainMap.read(source) : nil
@@ -338,7 +344,10 @@ extension USBInspection {
         let cache = try PipelineCache.shared()
         let device = cache.device
         let error = CameraFailure("Cannot run the Metal highlight patches.")
-        let w = 80, h = 8
+        // Centers are multiples of the production 15 px sampling stride.
+        // Half a patch covers the five-site CFA halo plus ray and neighbor (5+16+1).
+        let spacing = 45, h = 8
+        let w = spacing*5 + 23
         let region = MTLRegionMake2D(0,0,w,h)
         guard let cmd = cache.exportQueue.makeCommandBuffer() else { throw error }
         func texture(_ format: MTLPixelFormat, height: Int = 8) throws -> MTLTexture {
@@ -371,7 +380,7 @@ extension USBInspection {
         for y in 0..<h {
             for x in 0..<w {
                 let site = ((y%2)*2+x%2) ^ Int(red)
-                let code = patches[(x+7)/15][site == 3 ? 2 : min(site,1)]
+                let code = patches[(x+spacing/2)/spacing][site == 3 ? 2 : min(site,1)]
                 words.append(UInt16(((528+code*3567)*4).rounded()))
             }
         }
@@ -382,7 +391,7 @@ extension USBInspection {
         let limits = SIMD4<Float>(safe,clip,0.001875,clip)
         var calibration = Calibration(black: SIMD4(repeating: 528),reciprocalRange: SIMD4(repeating: 1.0/3567),
             gains: gains,transform: matrix,geometry: SIMD4(0,0,red,1),limits: limits)
-        let samples = try buffer(patches.count*16)
+        let samples = try buffer(((w+14)/15)*16)
         let frame = try texture(.r32Float), dark = try texture(.r32Float,height: 48)
         let rgb = try texture(.rgba32Float)
         func prepare(_ input: MTLTexture) throws {
@@ -418,7 +427,7 @@ extension USBInspection {
         // Patch four only reaches the safety knee in frame one. Clear it for
         // exposures two and three so dividing by N loses the evidence.
         let dimRaw = try texture(.r16Uint)
-        for i in words.indices where (53..<68).contains(i%w) { words[i] = 528*4 }
+        for i in words.indices where abs(i%w-4*spacing) <= spacing/2 { words[i] = 528*4 }
         words.withUnsafeBytes { dimRaw.replace(region: region,mipmapLevel: 0,withBytes: $0.baseAddress!,bytesPerRow: w*2) }
         for i in 0..<3 {
             if i == 1 {
@@ -461,16 +470,17 @@ extension USBInspection {
         let additive = scene.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         let encoded = master.contents().assumingMemoryBound(to: SIMD4<UInt16>.self)
         var peak: Float = 0
-        states[3].getBytes(&peak,bytesPerRow: 4,from: MTLRegionMake2D(60,0,1,1),mipmapLevel: 0)
+        states[3].getBytes(&peak,bytesPerRow: 4,from: MTLRegionMake2D(4*spacing,0,1,1),mipmapLevel: 0)
         guard abs(peak-safe) < 0.0001 else { throw CameraFailure("Transient Bulb highlight was lost.") }
         var worst = SIMD2<Float>(repeating: 1)
         for i in patches.indices {
-            let x = i*15
+            let x = i*spacing
+            let sample = linear[x/15]
             let multiplier: Float = i == 4 ? 1 : 3
-            guard abs(additive[x].y-multiplier*linear[i].y) < 0.001 else { throw CameraFailure("Incorrect Bulb photon sum.") }
-            let light = SIMD3(linear[i].x,linear[i].y,linear[i].z)
+            guard abs(additive[x].y-multiplier*sample.y) < 0.001 else { throw CameraFailure("Incorrect Bulb photon sum.") }
+            let light = SIMD3(sample.x,sample.y,sample.z)
             if i == 3 {
-                worst.x = try max(worst.x,ratio(linear[i]),ratio(SIMD4<Float>(pixels[x])/65535))
+                worst.x = try max(worst.x,ratio(sample),ratio(SIMD4<Float>(pixels[x])/65535))
                 worst.y = try max(worst.y,ratio(additive[x]),ratio(SIMD4<Float>(encoded[x])/65535))
             } else {
                 guard light.max()-light.min() > 0.05,

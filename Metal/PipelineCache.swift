@@ -27,7 +27,7 @@ final class PipelineCache: @unchecked Sendable {
         var states = [String: MTLComputePipelineState]()
         for name in ["liveHistogram", "prepareBayer", "demosaicBayer", "resolveBayer", "developBayer", "highlightRamp", "long_master",
                      "linearize_raw_bayer", "gyro_luma",
-                     "video_trails_batch", "video_smooth_batch", "gyro_down", "iclk",
+                     "video_trails_batch", "video_smooth_batch", "gyro_down", "iclk_terms", "iclk", "iclk_quality",
                      "longexp_bulb_accumulate_ds", "resolve_snapshot", "dark_copy", "dark_median", "dark_cells"] {
             guard let function = library.makeFunction(name: name) else {
                 LogStore.shared.error("Missing Metal function \(name)")
@@ -35,7 +35,7 @@ final class PipelineCache: @unchecked Sendable {
             }
             let state = try gpu.makeComputePipelineState(function: function)
             guard state.maxTotalThreadsPerThreadgroup >= 256, state.staticThreadgroupMemoryLength <= 32768,
-                  name != "iclk" || state.threadExecutionWidth == 32 else {
+                  !name.hasPrefix("iclk") || state.threadExecutionWidth == 32 else {
                 throw CameraFailure("Unsupported Metal thread group size.")
             }
             states[name] = state

@@ -123,8 +123,7 @@ def build_phase2():
     # Apply 60 frames of comet decay (2.0 s = half-life/2 -> factor = sqrt(0.5))
     decay_steps = 60
     for _ in range(decay_steps):
-        Z *= gamma_d
-        T_sum = [v * gamma_d for v in T_sum]
+        # Decay the log anchor once. Z and T_sum are normalized by exp(m).
         dY_peak *= gamma_d
         m += math.log(gamma_d)
     # Frame 61: new dimmer amber streak hits

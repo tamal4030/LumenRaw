@@ -19,10 +19,10 @@ enum Phase2VectorTests {
         precondition(MemoryLayout<LRSparseDarkEntry>.stride == 8)
         for seconds in LongSettings.durations {
             let plan = LongSettings(style: .lowLightBulb,seconds: seconds)
-            for elevated in [false,true] {
+            for (elevated,headroom) in [(false,false),(true,false),(true,true)] {
                 var frames = 0
                 while frames < (seconds == 0 ? 60 : seconds) {
-                    let n = plan.bracketSize(completed: frames,maximum: 5,elevated: elevated)
+                    let n = plan.bracketSize(completed: frames,maximum: 5,elevated: elevated,fairHeadroom: headroom)
                     precondition((2...4).contains(n))
                     frames += n
                 }
@@ -101,7 +101,10 @@ enum Phase2VectorTests {
         precondition(abs(auto.iso - 1.05*exp2(6.52)) < 0.00001 && auto.seconds == 1)
         precondition(options.pacing(base,controls: Controls(),lens: .wide,minimumFPS: 1).iso == 35)
         precondition(LongMath.validBracket([284855.815899041,284856.816010041,284857.81612725],expected: 3))
-        precondition(LongMath.validBracket([1,2.3,3.6],expected: 3))
+        precondition(!LongMath.validBracket([1,2.3,3.6],expected: 3))
+        precondition(LongMath.validBracket([1,2,3,4.662,5.662],expected: 5,groups: [3,2]))
+        precondition(!LongMath.validBracket([1,2,3,4.662,5.662],expected: 5,groups: [2,3]))
+        precondition(!LongMath.validBracket([1,2,3,5,6],expected: 5,groups: [3,2]))
         for bad: [Double] in [[1,2],[1,2,2],[1,1.9,3],[1,2,4],[1,2,.nan]] {
             precondition(!LongMath.validBracket(bad,expected: 3))
         }
