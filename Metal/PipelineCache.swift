@@ -34,8 +34,9 @@ final class PipelineCache: @unchecked Sendable {
                 throw CameraFailure("A camera shader is unavailable.")
             }
             let state = try gpu.makeComputePipelineState(function: function)
-            guard state.maxTotalThreadsPerThreadgroup >= 256, state.staticThreadgroupMemoryLength <= 32768,
-                  !name.hasPrefix("iclk") || state.threadExecutionWidth == 32 else {
+            let requiredThreads = name.hasPrefix("video_") ? 64 : 256
+            guard state.maxTotalThreadsPerThreadgroup >= requiredThreads, state.staticThreadgroupMemoryLength <= 32768,
+                  !(name.hasPrefix("iclk") || name.hasPrefix("video_")) || state.threadExecutionWidth == 32 else {
                 throw CameraFailure("Unsupported Metal thread group size.")
             }
             states[name] = state

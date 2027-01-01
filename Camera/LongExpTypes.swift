@@ -230,7 +230,7 @@ struct LongPace: Sendable {
         let period = 1 / Double(fps)
         let requested = seconds.bounded(minimum...min(maximum,period))
         var time = requested
-        if requested >= 0.015, requested < Self.exposure(fps), requested <= 0.1 {
+        if requested >= 0.015, requested < Self.exposure(fps) {
             let nearest = 1 / (1 / requested).rounded()
             time = min(Self.exposure(fps),nearest).bounded(minimum...min(maximum,period))
         }
@@ -369,7 +369,9 @@ enum LongCodec {
         var h = source
         h.magicLo = LR_CKPT_MAGIC_LO
         h.magicHi = LR_CKPT_MAGIC_HI
-        h.version = 1
+        // Version is outside the header CRC. Require a matching protected
+        // codec identifier and stored length in the formerly reserved tail.
+        h.version = source.version == 2 ? 2 : 1
         h.payloadCRC32C = crc
         let checksum = withUnsafeBytes(of: h) { LRCRC32C(0, $0.baseAddress!.advanced(by: 16), 112) }
         h.headerCRC32C = checksum
@@ -380,10 +382,14 @@ enum LongCodec {
         let invalid = CameraFailure("Damaged long exposure checkpoint.")
         guard bytes.count == 128 else { throw invalid }
         let h = bytes.withUnsafeBytes { $0.loadUnaligned(as: LrawCheckpointHeader.self) }
-        guard h.version == 1, h.magicLo == LR_CKPT_MAGIC_LO, h.magicHi == LR_CKPT_MAGIC_HI,
+        guard h.width > 0, h.width <= 4032, h.height > 0, h.height <= 3024,
+              h.payloadByteCount == UInt64(h.width) * UInt64(h.height) * 16 else { throw invalid }
+        let legacy = h.version == 1 && h.reserved.0 == 0 && h.reserved.1 == 0 && h.reserved.2 == 0
+        let chunks = (UInt64(h.width)*UInt64(h.height)+16383)/16384
+        let packed = h.version == 2 && h.reserved.0 == 1 && h.reserved.2 == 0 &&
+            h.reserved.1 >= chunks*5 && h.reserved.1 <= h.payloadByteCount + chunks*5
+        guard legacy || packed, h.magicLo == LR_CKPT_MAGIC_LO, h.magicHi == LR_CKPT_MAGIC_HI,
               Self.header(h, crc: h.payloadCRC32C) == bytes, h.totalFrames > 0, h.modeID <= 2,
-              h.width > 0, h.width <= 4032, h.height > 0, h.height <= 3024,
-              h.payloadByteCount == UInt64(h.width) * UInt64(h.height) * 16,
               h.pixelFormat == 0, h.payloadPlanes == 1, h.cfaPattern <= 1,
               h.iso.isFinite, (1...7840).contains(h.iso), h.totalFrames <= UInt64(UInt32.max),
               h.startHostSec.isFinite, h.elapsedSec.isFinite, h.elapsedSec >= 0,

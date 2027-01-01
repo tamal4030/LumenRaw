@@ -98,6 +98,38 @@ actor CheckpointStore {
         return meta
     }
     private(set) var savedFrames = 0
+    private(set) var storedBytes = 0
+    private static let chunkPixels = 16_384
+    // One bounded scratch allocation shared by every chunk in this transfer.
+    private static func packedTransfer(_ fd: Int32, _ ptr: UnsafeMutableRawPointer, _ raw: Int,
+                                       reading stored: Int? = nil) throws -> Int {
+        let capacity = 5 + chunkPixels*16 + 4*(chunkPixels/32)
+        let scratch = UnsafeMutableRawPointer.allocate(byteCount: capacity,alignment: 16)
+        defer { scratch.deallocate() }
+        let invalid = CameraFailure("Invalid packed checkpoint.")
+        guard raw > 0, raw % 16 == 0 else { throw invalid }
+        var offset = 0
+        for start in stride(from: 0,to: raw,by: chunkPixels*16) {
+            let pixels = min(chunkPixels,(raw-start)/16)
+            let address = ptr.advanced(by: start)
+            if let stored {
+                guard stored-offset >= 5 else { throw invalid }
+                try transfer(fd,scratch,4,128+offset,write: false)
+                let n = Int(scratch.load(as: UInt32.self))
+                guard n >= 5, n <= pixels*16+5, n <= stored-offset else { throw invalid }
+                try transfer(fd,scratch.advanced(by: 4),n-4,132+offset,write: false)
+                guard LRUnpackChunk(scratch,n,address,pixels) == 1 else { throw invalid }
+                offset += n
+            } else {
+                let n = LRPackChunk(address,pixels,scratch,capacity)
+                guard n > 0 else { throw invalid }
+                try transfer(fd,scratch,n,128+offset,write: true)
+                offset += n
+            }
+        }
+        if let stored, offset != stored { throw invalid }
+        return offset
+    }
 
     func available() -> Bool {
         guard let root = try? LongFiles.folder(folder) else { return false }
@@ -105,6 +137,7 @@ actor CheckpointStore {
     }
     func clear() {
         savedFrames = 0
+        storedBytes = 0
         guard let root = try? LongFiles.folder(folder) else { return }
         for url in [segment(root,0),segment(root,1),root.appending(path: "manifest.json"),root.appending(path: "pending")] {
             try? FileManager.default.removeItem(at: url)
@@ -159,9 +192,13 @@ actor CheckpointStore {
         h.payloadPlanes = 1
         h.payloadByteCount = UInt64(image.buffer.length)
         let ptr = image.buffer.contents()
+        let began = ProcessInfo.processInfo.systemUptime
+        let stored = try Self.packedTransfer(fd,ptr,image.buffer.length)
+        h.version = 2
+        h.reserved.0 = 1
+        h.reserved.1 = UInt64(stored)
         var bytes = LongCodec.header(h, crc: LRCRC32C(0,ptr,image.buffer.length))
         try bytes.withUnsafeMutableBytes { try Self.transfer(fd,$0.baseAddress!,128,0,write:true) }
-        try Self.transfer(fd,ptr,image.buffer.length,128,write:true)
         guard fsync(fd) == 0, rename(pending.path,segment(root,index).path) == 0 else {
             throw CameraFailure("Checkpoint sync failed.")
         }
@@ -182,6 +219,8 @@ actor CheckpointStore {
         guard rename(pending.path,url.path) == 0 else { throw CameraFailure("Checkpoint manifest failed.") }
         try syncDirectory(root)
         savedFrames = image.frames
+        storedBytes = stored+128
+        LogStore.shared.notice("Checkpoint frames=\(savedFrames) raw=\(image.buffer.length) disk=\(storedBytes) seconds=\(ProcessInfo.processInfo.systemUptime-began)")
     }
 
     func recover() throws -> LongImage {
@@ -208,11 +247,16 @@ actor CheckpointStore {
             do {
                 try bytes.withUnsafeMutableBytes { try Self.transfer(fd,$0.baseAddress!,128,0,write:false) }
                 let h = try LongCodec.decode(bytes)
+                let stored = h.version == 2 ? Int(h.reserved.1) : buffer.length
                 guard h.payloadByteCount == buffer.length, h.chunkIndex == index,
                       h.width == 4032, h.height == 3024,
-                      lseek(fd,0,SEEK_END) == off_t(buffer.length+128),
+                      lseek(fd,0,SEEK_END) == off_t(stored+128),
                       let style = LongExpStyle(rawValue: Int(h.modeID)) else { continue }
-                try Self.transfer(fd,buffer.contents(),buffer.length,128,write:false)
+                if h.version == 1 {
+                    try Self.transfer(fd,buffer.contents(),buffer.length,128,write:false)
+                } else {
+                    _ = try Self.packedTransfer(fd,buffer.contents(),buffer.length,reading: stored)
+                }
                 guard LRCRC32C(0,buffer.contents(),buffer.length) == h.payloadCRC32C else { continue }
                 var plan = CapturePlan()
                 plan.lens = h.cfaPattern == 0 ? .wide : .ultraWide

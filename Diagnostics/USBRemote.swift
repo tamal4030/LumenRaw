@@ -14,6 +14,7 @@ private struct USBResult: Encodable {
     var captures = [CaptureMetrics]()
     var probes = [ProbeRow]()
     var histogram = [UInt32]()
+    var drawableRejectReason = [String:Int]()
     var images = [USBCommand.Fields]()
     var peakBytes = LRProcessFootprint()
     var elapsed = 0.0
@@ -112,7 +113,15 @@ final class USBRemote {
         result.state["renderedFrames"] = String(m.surface.renderedFrames)
         result.state["drawableFailures"] = String(m.surface.drawableFailures)
         result.state["previewFrames"] = String(m.surface.frameNumber)
+        result.state["developingFrames"] = String(m.surface.developingFrames)
+        result.state["calibrationFrames"] = String(m.surface.calibrationFrames)
+        result.state["histogramNumber"] = String(m.surface.histogramNumber)
+        result.drawableRejectReason = m.surface.drawableRejectReason
+        for (key,count) in result.drawableRejectReason {
+            result.state["drawableRejectReason." + key] = String(count)
+        }
         result.state["checkpoint"] = String(await CheckpointStore.usb.available())
+        result.state["checkpointBytes"] = String(await CheckpointStore.usb.storedBytes)
     }
 
     private func configure(_ cmd: USBCommand) async throws {
@@ -130,6 +139,7 @@ final class USBRemote {
         m.timer = timer
         m.scope = scope
         m.zebras = z
+        m.surface.invalidate()
         try await Task.sleep(for: .milliseconds(700))
     }
 
@@ -158,6 +168,10 @@ final class USBRemote {
                    "saveToPhotos":String(cmd.flag("saveToPhotos")),"iso":String(shot.reading.iso),"shutter":String(shot.reading.seconds)]
         if let preImport { row["preImportSHA256"] = preImport }
         if plan.format == .raw {
+            let exif = tags[kCGImagePropertyExifDictionary as String] as? [String:Any]
+            if let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first {
+                row["dngISO"] = iso.stringValue
+            }
             let dng = try NativeDNG(Data(contentsOf: url,options: .alwaysMapped))
             if try !dng.hasUnknownNoiseReduction() { result.errors.append("DNG 50935 must be 0/0") }
         }
@@ -197,13 +211,15 @@ final class USBRemote {
         let calibration = cmd.op == "calibrate"
         let stopping = f["stopAfter"].flatMap(Int.init)
         let kill = cmd.flag("kill")
+        let expectedFPS = f["expectedFPS"].flatMap(Int.init)
         let delay = m.timer
         var l = m.long
         l.usbTrace = true
         l.calibration = calibration
         l.stress30 = cmd.flag("stress30")
         l.bracketCap = f["bracketCap"].flatMap(Int.init)
-        guard !calibration || (pinned != nil && l.raw && m.longMode),
+        guard expectedFPS == nil || (m.longMode && !l.raw && !l.stress30 && !kill && stopping == nil),
+              !calibration || (pinned != nil && l.raw && m.longMode),
               !m.longMode || (cmd.count == 1 && (l.seconds != 0 || stopping != nil || kill)),
               !l.stress30 || (m.longMode && !l.raw && l.seconds == 60 && stopping == nil && !kill),
               !kill || (m.longMode && !l.raw && l.seconds >= 60 && stopping == nil),
@@ -231,6 +247,7 @@ final class USBRemote {
             }
             return
         }
+        let developing = m.surface.developingFrames
         let control = ExposureControl()
         defer {
             result.captures.append(control.metrics)
@@ -287,11 +304,15 @@ final class USBRemote {
             return
         }
         guard let image else { throw CameraFailure("Missing long exposure.") }
+        if !l.raw && m.surface.developingFrames <= developing {
+            result.errors.append("No completed developing preview")
+        }
         let metrics = control.metrics
         if metrics.dropped != 0 || metrics.outOfBuffers != 0 || metrics.spilledFrames != 0 ||
            metrics.bracketErrors > 0 || (metrics.registration?.missingShutterCoverage ?? 0) > 0 ||
            (l.useDark && !image.dark) { result.errors.append("Capture integrity") }
-        if stopping == nil && (metrics.fps != l.targetFPS || image.frames != l.seconds*l.targetFPS) {
+        let requiredFPS = expectedFPS ?? l.targetFPS
+        if stopping == nil && (metrics.fps != requiredFPS || image.frames != l.seconds*requiredFPS) {
             result.errors.append("Degraded cadence or incomplete exposure")
         }
         if l.raw && stopping == nil {
@@ -325,11 +346,23 @@ final class USBRemote {
             result.errors.append("Incomplete 60 s stress")
         }
         if l.stress30 && metrics.fullBatchMS.count == 300 {
+            if metrics.startThermal != 0 { result.errors.append("Stress run needs nominal start") }
+            if metrics.checkpointFrames != [150,1050] || metrics.checkpointBytes.count != 2 ||
+               !metrics.checkpointBytes.allSatisfy({ $0 > 128 && $0 < PixelSize.gate.pixels*16 }) {
+                result.errors.append("Missing or uncompressed stress checkpoint")
+            }
             let times = metrics.fullBatchMS
+            if metrics.batchThermal.count != 300 || !times.allSatisfy({ $0 > 0 && $0 < 180 }) {
+                result.errors.append("Incomplete thermal trace or invalid stress timing")
+            }
             for i in stride(from: 0,to: 300,by: 50) {
                 result.stressMeansMS.append(times[i..<(i+50)].reduce(0,+)/50)
             }
             let means = result.stressMeansMS
+            if let first = means.first,
+               zip(means.dropFirst(),means.dropFirst(2)).contains(where: { $0.0 > first+5 && $0.1 > first+5 }) {
+                result.errors.append("Sustained GPU drift over 5 ms")
+            }
             if zip(means,means.dropFirst()).allSatisfy({ $0.1 > $0.0 }) {
                 result.errors.append("Monotonic GPU creep")
             }
@@ -367,7 +400,21 @@ final class USBRemote {
                     result.histogram = m.scope == .wave ? sensor.wave : sensor.bins
                     result.probes.append(["ETTR":String(sensor.correction),"clipped":String(sensor.clipped),
                                           "zebraCells":String(sensor.mask.filter { $0 != 0 }.count)])
-                } else { result.histogram = m.surface.histogram() }
+                } else {
+                    let initial = m.surface.histogramNumber
+                    for _ in 0..<40 {
+                        try await Task.sleep(for: .milliseconds(50))
+                        if m.surface.histogramNumber > initial { break }
+                    }
+                    guard let fresh = m.surface.freshHistogram(after: initial),
+                          m.surface.snapshot().flags.scope == m.scope else {
+                        throw CameraFailure("No fresh live histogram")
+                    }
+                    result.histogram = fresh
+                    if m.scope == .luma && !PreviewSurface.litLuma(fresh) {
+                        result.errors.append("Empty Luma plane")
+                    }
+                }
                 m.live.histogram = result.histogram
                 try await Task.sleep(for: .milliseconds(850))
             }
@@ -381,20 +428,32 @@ final class USBRemote {
                 return
             }
             await engine.stop()
-            do { result.probes = try await lab.run(step) }
+            do { result.probes = try await lab.run(step,surface: m.surface,deferFits: true) }
             catch { try await start(); throw error }
             try await start()
             if step == 2 {
+                // Stage the first sweep in this mailbox. Replace neither lens's
+                // calibration until both independent repeats meet the fit gates.
                 var fits = [String:Double]()
-                for row in result.probes where row["status"] == "Saved empirical fit" {
-                    guard let lens = row["lens"], let seconds = row["T_ro_s"].flatMap(Double.init) else { continue }
-                    if let old = lastFits[lens], abs(seconds-old) > 0.002 {
-                        result.errors.append("Probe 3 repeat differs by over 2 ms on "+lens)
+                var candidates = [(Int,RearLens,Double,Double)]()
+                for (i,row) in result.probes.enumerated() where row["status"] == "Measured empirical fit" {
+                    guard let name = row["lens"], let lens = RearLens.allCases.first(where: { $0.title == name }),
+                          let seconds = row["T_ro_s"].flatMap(Double.init),
+                          let offset = row["ptsOffset_s"].flatMap(Double.init) else { continue }
+                    if let old = lastFits[name], abs(seconds-old) > 0.002 {
+                        result.errors.append("Probe 3 repeat differs by over 2 ms on "+name)
                     }
-                    fits[lens] = seconds
+                    fits[name] = seconds
+                    candidates.append((i,lens,seconds,offset))
                 }
-                if fits.count != 2 { result.errors.append("Probe 3 did not save both fits") }
-                lastFits = fits
+                if fits.count != 2 { result.errors.append("Probe 3 did not measure both fits") }
+                if result.errors.isEmpty && lastFits.count == 2 {
+                    for (i,lens,seconds,offset) in candidates {
+                        ReadoutTrace.persist(lens,readout: seconds,offset: offset)
+                        result.probes[i]["status"] = "Saved empirical fit"
+                    }
+                }
+                lastFits = result.errors.isEmpty && lastFits.isEmpty ? fits : [:]
             }
             if result.probes.isEmpty || result.probes.contains(where: {
                 $0["status"]?.hasPrefix("Inconclusive") == true || ($0["outOfBuffers"] ?? "0") != "0"
@@ -425,7 +484,7 @@ final class USBRemote {
         root = root.appending(path: "LRUSB-"+id,directoryHint: .isDirectory)
         do {
             try files.createDirectory(at: root,withIntermediateDirectories: false)
-            defer { try? files.removeItem(at: root) }
+            // Retain unacknowledged evidence if the app is interrupted.
             try await start()
             let ready = ["id":id,"build":Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""]
             try USBInspection.write(ready,to: root.appending(path: "ready.json"))
@@ -458,8 +517,9 @@ final class USBRemote {
                         result.errors.append("Unable to verify zero new LumenRaw assets")
                     }
                 }
-                if ["capture","recover","scope","calibrate","status"].contains(result.op) && result.status != "checkpoint" {
+                if ["capture","recover","scope","calibrate","status","set","state","probe"].contains(result.op) && result.status != "checkpoint" {
                     await engine.flushPreview()
+                    m.surface.invalidate()
                     let first = m.surface.renderedFrames
                     for i in 0..<24 {
                         try await Task.sleep(for: .milliseconds(50))
@@ -467,7 +527,7 @@ final class USBRemote {
                         if i == 1 || i == 8 { LRReleaseExportMemory() }
                     }
                     result.idleBytes = LRProcessFootprint()
-                    if m.surface.renderedFrames == first || m.surface.drawableFailures > 0 {
+                    if m.surface.renderedFrames <= first || m.surface.drawableFailures > 0 {
                         result.errors.append("Preview stalled or drawable unavailable")
                     }
                     if !(1..<300_000_000).contains(Int(result.idleBytes ?? 0)) { result.errors.append("Idle RAM") }
@@ -500,7 +560,9 @@ final class USBRemote {
                 try USBInspection.write(media.map(USBFile.digest),to: done)
                 previous = media + [done]
                 if result.op == "finish" {
-                    _ = try await receive("ack.in")
+                    let ack = try await receive("ack.in")
+                    guard ack["id"] == id else { throw bad }
+                    try files.removeItem(at: root)
                     break
                 }
             }

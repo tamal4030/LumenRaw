@@ -50,6 +50,15 @@ struct PhotonTransfer {
         rhoY = yy*count/max(1e-24,energy*ny)
     }
 
+    static let darkThresholds = "finite variance > 0, abs(mean) < 0.015, n > 3500"
+    var darkFailures: [String] {
+        var failed = [String]()
+        if !variance.isFinite || variance <= 0 { failed.append("variance") }
+        if !mean.isFinite || abs(mean) >= 0.015 { failed.append("mean") }
+        if n <= 3500 { failed.append("n") }
+        return failed
+    }
+
     func valid(clip: Double) -> Bool {
         mean >= 0.02 && mean <= 0.60 && mean < 0.70*clip && maximum < clip &&
             variance > 0 && drift <= 0.01 && max(abs(rhoX),abs(rhoY)) <= 0.05

@@ -14,7 +14,7 @@ $script:startedRun = [guid]::NewGuid().ToString()
 $destination = Join-Path ([IO.Path]::GetTempPath()) ('LumenCollector-'+$script:startedRun)
 $null = New-Item -ItemType Directory -Path $destination
 $latest = Join-Path $destination 'latest.json'
-$TimeoutSeconds = 10
+$script:TimeoutSeconds = 10
 function Receive-LumenFile {
     param($Remote,$Local)
     if ($Remote -ne 'Documents/USBDiagnostics/latest.json') { throw $Remote }
@@ -33,6 +33,14 @@ try {
             throw 'A nonterminal or mismatched manifest was published.'
         }
         Remove-Item -LiteralPath $latest
+    }
+    $script:attempt = 0
+    $script:terminal = 'pass'
+    try {
+        $null = Wait-LumenManifest -Latest $latest -Finished 'fail' -RunClock ([Diagnostics.Stopwatch]::StartNew())
+        throw 'Accepted a conflicting console verdict.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'disagree') { throw }
     }
     $script:mockID = [guid]::NewGuid().ToString()
     try {

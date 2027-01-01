@@ -1,17 +1,24 @@
 # Dot-sourced by usb_test.ps1 after selecting full_matrix. No device access on import.
 function Read-LumenScenario {
     param([string]$Path)
-    $steps = @(Get-Content -LiteralPath $Path -Encoding UTF8 -Raw | ConvertFrom-Json)
+    # Capture the pipeline result first. Windows PowerShell 5.1 emits an entire
+    # JSON array as one pipeline object, whereas PowerShell 7 enumerates it.
+    $json = Get-Content -LiteralPath $Path -Encoding UTF8 -Raw
+    if (!$json -or $json -notmatch '^\s*\[\s*\{') { throw 'Expected a scenario array.' }
+    $decoded = $json | ConvertFrom-Json -ErrorAction Stop
+    $steps = @($decoded)
     if (!$steps.Count) { throw 'Empty scenario.' }
     $keys = @{
         state=''; status=''; meterDark=''; calibrate=''; ettr=''; probe='step'; scope='count'; recover='saveToPhotos'
         set='mode lens resolution ratio format edr look kelvin tint iso shutter ev focus timer style tripod seconds persistence smooth dark physicalND meteors zebras scope'
-        capture='count saveToPhotos stopAfter interrupt stress30 bracketCap expectBlocked requireHDR kill'
+        capture='count expectedFPS saveToPhotos stopAfter interrupt stress30 bracketCap expectBlocked requireHDR kill'
     }
     $pendingRecovery = $false
     $metered = $false
     foreach ($step in $steps) {
+        if ($step -isnot [pscustomobject] -or $step -is [array]) { throw 'Invalid scenario entry.' }
         $names = @($step.PSObject.Properties.Name)
+        if ($step.visual -and $names.Count -eq 1 -and $step.visual -is [string]) { $step; continue }
         if ($step.action -and $names.Count -eq 1 -and $step.action -is [string]) { $step; continue }
         if ($step.op -cnotin $keys.Keys -or ($pendingRecovery -and $step.op -cne 'recover')) { throw "Unexpected operation $($step.op)" }
         $allowed = @('op') + $keys[$step.op].Split(' ')
@@ -21,6 +28,7 @@ function Read-LumenScenario {
             if ($key -in ('edr tripod dark physicalND meteors zebras saveToPhotos interrupt stress30 expectBlocked requireHDR kill'.Split(' ')) -and
                 $v -cnotin @('true','false')) { throw "Invalid flag $key" }
         }
+        if ($names -contains 'expectedFPS' -and $step.expectedFPS -notin @('1','2','5','10','15','30')) { throw 'Invalid expected FPS.' }
         if ($names -contains 'count' -and $step.count -notmatch '^([1-9]|[1-5][0-9]|60)$') { throw 'Invalid repeat count.' }
         if ($step.op -eq 'calibrate' -and !$metered) { throw 'Run meterDark immediately before calibrate.' }
         $metered = $step.op -eq 'meterDark'
@@ -38,7 +46,9 @@ function Wait-LumenResult {
     do {
         try {
             Receive-LumenFile -Remote $Remote -Local $Path
-            $value = Get-Content -LiteralPath $Path -Encoding UTF8 -Raw | ConvertFrom-Json -ErrorAction Stop
+            $json = Get-Content -LiteralPath $Path -Encoding UTF8 -Raw
+            if ($Remote.EndsWith('.done') -and $json -match '^\s*\[\s*\[') { throw 'Nested result manifest.' }
+            $value = $json | ConvertFrom-Json -ErrorAction Stop
             if ($null -eq $value) { throw 'Incomplete JSON.' }
             return $value
         } catch {
@@ -65,15 +75,17 @@ function Invoke-LumenLaunch {
     $null = Invoke-MobileCommand -Arguments @('developer','core-device','launch-application',
         '--kill-existing',$BundleId,'--','--usb-remote',$script:sessionID)
     $ready = Wait-LumenResult "$script:mailbox/ready.json" (Join-Path $script:sessionDir 'ready.json')
-    if ($ready.id -cne $script:sessionID -or [int]$ready.build -lt 16) { throw 'Wrong session or build.' }
+    if ($ready.id -cne $script:sessionID -or [int]$ready.build -ne 17) { throw 'Wrong session or build.' }
 }
 
 function Receive-LumenStep {
     param([string]$Operation)
     $n = $script:seq
-    $manifest = @(Wait-LumenResult "$script:mailbox/$n.done" (Join-Path $script:sessionDir "$n.done"))
+    $decoded = Wait-LumenResult "$script:mailbox/$n.done" (Join-Path $script:sessionDir "$n.done")
+    $manifest = @($decoded)
     $seen = @{}
     foreach ($entry in $manifest) {
+        if ($entry -is [array]) { throw 'Nested result manifest.' }
         $name = $entry.name
         if ($name -cnotmatch "^$n(\.json|-[0-9]+\.(heic|dng|tiff))$" -or $seen[$name] -or
             $entry.sha256 -notmatch '^[0-9a-f]{64}$' -or [long]$entry.bytes -le 0) { throw 'Invalid manifest.' }
@@ -98,12 +110,47 @@ function Receive-LumenStep {
     return $r
 }
 
+function Test-LumenStress {
+    param($Trace)
+    $times = $Trace.fullBatchMS
+    if ($times.Count -ne 300 -or $Trace.batchThermal.Count -ne 300 -or
+        $Trace.deliveredFrames -ne 1800 -or $Trace.format -ne '420f' -or $Trace.fps -ne 30 -or
+        $Trace.currentFPS -ne 30 -or $Trace.startThermal -ne 0 -or $Trace.dropped -or $Trace.spilledFrames -or $Trace.outOfBuffers) { return $false }
+    if (($Trace.checkpointFrames -join ',') -ne '150,1050' -or $Trace.checkpointBytes.Count -ne 2) { return $false }
+    foreach ($bytes in $Trace.checkpointBytes) {
+        if ($bytes -le 128 -or $bytes -ge 195084288) { return $false }
+    }
+    $means = @(0.0,0.0,0.0,0.0,0.0,0.0)
+    for ($i=0; $i -lt 300; $i++) {
+        $ms = [double]$times[$i]
+        if (!($ms -gt 0 -and $ms -lt 180)) { return $false }
+        $means[[int][Math]::Floor($i/50)] += $ms
+    }
+    $increasing = $true
+    $late = $false
+    for ($i=1; $i -lt 6; $i++) {
+        if ($means[$i] -le $means[$i-1]) { $increasing = $false }
+        $over = $means[$i]/50 -gt ($means[0]/50 + 5)
+        if ($over -and $late) { return $false }
+        $late = $over
+    }
+    return !$increasing
+}
+
 function Invoke-LumenMatrix {
     param([object[]]$Steps)
     Invoke-LumenLaunch
     $failed = 0
     $checkpoint = 0
     foreach ($step in ($Steps + [pscustomobject]@{op='finish'})) {
+        if ($step.visual) {
+            $answer = Read-Host "[VISIBLE MOTION] $($step.visual) Type YES only if the target moved continuously"
+            $observation = [ordered]@{utc=[DateTime]::UtcNow.ToString('o');session=$script:sessionID;sequence=$script:seq;
+                check=$step.visual;passed=($answer -eq 'YES')}
+            $observation | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $script:sessionDir 'visual.jsonl') -Encoding UTF8
+            if (!$observation.passed) { throw 'Visible motion unconfirmed.' }
+            continue
+        }
         if ($step.action) {
             $null = Read-Host "[ACTION REQUIRED] $($step.action) Press Enter when ready"
             continue
@@ -128,20 +175,28 @@ function Invoke-LumenMatrix {
             }
             if ($step.stress30 -eq 'true') {
                 $trace = $r.captures[0]
-                if ($trace.fullBatchMS.Count -ne 300 -or $trace.batchThermal.Count -ne 300 -or
-                    $trace.deliveredFrames -ne 1800 -or $trace.format -ne '420f' -or $trace.fps -ne 30 -or
-                    $trace.dropped -or $trace.spilledFrames -or $trace.outOfBuffers -or
-                    ($trace.fullBatchMS | Measure-Object -Maximum).Maximum -ge 180) { throw 'Stress telemetry failed.' }
+                if (!(Test-LumenStress $trace)) { throw 'Stress telemetry failed.' }
+            }
+        }
+        if ($r.status -eq 'pass' -and $r.op -eq 'capture' -and $step.interrupt -eq 'true') {
+            if ($step.stopAfter -eq '12') { $checkpoint = 120 }
+            continue
+        }
+        if ($r.status -eq 'pass' -and $r.op -eq 'capture' -and $r.state.format -eq 'DNG') {
+            foreach ($image in $r.images) {
+                if (!$image.dngISO -or ([string]$r.state.iso -ne 'auto' -and [double]$r.state.iso -eq 125 -and [double]$image.dngISO -gt 125) -or ([string]$r.state.iso -ne 'auto' -and [double]$r.state.iso -ge 2000 -and [double]$image.dngISO -lt 2000)) {
+                    throw 'Missing or insufficient recorded DNG sensitivity.'
+                }
             }
         }
         if ($r.status -eq 'fail') {
             $failed++
             Write-Warning ($r.errors -join ', ')
-            if ($r.op -in 'set','meterDark','calibrate') { throw 'Unsafe to proceed with stale settings.' }
+            if ($r.op -in 'state','status','scope','set','meterDark','calibrate') { throw 'Unsafe to proceed with stale settings.' }
         } elseif ($r.status -eq 'checkpoint') {
             if ($step.kill -ne 'true' -or $r.state.checkpoint -ne 'true') { throw 'Unexpected kill marker.' }
             $checkpoint = [int]$r.state.savedFrames
-            if ($checkpoint -le 0) { throw 'No committed frames.' }
+            if ($checkpoint -ne 150) { throw 'Expected the first 150-frame checkpoint.' }
             $old = $script:mailbox
             Invoke-LumenLaunch
             $null = Invoke-MobileCommand -Arguments @('apps','rm',$BundleId,"/$old",'--documents')

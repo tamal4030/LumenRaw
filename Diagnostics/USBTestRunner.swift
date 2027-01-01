@@ -22,6 +22,9 @@ private struct USBStep: Encodable {
     var peakFootprintMB = 0.0
     var idleFootprintMB: Double?
     var postExportMB: Double?
+    var renderedFrames: UInt64?
+    var liveLumaSamples: UInt64?
+    var drawableRejectReason: [String:Int]?
     var idlePreviewFrames: UInt64?
     var idlePreviewWidth: Int?
     var idlePreviewHeight: Int?
@@ -90,6 +93,7 @@ actor USBTestRunner {
     }
     private var source: CapturedStill?
     private var referenceExposure: Double?
+    private var previewFailed = false
 
     init(engine: CameraEngine, surface: PreviewSurface, mode: USBMode) {
         self.engine = engine
@@ -143,7 +147,22 @@ actor USBTestRunner {
                 throw CameraFailure("Camera access denied.")
             }
             if mode != .smoke {
-                try await engine.start(.wide, controls: Controls(), surface: surface)
+                try await step("live_preview") {
+                    surface.requestLuma(true)
+                    defer { surface.requestLuma(false) }
+                    try await switchTo(.wide)
+                    let initial = surface.histogramNumber
+                    for _ in 0..<40 {
+                        try await Task.sleep(for: .milliseconds(50))
+                        if let bins = surface.freshHistogram(after: initial), PreviewSurface.litLuma(bins) {
+                            current.liveLumaSamples = bins.dropFirst(769).reduce(UInt64(0)) { $0 + UInt64($1) }
+                            break
+                        }
+                    }
+                    guard current.liveLumaSamples != nil, surface.drawableFailures == 0 else {
+                        throw CameraFailure("Missing fresh Luma on the lit preview target.")
+                    }
+                }
                 await engine.stop()
                 try await probes()
             }
@@ -191,10 +210,11 @@ actor USBTestRunner {
             let idleStart = ProcessInfo.processInfo.systemUptime
             await engine.flushPreview()
             let initial = surface.frameNumber
+            let baseline = surface.renderedFrames
             // Let completed command handlers and ImageIO release their last references.
             for attempt in 0..<20 {
                 try await Task.sleep(for: .milliseconds(50))
-                if surface.frameNumber > initial && LRProcessFootprint() < 275_000_000 { break }
+                if surface.renderedFrames > baseline && LRProcessFootprint() < 275_000_000 { break }
                 if attempt == 1 || attempt == 8 { LRReleaseExportMemory() }
             }
             let idle = Double(LRProcessFootprint()) / 1_000_000
@@ -203,6 +223,12 @@ actor USBTestRunner {
             current.idlePreviewFrames = preview.count &- initial
             current.idlePreviewWidth = preview.width
             current.idlePreviewHeight = preview.height
+            current.renderedFrames = surface.renderedFrames &- baseline
+            current.drawableRejectReason = surface.drawableRejectReason
+            if surface.renderedFrames <= baseline || surface.drawableFailures != 0 {
+                previewFailed = true
+                current.errors.append("Live preview stalled or drawable unavailable.")
+            }
             if preview.count == initial || preview.width == 0 || preview.height == 0 {
                 current.errors.append("No fresh viewfinder buffer at the idle checkpoint.")
             } else if preview.width >= 4032 && preview.height >= 3024 {
@@ -244,6 +270,9 @@ actor USBTestRunner {
         report.steps.append(current)
         line("STEP", "name=\(name) status=\(current.status) seconds=\(current.seconds)")
         try publish()
+        if previewFailed || (name == "live_preview" && current.status != "pass") {
+            throw CameraFailure("USB preview gate failed at " + name)
+        }
     }
 
     private func probes() async throws {
@@ -256,8 +285,12 @@ actor USBTestRunner {
             let names = ["packing_format_overscan_opcodes", "iso_noise", "rolling_shutter", "stream_30fps", "stream_15fps"]
             for (index, name) in names.enumerated() {
                 try await step(name) {
-                    let rows = try await lab.run(index, automated: true)
+                    let rows = try await lab.run(index, automated: true,surface: surface)
                     records += rows
+                    if index == 2 && rows.contains(where: { $0["continuousPreview"] != "true" }) {
+                        previewFailed = true
+                        current.errors.append("Calibration display or measurement interrupted.")
+                    }
                     current.frames = rows.compactMap { $0["received"].flatMap(Int.init) }.reduce(0, +)
                     if rows.contains(where: { ($0["outOfBuffers"].flatMap(Int.init) ?? 0) > 0 }) {
                         current.errors.append("Camera buffer starvation.")
@@ -364,7 +397,18 @@ actor USBTestRunner {
 
     private func switchTo(_ lens: RearLens) async throws {
         try await engine.start(lens, controls: Controls(), surface: surface)
-        try await Task.sleep(for: .milliseconds(500))
+        surface.invalidate()
+        let initial = surface.renderedFrames
+        for _ in 0..<50 {
+            try await Task.sleep(for: .milliseconds(50))
+            if surface.renderedFrames > initial || surface.drawableFailures != 0 { break }
+        }
+        current.renderedFrames = surface.renderedFrames &- initial
+        current.drawableRejectReason = surface.drawableRejectReason
+        guard surface.renderedFrames > initial, surface.drawableFailures == 0 else {
+            previewFailed = true
+            throw CameraFailure("No completed live frame after camera start.")
+        }
     }
 
     private func render(_ original: CapturedStill, _ format: OutputKind, _ look: ZeroProcessLook) async throws {

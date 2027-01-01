@@ -18,7 +18,7 @@ struct CameraView: View {
     }
 
     var body: some View {
-        let key = SessionKey(running: phase != .background && model.panel == nil, lens: model.plan.lens, retry: model.retry)
+        let key = SessionKey(running: phase != .background && model.panel == nil, lens: usbMode == .remote && !model.remoteFinished ? .wide : model.plan.lens, retry: model.retry)
         GeometryReader { geo in
             let wide = geo.size.width > geo.size.height
             ZStack(alignment: .top) {

@@ -8,7 +8,7 @@ $script:sessionDir = Join-Path ([IO.Path]::GetTempPath()) "LumenMatrix-$script:s
 $null = New-Item -ItemType Directory -Path $script:sessionDir
 $script:mailbox = "Documents/LRUSB-$script:sessionID"
 $script:seq = 1
-$TimeoutSeconds = 1
+$script:TimeoutSeconds = 1
 $path = Join-Path $script:sessionDir 'test.json'
 function Receive-LumenFile {
     param($Remote,$Local,$Expected)
@@ -23,20 +23,30 @@ function Receive-LumenFile {
     }
 }
 try {
+    '[{"op":"state"}]' | Set-Content -LiteralPath $path -Encoding UTF8
+    $one = @(Read-LumenScenario $path)
+    if ($one.Count -ne 1 -or $one[0] -is [array] -or $one[0].op -ne 'state') { throw 'Single scenario entry.' }
     foreach ($invalid in @('{"op":"bogus"}','{"op":"set","debug":"1"}','{"op":"capture","count":"0"}',
                            '{"op":"capture","kill":"true"}','{"op":"set","edr":true}','{"op":"calibrate","covered":"true"}','{"op":"calibrate"}','{"op":"capture","saveToPhotos":"1"}')) {
-        $invalid | Set-Content -LiteralPath $path -Encoding UTF8
+        ('[' + $invalid + ']') | Set-Content -LiteralPath $path -Encoding UTF8
         $rejected = $false
         try { $null = Read-LumenScenario $path } catch { $rejected = $true }
         if (!$rejected) { throw "Accepted $invalid" }
     }
-    foreach ($case in 'valid','stale','incomplete','traversal','corrupt','missing') {
+    foreach ($malformed in '[]','{}','[{}','[[{"op":"state"}]]','[{"op":"state"},[{"op":"state"}]]') {
+        $malformed | Set-Content -LiteralPath $path -Encoding UTF8
+        $rejected = $false
+        try { $null = Read-LumenScenario $path } catch { $rejected = $true }
+        if (!$rejected) { throw "Accepted $malformed" }
+    }
+    foreach ($case in 'valid','stale','incomplete','traversal','corrupt','missing','duplicate') {
         $data = @{op='state'; id=$script:sessionID; sequence=1; state=@{bytes=123}; status='pass'; images=@()}
         if ($case -eq 'stale') { $data.sequence = 2 }
         if ($case -eq 'missing') { $data.images = @(@{file='1-0.heic'}) }
         $data | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $path -Encoding UTF8
         $script:manifest = @{name='1.json';bytes=(Get-Item -LiteralPath $path).Length;sha256=(Get-FileHash $path).Hash}
         if ($case -eq 'corrupt') { $script:manifest.sha256 = 'a'*64 }
+        if ($case -eq 'duplicate') { $script:manifest = @($script:manifest,$script:manifest) }
         if ($case -eq 'incomplete') { $script:manifest.bytes++ }
         if ($case -eq 'traversal') { $script:manifest.name = '../1.json' }
         $accepted = $false

@@ -11,7 +11,7 @@ $Mode = $Mode.ToLowerInvariant()
 if ($Scenario -and $Mode -ne 'full_matrix') { throw 'Use -Scenario with -Mode full_matrix.' }
 if ($Mode -eq 'full_matrix') {
     . (Join-Path $PSScriptRoot 'usb_matrix.ps1')
-    if (!$Scenario) { $Scenario = Join-Path $PSScriptRoot 'Build16.json' }
+    if (!$Scenario) { $Scenario = Join-Path $PSScriptRoot 'Build17.json' }
     $steps = @(Read-LumenScenario $Scenario)
 }
 $cli = (Get-Command pymobiledevice3 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source

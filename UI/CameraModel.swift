@@ -61,6 +61,8 @@ final class CameraModel {
     private var returnToPro = false
     private var armed = false
     private var usbConsumed = false
+    // Lens changes made by the mailbox must not restart the owning SwiftUI task.
+    var remoteFinished = false
     var usbRunning = false
     var recovery = false
     private var calibratedReading: Reading?
@@ -155,6 +157,7 @@ final class CameraModel {
                 }
                 UIApplication.shared.isIdleTimerDisabled = false
                 usbRunning = false
+                if usb == .remote { remoteFinished = true }
                 try Task.checkCancellation()
             }
             guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {

@@ -450,7 +450,12 @@ final class MetalComputeEngine: @unchecked Sendable {
         encoder.setComputePipelineState(pso)
         for (i,t) in textures.enumerated() { encoder.setTexture(t,index: i) }
         bind(encoder)
-        let tg = name.hasPrefix("iclk") ? MTLSize(width: 256,height: 1,depth: 1) : MTLSize(width: 16,height: 16,depth: 1)
+        let tg: MTLSize
+        if name.hasPrefix("iclk") { tg = MTLSize(width: 256,height: 1,depth: 1) }
+        else if name.hasPrefix("video_") {
+            // Complete SIMD32 groups for both batch gathers, including the last row.
+            tg = MTLSize(width: 8,height: 8,depth: 1)
+        } else { tg = MTLSize(width: 16,height: 16,depth: 1) }
         encoder.dispatchThreads(MTLSize(width: width,height: height,depth: 1),threadsPerThreadgroup: tg)
         if shared == nil { encoder.endEncoding() }
     }
@@ -666,12 +671,14 @@ final class MetalComputeEngine: @unchecked Sendable {
                 }
                 let view = run.surface.snapshot()
                 guard run.control.exit == .running, let target = run.surface.drawable(view),
-                      run.control.exit == .running, let cmd = queue.makeCommandBuffer() else { return }
+                      run.control.exit == .running else { return }
+                guard let cmd = queue.makeCommandBuffer() else { run.surface.reject(.command); return }
                 var uniforms = params
                 uniforms.flags.z = view.flags.rotation
-                guard renderPreview(target,cmd,&uniforms) else { return }
-                cmd.addCompletedHandler { @Sendable [self] _ in
-                    if params.flags.x == 2 {
+                guard renderPreview(target,cmd,&uniforms) else { run.surface.reject(.encoder); return }
+                cmd.addCompletedHandler { @Sendable [self] command in
+                    run.surface.complete(command,generation: view.generation,path: .developing)
+                    if command.status == .completed && params.flags.x == 2 {
                         LogStore.shared.notice("Bulb preview completed frame=\(previewFrame)")
                     }
                     previewFree.signal()
@@ -690,6 +697,8 @@ final class MetalComputeEngine: @unchecked Sendable {
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         guard let e = cmd.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        e.setViewport(MTLViewport(originX: 0,originY: 0,width: Double(target.texture.width),
+                                  height: Double(target.texture.height),znear: 0,zfar: 1))
         e.setRenderPipelineState(preview)
         for (i,t) in inputs.enumerated() { e.setFragmentTexture(t,index: i) }
         e.setFragmentBytes(&uniforms,length: MemoryLayout<ResolveParams>.stride,index: 0)
@@ -809,7 +818,7 @@ final class MetalComputeEngine: @unchecked Sendable {
         try blend(cmd, slot: slot, batch: observations)
         // Reserve the snapshot until the disk writer has consumed it. Skip a
         // checkpoint under I/O pressure instead of stalling the camera queue.
-        // Preserve the 150-frame recovery point. Space subsequent 195 MB writes by at least 30 s.
+        // Preserve the 150-frame recovery point. Space subsequent packed writes by at least 30 s.
         // Never encode the terminal prefix twice. Interruption still saves
         // the latest accepted prefix independently.
         let next = count + observations.count
@@ -876,10 +885,17 @@ final class MetalComputeEngine: @unchecked Sendable {
 
     private func writeCheckpoint(_ image: LongImage) {
         inFlight.enter()
-        Task { [inFlight,snapshotFree,checkpoints] in
+        let telemetry = run.options.usbTrace ? run.control : nil
+        Task { [inFlight,snapshotFree,checkpoints,telemetry] in
             defer { snapshotFree.signal(); inFlight.leave() }
             do {
+                let start = ProcessInfo.processInfo.systemUptime
                 try await checkpoints.save(image)
+                if let telemetry {
+                    let bytes = await checkpoints.storedBytes
+                    telemetry.checkpointSaved(frames: image.frames,bytes: bytes,
+                                              seconds: ProcessInfo.processInfo.systemUptime-start)
+                }
                 LogStore.shared.notice("Checkpoint saved frames=\(image.frames)")
             }
             catch { LogStore.shared.error("Checkpoint | \(error.localizedDescription)") }

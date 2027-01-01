@@ -2,7 +2,7 @@ import AVFoundation
 import MetalKit
 import os
 
-struct OverlaySettings: Sendable {
+struct OverlaySettings: Equatable, Sendable {
     var rotation: UInt32 = 1
     var zebra = false
     var peak = false
@@ -15,6 +15,7 @@ struct OverlaySettings: Sendable {
 /// video queue acquires drawables. No UIKit view is touched on that queue.
 final class PreviewSurface: Sendable {
     struct State: @unchecked Sendable {
+        var generation: UInt64 = 0
         let layer: CAMetalLayer?
         let flags: OverlaySettings
         let magnifier: CAMetalLayer?
@@ -23,35 +24,112 @@ final class PreviewSurface: Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State(layer: nil, flags: OverlaySettings(),
                                                          magnifier: nil, region: .zero))
-    private struct DrawableHealth: Sendable {
-        var retry = 0.0
-        var failures = 0
-        var completed: UInt64 = 0
+    enum Reject: String, CaseIterable, Sendable {
+        case detached, rotation, drawableSize, backoff, nextDrawableNil, textureMismatch, cmdError
+        case format, slots, texture, encoder, command, stale, scopeEncoder, displayBusy
     }
-    private let health = OSAllocatedUnfairLock(initialState: DrawableHealth())
-    func rendered() { health.withLock { $0.completed &+= 1 } }
+    enum Path: Sendable { case live, developing, calibration }
+    private struct Health: Sendable {
+        var retry = 0.0
+        var loupeRetry = 0.0
+        var completed: UInt64 = 0
+        var developing: UInt64 = 0
+        var calibration: UInt64 = 0
+        var histograms: UInt64 = 0
+        var histogramGeneration: UInt64?
+        var requireLuma = false
+        var bins = [UInt32]()
+        var rejected = [Reject:Int]()
+    }
+    private let health = OSAllocatedUnfairLock(initialState: Health())
     var renderedFrames: UInt64 { health.withLock { $0.completed } }
-    var drawableFailures: Int { health.withLock { $0.failures } }
+    var developingFrames: UInt64 { health.withLock { $0.developing } }
+    var calibrationFrames: UInt64 { health.withLock { $0.calibration } }
+    var histogramNumber: UInt64 { health.withLock { $0.histograms } }
+    // A suite launch can collect a lit-target sample without changing the UI.
+    var requiresLuma: Bool { health.withLock { $0.requireLuma } }
+    func requestLuma(_ enabled: Bool) {
+        health.withLock { $0.requireLuma = enabled }
+        invalidate()
+    }
+    func freshHistogram(after initial: UInt64) -> [UInt32]? {
+        state.withLock { current in
+            let generation = current.generation
+            return health.withLock { h in
+                h.histograms > initial && h.histogramGeneration == generation ? h.bins : nil
+            }
+        }
+    }
+    static func litLuma(_ bins: [UInt32]) -> Bool {
+        bins.count == 1024 && bins.dropFirst(769).contains { $0 > 0 }
+    }
+    var drawableFailures: Int { health.withLock { $0.rejected[.nextDrawableNil,default: 0] } }
+    var drawableRejectReason: [String:Int] {
+        health.withLock { h in
+            Dictionary(uniqueKeysWithValues: Reject.allCases.map { ($0.rawValue,h.rejected[$0,default: 0]) })
+        }
+    }
+    func reject(_ reason: Reject) {
+        health.withLock { $0.rejected[reason,default: 0] += 1 }
+    }
+    func invalidate() {
+        state.withLock { $0.generation &+= 1 }
+    }
+    func complete(_ command: MTLCommandBuffer, generation: UInt64, path: Path, bins: MTLBuffer? = nil) {
+        guard command.status == .completed else {
+            reject(.cmdError)
+            LogStore.shared.error("Preview \(path) status=\(command.status.rawValue) error=\(String(describing: command.error))")
+            return
+        }
+        let counts = bins.map { buffer in
+            Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt32.self),count: 1024))
+        }
+        state.withLock { current in
+            guard current.generation == generation else { reject(.stale); return }
+            health.withLock { h in
+                switch path {
+                case .developing: h.developing &+= 1
+                case .calibration: h.calibration &+= 1
+                case .live:
+                    h.completed &+= 1
+                    if let counts {
+                        h.bins = counts
+                        h.histogramGeneration = generation
+                        h.histograms &+= 1
+                    }
+                }
+            }
+        }
+    }
 
-    // Preview and developing frames share one layer. Do not request a
-    // drawable from a detached, resizing or backgrounded surface.
-    func drawable(_ state: State, loupe: Bool = false) -> CAMetalDrawable? {
+    func drawable(_ expected: State, loupe: Bool = false) -> CAMetalDrawable? {
+        if loupe && expected.magnifier == nil { return nil }
         let current = snapshot()
-        guard let layer = loupe ? state.magnifier : state.layer,
-              layer === (loupe ? current.magnifier : current.layer),
-              current.flags.rotation == state.flags.rotation,
-              layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
-              health.withLock({ $0.retry <= ProcessInfo.processInfo.systemUptime }) else { return nil }
+        guard let layer = loupe ? expected.magnifier : expected.layer,
+              layer === (loupe ? current.magnifier : current.layer) else { reject(.detached); return nil }
+        guard current.flags.rotation == expected.flags.rotation else { reject(.rotation); return nil }
+        guard current.generation == expected.generation else { reject(.stale); return nil }
+        let size = layer.drawableSize
+        guard size.width >= 1, size.height >= 1, size.width.isFinite, size.height.isFinite else {
+            reject(.drawableSize); return nil
+        }
+        let deadline = health.withLock { loupe ? $0.loupeRetry : $0.retry }
+        guard deadline <= ProcessInfo.processInfo.systemUptime else { reject(.backoff); return nil }
         guard let target = layer.nextDrawable() else {
             health.withLock {
-                $0.failures += 1
-                $0.retry = ProcessInfo.processInfo.systemUptime + 0.12
+                $0.rejected[.nextDrawableNil,default: 0] += 1
+                let retry = ProcessInfo.processInfo.systemUptime + 0.12
+                if loupe { $0.loupeRetry = retry } else { $0.retry = retry }
             }
             return nil
         }
-        guard layer === (loupe ? snapshot().magnifier : snapshot().layer),
-              target.texture.width == Int(layer.drawableSize.width),
-              target.texture.height == Int(layer.drawableSize.height) else { return nil }
+        let latest = snapshot()
+        guard layer === (loupe ? latest.magnifier : latest.layer),
+              latest.generation == expected.generation else { reject(.stale); return nil }
+        // Fractional or changing layer sizes do not invalidate an acquired drawable.
+        if CGFloat(target.texture.width) != size.width || CGFloat(target.texture.height) != size.height {
+            reject(.textureMismatch)
+        }
         return target
     }
 
@@ -85,22 +163,29 @@ final class PreviewSurface: Sendable {
             return value
         }
     }
-    private let bins = OSAllocatedUnfairLock(initialState: [UInt32]())
     // The main actor is the only writer. Assemble the immutable snapshot
     // there, so the lock's Sendable closure never captures a UIKit layer.
     @MainActor func attach(_ layer: CAMetalLayer?, flags: OverlaySettings) {
         let old = snapshot()
+        guard old.layer !== layer || old.flags != flags else { return }
         let next = State(layer: layer, flags: flags, magnifier: old.magnifier, region: old.region)
-        state.withLock { $0 = next }
+        state.withLock {
+            let generation = $0.generation &+ 1
+            $0 = next
+            $0.generation = generation
+        }
     }
     @MainActor func magnify(_ layer: CAMetalLayer?, region: SIMD4<Float>) {
         let old = snapshot()
         let next = State(layer: old.layer, flags: old.flags, magnifier: layer, region: region)
-        state.withLock { $0 = next }
+        state.withLock {
+            let generation = $0.generation
+            $0 = next
+            $0.generation = generation
+        }
     }
     func snapshot() -> State { state.withLock { $0 } }
-    func publish(_ data: [UInt32]) { bins.withLock { $0 = data } }
-    func histogram() -> [UInt32] { bins.withLock { $0 } }
+    func histogram() -> [UInt32] { health.withLock { $0.bins } }
 }
 
 protocol PreviewInstrument {
@@ -166,19 +251,34 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
     func flush() { CVMetalTextureCacheFlush(cache,0) }
 
     nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { surface.reject(.format); return }
+        render(buffer,path: .live)
+    }
+
+    func render(_ buffer: CVPixelBuffer, path: PreviewSurface.Path, finished: (@Sendable () -> Void)? = nil) {
+        var committed = false
+        defer { if !committed { finished?() } }
         autoreleasepool {
-            guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-                  CVPixelBufferGetPixelFormatType(buffer) == StreamCode.full,
-                  CVPixelBufferGetPlaneCount(buffer) == 2, slots.wait(timeout: .now()) == .success else { return }
-            surface.receivedFrame(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
-            let state = surface.snapshot()
-            guard state.layer != nil, let y = texture(buffer, 0, .r8Unorm), let uv = texture(buffer, 1, .rg8Unorm),
-                  let luma = CVMetalTextureGetTexture(y), let chroma = CVMetalTextureGetTexture(uv),
-                  let cmd = queue.makeCommandBuffer(), let drawable = surface.drawable(state) else {
-                slots.signal()
-                return
+            let format = CVPixelBufferGetPixelFormatType(buffer)
+            let ten = path == .calibration && (format == StreamCode.x420 || format == StreamCode.xf20)
+            guard format == StreamCode.full || ten,
+                  CVPixelBufferGetPlaneCount(buffer) == 2 else { surface.reject(.format); return }
+            guard slots.wait(timeout: .now()) == .success else { surface.reject(.slots); return }
+            defer { if !committed { slots.signal() } }
+            if path == .live {
+                surface.receivedFrame(width: CVPixelBufferGetWidth(buffer),height: CVPixelBufferGetHeight(buffer))
             }
-            let flags = state.flags
+            let state = surface.snapshot()
+            guard state.layer != nil else { surface.reject(.detached); return }
+            guard let y = texture(buffer,0,ten ? .r16Unorm : .r8Unorm),
+                  let uv = texture(buffer,1,ten ? .rg16Unorm : .rg8Unorm),
+                  let luma = CVMetalTextureGetTexture(y), let chroma = CVMetalTextureGetTexture(uv) else {
+                surface.reject(.texture); return
+            }
+            guard let cmd = queue.makeCommandBuffer() else { surface.reject(.command); return }
+            guard let drawable = surface.drawable(state) else { return }
+            var flags = state.flags
+            if path == .calibration { flags = OverlaySettings(rotation: flags.rotation) }
             let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
             let is601 = matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String)
             let mask = flags.zebra ? surface.mask() : nil
@@ -189,14 +289,16 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
                 }
             }
             var params = SIMD4<UInt32>(flags.rotation, clipBuffer == nil ? 0 : 1, flags.peak ? 1 : 0, is601 ? 1 : 0)
+            if ten { params.w |= format == StreamCode.x420 ? 4 : 2 }
             if lastPeaking != flags.peak {
                 lastPeaking = flags.peak
                 LogStore.shared.notice("Viewfinder focus peaking \(flags.peak ? "on" : "off")")
             }
             frame = (frame + 1) % 9
             var bins: MTLBuffer?
-            if flags.scope != .off, !flags.scope.sensor, frame.isMultiple(of: 3),
-               let compute = cmd.makeComputeCommandEncoder() {
+            if path == .live, frame.isMultiple(of: 3),
+               (flags.scope != .off && !flags.scope.sensor) || surface.requiresLuma {
+                guard let compute = cmd.makeComputeCommandEncoder() else { surface.reject(.scopeEncoder); return }
                 let counts = counters[frame / 3]
                 memset(counts.contents(), 0, counts.length)
                 let crop = flags.ratio.crop(PixelSize(width: luma.width, height: luma.height))
@@ -217,7 +319,9 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
                 pass.colorAttachments[0].texture = target.texture
                 pass.colorAttachments[0].loadAction = .dontCare
                 pass.colorAttachments[0].storeAction = .store
-                guard let render = cmd.makeRenderCommandEncoder(descriptor: pass) else { return false }
+                guard let render = cmd.makeRenderCommandEncoder(descriptor: pass) else { surface.reject(.encoder); return false }
+                render.setViewport(MTLViewport(originX: 0,originY: 0,width: Double(target.texture.width),
+                                               height: Double(target.texture.height),znear: 0,zfar: 1))
                 var viewport = region
                 var options = params
                 if loupe {
@@ -234,21 +338,17 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
                 render.endEncoding()
                 return true
             }
-            guard draw(drawable, region: SIMD4(0.5, 0.5, 1, 1), loupe: false) else { slots.signal(); return }
-            if let lens = surface.drawable(state,loupe: true), draw(lens, region: state.region, loupe: true) {
+            guard draw(drawable, region: SIMD4(0.5, 0.5, 1, 1), loupe: false) else { return }
+            if path == .live, let lens = surface.drawable(state,loupe: true), draw(lens, region: state.region, loupe: true) {
                 cmd.present(lens)
             }
             let resources = FrameResources(y, uv, bins)
             cmd.addCompletedHandler { @Sendable [surface, slots, resources] completed in
-                defer { slots.signal() }
-                guard completed.status == .completed else { return }
-                surface.rendered()
-                if let bins = resources.bins {
-                    let start = bins.contents().assumingMemoryBound(to: UInt32.self)
-                    surface.publish(Array(UnsafeBufferPointer(start: start, count: 1024)))
-                }
+                defer { slots.signal(); finished?() }
+                surface.complete(completed,generation: state.generation,path: path,bins: resources.bins)
             }
             cmd.present(drawable)
+            committed = true
             cmd.commit()
         }
     }

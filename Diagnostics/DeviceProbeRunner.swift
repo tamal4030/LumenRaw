@@ -118,13 +118,18 @@ actor CalibrationLab {
     private var masked: [Distribution]?
     private var dark = [String: [Double]]()
 
-    func run(_ step: Int, automated: Bool = false) async throws -> [ProbeRow] {
+    private var lastPatch = ProbeRow()
+    private var partialSweep = [ProbeRow]()
+
+    func run(_ step: Int, automated: Bool = false, surface: PreviewSurface? = nil, deferFits: Bool = false) async throws -> [ProbeRow] {
+        partialSweep.removeAll()
         var rows = [ProbeRow]()
         if step == 6 { dark.removeAll() }
         do {
             for lens in RearLens.allCases {
                 try Task.checkCancellation()
-                try await engine.start(lens,controls: Controls(),surface: PreviewSurface())
+                let target = step == 2 ? (surface ?? PreviewSurface()) : PreviewSurface()
+                try await engine.start(lens,controls: Controls(),surface: target)
                 try await Task.sleep(for: .milliseconds(600))
                 let first = rows.count
                 let minimum = lens.iso.lowerBound
@@ -158,7 +163,7 @@ actor CalibrationLab {
                         rows.append(["probe":"5","status":"Inconclusive. Run capped and DC LED passes in Diagnostics."])
                     } else { rows += try await sweep(lens,covered: false) }
                 case 6: rows += try await sweep(lens,covered: true)
-                case 2: rows.append(try await engine.measureStream(fps: 30,seconds: 7,pan: true, saveFit: !automated))
+                case 2: rows.append(try await engine.measureStream(fps: 30,seconds: 7,pan: true, saveFit: !automated && !deferFits))
                 default:
                     let start = await MainActor.run { UIDevice.current.batteryLevel }
                     var item = try await engine.measureStream(fps: step == 3 ? 30 : 15,seconds: 120,pan: false)
@@ -173,6 +178,7 @@ actor CalibrationLab {
         } catch {
             if step == 6 { dark.removeAll() }
             await engine.stop()
+            if !partialSweep.isEmpty { return rows + partialSweep }
             throw error
         }
         return rows
@@ -191,7 +197,10 @@ actor CalibrationLab {
               abs(duration.doubleValue-t) <= max(0.00002,t*0.03) else {
             throw CameraFailure("Probe 5 exposure did not settle.")
         }
-        return try autoreleasepool { try ProbeFrame(still,overscan: false).raw }
+        let frame = try autoreleasepool { try ProbeFrame(still,overscan: false) }
+        lastPatch = ["measuredISO":sensitivity.stringValue,"measuredSeconds":String(duration.doubleValue),
+                     "wordToDNG":String(frame.scale),"black":String(describing: frame.black)]
+        return frame.raw
     }
 
     private func sweep(_ lens: RearLens, covered: Bool) async throws -> [ProbeRow] {
@@ -208,10 +217,32 @@ actor CalibrationLab {
                 var offset = 0.0
                 for pair in 0..<16 {
                     let t = 0.000015*pow(0.001/0.000015,Double(pair)/15)
-                    let a = try await patch(iso,t), b = try await patch(iso,t)
+                    let a = try await patch(iso,t)
+                    let first = lastPatch
+                    let b = try await patch(iso,t)
                     for phase in 0..<4 {
                         let p = PhotonTransfer(a,b,phase: phase,dark: true)
-                        guard p.variance > 0, abs(p.mean) < 0.015, p.n > 3500 else {
+                        let failures = p.darkFailures
+                        if !failures.isEmpty {
+                            row["status"] = "Inconclusive. Invalid dark pair"
+                            row["lens"] = lens.title
+                            row["pair"] = String(pair)
+                            row["phase"] = String(phase)
+                            row["seconds"] = String(t)
+                            row["mean"] = String(p.mean)
+                            row["variance"] = String(p.variance)
+                            row["rawN"] = "4096"
+                            row["n"] = String(p.n)
+                            row["failed"] = failures.joined(separator: ",")
+                            row["thresholds"] = PhotonTransfer.darkThresholds
+                            for (key,value) in first { row["A."+key] = value }
+                            for (key,value) in lastPatch { row["B."+key] = value }
+                            partialSweep = rows.map { prior in
+                                var entry = prior
+                                entry["lens"] = lens.title
+                                return entry
+                            } + [row]
+                            LogStore.shared.error("Invalid dark pair \(row)")
                             throw CameraFailure("Invalid dark pair. Cover both lenses and repeat Probe 5.")
                         }
                         sum[phase] += p.variance/16
@@ -288,6 +319,7 @@ struct DeviceProbeRunner: View {
 
     @Environment(\.scenePhase) private var phase
     @State private var lab = CalibrationLab()
+    @State private var sweepSurface = PreviewSurface()
     @State private var task: Task<Void,Never>?
     @State private var power = ExposurePower()
     @State private var rows: [ProbeRow] = []
@@ -353,6 +385,16 @@ struct DeviceProbeRunner: View {
                 }
             }.padding(20)
         }
+        .overlay {
+            if step == 2 && task != nil {
+                ZStack(alignment: .bottom) {
+                    Color.black
+                    SweepFinder(surface: sweepSurface).aspectRatio(4.0/3.0,contentMode: .fit)
+                        .frame(maxWidth: .infinity,maxHeight: .infinity).allowsHitTesting(false)
+                    Button("Stop") { task?.cancel() }.buttonStyle(.glass).padding()
+                }
+            }
+        }
         .navigationBarBackButtonHidden(running)
         .interactiveDismissDisabled(running)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
@@ -401,7 +443,12 @@ struct DeviceProbeRunner: View {
                     let restored = await power.restoreAndVerify()
                     add(["probe":"7","brightnessRestored":String(restored)])
                 } else {
-                    for row in try await lab.run(step) { add(row) }
+                    let output = try await lab.run(step,surface: sweepSurface)
+                    for row in output { add(row) }
+                    if let failure = output.first(where: { $0["status"]?.hasPrefix("Inconclusive") == true }) {
+                        message = failure["status"] ?? "Probe incomplete."
+                        return
+                    }
                 }
                 message = "Pass complete. Review the readings or continue to the next pass."
             } catch {

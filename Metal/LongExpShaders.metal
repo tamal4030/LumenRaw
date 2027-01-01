@@ -76,6 +76,7 @@ inline float3 videoP3(float y, float2 c, constant LRLinearizeParams& p) {
                        float3(0.177538f,0.966806f,0.072397f),
                        float3(0,0,0.910520f))*rgb;
     }
+    if (p.exposureScale==1.0f) return rgb;
     return rgb*p.exposureScale;
 }
 // All warps are inverse gathers in unrotated sensor coordinates. The solver
@@ -87,13 +88,23 @@ static_assert(__builtin_offsetof(WarpState, prePx)==56, "WarpState pre");
 static_assert(__builtin_offsetof(WarpState, postPx)==60, "WarpState post");
 static_assert(__builtin_offsetof(WarpState, best)==64, "WarpState best");
 inline float2 project(float3 v) { return v.xy/v.z; }
-inline float2 warpPoint(float2 uv, device const float* rows, device const WarpState& warp, float2 dim) {
-    float2 q = (project(warp.correction*float3(uv*2-1,1))+1)*0.5f*dim-0.5f;
+inline float2 warpCentered(float2 centered, device const float* rows, device const WarpState& warp, float2 dim) {
+    float2 q = (project(warp.correction*float3(centered,1))+1)*0.5f*dim-0.5f;
     if (!all(isfinite(q))) return float2(-1.0f);
     device const float* a = rows + 9*int(clamp(q.y,0.0f,dim.y-1));
     float3 v(q,1);
     return project(float3(dot(float3(a[0],a[1],a[2]),v),dot(float3(a[3],a[4],a[5]),v),
                           dot(float3(a[6],a[7],a[8]),v)));
+}
+inline float2 warpPoint(float2 uv, device const float* rows, device const WarpState& warp, float2 dim) {
+    return warpCentered(uv*2-1,rows,warp,dim);
+}
+// All observations in a video batch have the same full-gate dimensions.
+// Reuse only the normalized site. Every homography and row seed stays distinct.
+inline float2 batchCenter(uint2 g, FRead y, uint mask) {
+    if (mask==0u) return float2(0.0f);
+    float2 dim=float2(float(y.get_width()),float(y.get_height()));
+    return ((float2(g)+0.5f)/dim)*2-1;
 }
 // The camera's 420f planes are UNORM, never FP32 filtered textures.
 // Read four normalized texels before scaling. P010 must unpack first.
@@ -136,6 +147,55 @@ inline float4 videoPixel(FRead y, FRead uv, uint2 g, constant LRLinearizeParams&
         (p.is10Bit ? unpack(y,int2(g),1u).x : y.read(g).r*255.0f);
     float2 c=videoCode(uv,q*0.5f+float2(p.chromaOffsetX,-0.25f),p.is10Bit).xy;
     return float4(videoP3(l,c,p),1.0f);
+}
+
+// A full SIMD group owns an 8x4 output block. Exchange the exact UNORM
+// reads in registers, preserving the scalar gather's clamp and mix order.
+// Integer origins are independent for each observation and each plane.
+inline float2 sharedUV(FRead uv, uint lane, uint2 origin, uint2 last, uint2 rel, float2 f) {
+    uint2 at=min(origin+uint2(lane%6u,lane/6u),last);
+    float2 v=uv.read(at).xy;
+    uint i=6u*rel.y+rel.x;
+    float2 a=mix(simd_shuffle(v,ushort(i)),simd_shuffle(v,ushort(i+1u)),f.x);
+    float2 b=mix(simd_shuffle(v,ushort(i+6u)),simd_shuffle(v,ushort(i+7u)),f.x);
+    return mix(a,b,f.y)*255.0f;
+}
+inline float sharedY(FRead y, uint lane, uint2 origin, uint2 last, uint2 rel, float2 f) {
+    uint2 at=origin+uint2(2u*(lane%5u),lane/5u);
+    float2 v=float2(y.read(min(at,last)).r,y.read(min(at+uint2(1,0),last)).r);
+    uint i=5u*rel.y+rel.x/2u;
+    float2 a=simd_shuffle(v,ushort(i)), b=simd_shuffle(v,ushort(i+1u));
+    float2 c=simd_shuffle(v,ushort(i+5u)), d=simd_shuffle(v,ushort(i+6u));
+    float2 top=(rel.x&1u)!=0u ? float2(a.y,b.x) : a;
+    float2 bottom=(rel.x&1u)!=0u ? float2(c.y,d.x) : c;
+    return mix(mix(top.x,top.y,f.x),mix(bottom.x,bottom.y,f.x),f.y);
+}
+inline float4 batchPixel(FRead y, FRead uv, uint2 g, constant LRLinearizeParams& p,
+                         device const float* rows, device const WarpState& warp, bool aligned, uint lane, float2 centered) {
+    // Keep P010, partial validity and wide projective footprints scalar.
+    // Never call a shuffle in a divergent branch or from opticalSkirt.
+    if (p.is10Bit || !p.isFullRange) return videoPixel(y,uv,g,p,rows,warp,aligned);
+    uint2 last=uint2(y.get_width(),y.get_height())-1u;
+    float2 q=float2(g);
+    if (aligned) {
+        if (warp.drop) return float4(0);
+        float2 dim=float2(last+1u);
+        q=warpCentered(centered,rows,warp,dim);
+        bool valid=all(isfinite(q)) && all(q>=0) && all(q<=float2(last));
+        if (!simd_all(valid)) return videoPixel(y,uv,g,p,rows,warp,aligned);
+    }
+    uint2 endUV=uint2(uv.get_width(),uv.get_height())-1u;
+    float2 pos=clamp(q*0.5f+float2(p.chromaOffsetX,-0.25f),float2(0),float2(endUV));
+    uint2 lo=uint2(pos), base=uint2(simd_min(lo.x),simd_min(lo.y));
+    uint2 offset=lo-base;
+    uint2 start=uint2(q), origin=start;
+    if (aligned) origin=uint2(simd_min(start.x),simd_min(start.y));
+    uint2 rel=start-origin;
+    if (!simd_all(all(offset<=uint2(4,3)) && all(rel<=uint2(8,4))))
+        return videoPixel(y,uv,g,p,rows,warp,aligned);
+    float l=aligned ? sharedY(y,lane,origin,last,rel,q-float2(start)) : y.read(g).r;
+    float2 c=sharedUV(uv,lane,base,endUV,offset,pos-float2(lo));
+    return float4(videoP3(l*255.0f,c,p),1.0f);
 }
 
 // Only a partially saturated, admitted streak needs the optical skirt.
@@ -228,9 +288,8 @@ kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(
     array<FRead,LR_VIDEO_BATCH_SIZE> luma [[texture(4)]], array<FRead,LR_VIDEO_BATCH_SIZE> chroma [[texture(10)]],
     constant LRLightTrailParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
     device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
-    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
-    // Direct, clamped FP32 interpolation. No group-wide UV preload,
-    // dynamic tile origin or synchronization for the six independent warps.
+    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
     uint2 evenSite=uint2(2u*gid.x,gid.y), oddSite=evenSite+uint2(1,0);
     float3 bg=p.frameIndex ? bgMean.read(gid).rgb : float3(0);
     float2 stats=p.frameIndex ? float2(bgStats.read(evenSite).r,bgStats.read(oddSite).r) : float2(0);
@@ -238,10 +297,11 @@ kernel void video_trails_batch(FRW bgMean [[texture(0)]], FRW bgStats [[texture(
     float2 meta(0);
     bool loaded=p.frameIndex==0, changed=loaded;
     float tau=p.tauTrailAbs;
+    float2 centered=batchCenter(gid,luma[0],batch.y);
     for (uint i=0; i<batch.x; ++i) {
         bool aligned=(batch.y & (1u<<i))!=0;
         device const float* table=rows+i*LR_WIDE_HEIGHT*9;
-        float4 input=videoPixel(luma[i],chroma[i],gid,color[i],table,warp[i],aligned);
+        float4 input=batchPixel(luma[i],chroma[i],gid,color[i],table,warp[i],aligned,lane,centered);
         trailObservation(input,luma[i],chroma[i],gid,color+i,table,warp+i,aligned,
                          p,trailSum,trailMeta,bg,stats,t,meta,loaded,changed,tau);
     }
@@ -259,12 +319,14 @@ inline void smoothObservation(float4 input, thread float4& mu, thread float4& s,
                               constant LRMotionSmoothParams& p) {
     if (input.a>0) {
         float dy = dot(input.rgb-mu.rgb,p3Y);
-        float sigma = sqrt(max(p.readNoiseB,s.y/max(s.x-s.w/max(s.x,1.0f),1.0f)));
-        float u = abs(dy)/(sigma*p.motionScale);
         float w = 1;
         if (mu.w>=float(p.warmupFrames)) {
-            float f = saturate(1-u*u/(p.tukeyC*p.tukeyC));
-            w = p.estimator ? f*f : min(1.0f,p.huberK/max(u,1e-6f));
+            float sigma = sqrt(max(p.readNoiseB,s.y/max(s.x-s.w/max(s.x,1.0f),1.0f)));
+            float u = abs(dy)/(sigma*p.motionScale);
+            if (p.estimator) {
+                float f = saturate(1-u*u/(p.tukeyC*p.tukeyC));
+                w = f*f;
+            } else w = min(1.0f,p.huberK/max(u,1e-6f));
         }
         // Tukey downweights every nonzero residual, including ordinary
         // sensor noise. Only a zero-weight sample is a Tukey rejection.
@@ -283,12 +345,14 @@ kernel void video_smooth_batch(FRW meanTex [[texture(0)]], FRW varMeta [[texture
     array<FRead,LR_VIDEO_BATCH_SIZE> luma [[texture(4)]], array<FRead,LR_VIDEO_BATCH_SIZE> chroma [[texture(10)]],
     constant LRMotionSmoothParams& p [[buffer(0)]], constant LRLinearizeParams* color [[buffer(1)]],
     device const float* rows [[buffer(2)]], device const WarpState* warp [[buffer(3)]],
-    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    constant uint2& batch [[buffer(4)]], uint2 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
     float4 mu=p.frameIndex ? meanTex.read(gid) : float4(0);
     float4 s=p.frameIndex ? varMeta.read(gid) : float4(0);
+    float2 centered=batchCenter(gid,luma[0],batch.y);
     for (uint i=0; i<batch.x; ++i) {
-        float4 input=videoPixel(luma[i],chroma[i],gid,color[i],rows+i*LR_WIDE_HEIGHT*9,warp[i],
-                                (batch.y & (1u<<i))!=0);
+        float4 input=batchPixel(luma[i],chroma[i],gid,color[i],rows+i*LR_WIDE_HEIGHT*9,warp[i],
+                                (batch.y & (1u<<i))!=0,lane,centered);
         smoothObservation(input,mu,s,p);
     }
     meanTex.write(mu,gid);

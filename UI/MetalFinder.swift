@@ -9,6 +9,49 @@ struct MetalFinder: UIViewRepresentable {
 
     final class Finder: MTKView {
         weak var model: CameraModel?
+        var surface: PreviewSurface?
+        private var retry: Task<Void,Never>?
+
+        // A scene activation can precede both the first layout and a valid scale.
+        private func retryAttachment() {
+            guard retry == nil, window != nil else { return }
+            retry = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self else { return }
+                retry = nil
+                if window?.windowScene?.activationState == .foregroundActive { updateSurface() }
+            }
+        }
+
+        func tearDown() {
+            NotificationCenter.default.removeObserver(self)
+            rotationTask?.cancel()
+            retry?.cancel()
+            suspendSurface()
+            surface = nil
+            model = nil
+        }
+
+        func observeSurface() {
+            autoResizeDrawable = true
+            isPaused = true
+            enableSetNeedsDisplay = false
+            colorPixelFormat = .bgra8Unorm
+            framebufferOnly = true
+            if let metal = layer as? CAMetalLayer {
+                metal.maximumDrawableCount = 3
+                metal.allowsNextDrawableTimeout = true
+            }
+            let center = NotificationCenter.default
+            for name in [UIApplication.willResignActiveNotification, UIScene.willDeactivateNotification] {
+                center.addObserver(self,selector: #selector(suspendSurface),name: name,object: nil)
+            }
+            for name in [UIApplication.didBecomeActiveNotification, UIScene.didActivateNotification] {
+                center.addObserver(self,selector: #selector(updateSurface),name: name,object: nil)
+            }
+            center.addObserver(self,selector: #selector(orientationChanged),
+                               name: UIDevice.orientationDidChangeNotification,object: nil)
+        }
 
         @objc func meter(_ gesture: UIGestureRecognizer) {
             let hold = gesture is UILongPressGestureRecognizer
@@ -24,22 +67,30 @@ struct MetalFinder: UIViewRepresentable {
             updateSurface()
         }
         @objc func suspendSurface() {
-            guard let surface = model?.surface, surface.snapshot().layer === layer else { return }
+            guard let surface, surface.snapshot().layer === layer else { return }
             surface.attach(nil,flags: overlay)
         }
         @objc func updateSurface() {
             guard let window, window.windowScene?.activationState == .foregroundActive,
                   bounds.width > 0, bounds.height > 0, let metal = layer as? CAMetalLayer else {
                 suspendSurface()
+                retryAttachment()
                 return
             }
             let scale = traitCollection.displayScale
             let size = CGSize(width: (bounds.width*scale).rounded(),height: (bounds.height*scale).rounded())
-            if drawableSize != size {
+            guard scale.isFinite, scale > 0, size.width.isFinite, size.height.isFinite,
+                  size.width >= 1, size.height >= 1 else {
+                suspendSurface()
+                retryAttachment()
+                return
+            }
+            if drawableSize != size || metal.drawableSize != size {
                 suspendSurface()
                 drawableSize = size
+                metal.drawableSize = size
             }
-            model?.surface.attach(metal,flags: overlay)
+            surface?.attach(metal,flags: overlay)
         }
 
         var rotationTask: Task<Void,Never>?
@@ -68,29 +119,16 @@ struct MetalFinder: UIViewRepresentable {
             case .portraitUpsideDown: 3
             default: 1
             }
-            rotated?(value)
+            if let rotated { rotated(value) }
+            else if overlay.rotation != value { overlay.rotation = value; updateSurface() }
         }
     }
 
     func makeUIView(context: Context) -> Finder {
         let view = Finder(frame: .zero, device: MTLCreateSystemDefaultDevice())
-        view.isPaused = true
-        view.enableSetNeedsDisplay = false
-        view.colorPixelFormat = .bgra8Unorm
-        view.framebufferOnly = true
-        view.autoResizeDrawable = false
-        if let layer = view.layer as? CAMetalLayer {
-            layer.maximumDrawableCount = 3
-            layer.allowsNextDrawableTimeout = true
-        }
-        NotificationCenter.default.addObserver(view,selector: #selector(Finder.suspendSurface),
-            name: UIApplication.willResignActiveNotification,object: nil)
-        NotificationCenter.default.addObserver(view,selector: #selector(Finder.updateSurface),
-            name: UIApplication.didBecomeActiveNotification,object: nil)
         view.model = model
-        // A direct landscape-to-landscape flip can leave the view bounds unchanged.
-        NotificationCenter.default.addObserver(view, selector: #selector(Finder.orientationChanged),
-                                               name: UIDevice.orientationDidChangeNotification, object: nil)
+        view.surface = model.surface
+        view.observeSurface()
         view.rotated = { [weak model] value in
             Task { @MainActor in if model?.rotation != value { model?.rotation = value } }
         }
@@ -108,13 +146,7 @@ struct MetalFinder: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ view: Finder, coordinator: ()) {
-        NotificationCenter.default.removeObserver(view)
-        view.rotationTask?.cancel()
-        view.rotated = nil
-        if let surface = view.model?.surface, surface.snapshot().layer === view.layer {
-            surface.attach(nil,flags: surface.snapshot().flags)
-        }
-        view.model = nil
+        view.tearDown()
     }
 
     func updateUIView(_ view: Finder, context: Context) {
@@ -123,6 +155,19 @@ struct MetalFinder: UIViewRepresentable {
         view.updateSurface()
         for case let hardware as AVCaptureEventInteraction in view.interactions { hardware.isEnabled = enabled }
     }
+}
+
+// Only mounted while a manual rolling-shutter sweep is running.
+struct SweepFinder: UIViewRepresentable {
+    let surface: PreviewSurface
+    func makeUIView(context: Context) -> MetalFinder.Finder {
+        let view = MetalFinder.Finder(frame: .zero,device: MTLCreateSystemDefaultDevice())
+        view.surface = surface
+        view.observeSurface()
+        return view
+    }
+    func updateUIView(_ view: MetalFinder.Finder, context: Context) { view.updateSurface() }
+    static func dismantleUIView(_ view: MetalFinder.Finder, coordinator: ()) { view.tearDown() }
 }
 
 /// A second drawable samples the same frame, in display coordinates before

@@ -164,7 +164,17 @@ final class ExposureControl: Sendable {
         state.withLock {
             $0.metrics.queuedFrames += 1
             $0.metrics.maxQueueFrames = max($0.metrics.queuedFrames, $0.metrics.maxQueueFrames)
-            if spilled { $0.metrics.spilledFrames += 1 }
+            if spilled {
+                $0.metrics.spilledFrames += 1
+                $0.metrics.spillBytes += PixelSize.gate.pixels * 3 / 2
+            }
+        }
+    }
+    func checkpointSaved(frames: Int, bytes: Int, seconds: Double) {
+        state.withLock {
+            $0.metrics.checkpointFrames.append(frames)
+            $0.metrics.checkpointBytes.append(bytes)
+            $0.metrics.checkpointWriteMS.append(seconds*1000)
         }
     }
     func gpuBatch(start: Double, end: Double, frames: Int, trace: Bool) {
@@ -389,6 +399,10 @@ struct CaptureMetrics: Sendable, Codable {
     var maxQueueFrames = 0
     var queuedFrames = 0
     var spilledFrames = 0
+    var spillBytes = 0
+    var checkpointFrames = [Int]()
+    var checkpointBytes = [Int]()
+    var checkpointWriteMS = [Double]()
     var gpuBatches = 0
     var gpuSeconds = 0.0
     var gpuSpanSeconds = 0.0
@@ -404,6 +418,33 @@ struct StreamFrame {
     let k: simd_float3x3?
 }
 
+// One immutable pixel buffer at most, never a CMSampleBuffer or an unbounded
+// stream. Only this serial queue uses the dedicated calibration renderer.
+final class SweepDisplay: @unchecked Sendable {
+    private struct Image: @unchecked Sendable { let pixels: CVPixelBuffer }
+    private let queue = DispatchQueue(label: "com.lumenraw.sweep.display",qos: .userInitiated)
+    private let free = DispatchSemaphore(value: 1)
+    private let renderer: PreviewRenderer
+    init(surface: PreviewSurface) throws { renderer = try PreviewRenderer(surface: surface) }
+
+    func offer(_ pixels: CVPixelBuffer) {
+        guard free.wait(timeout: .now()) == .success else {
+            renderer.surface.reject(.displayBusy)
+            return
+        }
+        let image = Image(pixels: pixels)
+        let generation = renderer.surface.snapshot().generation
+        queue.async { [self] in
+            guard renderer.surface.snapshot().generation == generation else {
+                renderer.surface.reject(.stale)
+                free.signal()
+                return
+            }
+            renderer.render(image.pixels,path: .calibration) { [free] in free.signal() }
+        }
+    }
+}
+
 /// All mutable submission and trace state lives on the serial video queue.
 /// The camera actor detaches the delegate and fences that queue before reading it.
 final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
@@ -411,12 +452,16 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private let control: ExposureControl
     private let gpu: MetalComputeEngine?
     private let ring: MotionRing?
-    private(set) var trace = ReadoutTrace()
+    private let display: SweepDisplay?
+    private(set) var trace: ReadoutTrace
     private(set) var received = 0
     private(set) var failure: Error?
     private var last = 0.0
 
-    init(clock: CMClock?, control: ExposureControl, gpu: MetalComputeEngine? = nil, ring: MotionRing? = nil) {
+    init(clock: CMClock?, control: ExposureControl, gpu: MetalComputeEngine? = nil, ring: MotionRing? = nil,
+         display: SweepDisplay? = nil, ultra: Bool = false) {
+        self.display = display
+        trace = ReadoutTrace(ultra: ultra)
         self.clock = clock
         self.control = control
         self.gpu = gpu
@@ -440,6 +485,7 @@ final class StreamReceiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         do {
             if let gpu { try autoreleasepool { try gpu.submit(frame, previous: previous) } }
             if let ring { trace.add(frame,gyro: ring.drain()) }
+            display?.offer(image)
             received += 1
         } catch {
             failure = error

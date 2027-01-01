@@ -151,7 +151,13 @@ inline float wideGreen(threadgroup const float* t,int i,float iso,float variance
     // Opposite high-frequency phases do not resolve an edge direction.
     float gradient=max(abs(a-b),abs(c-d));
     float texture=smoothstep(2.5f*s,3.5f*s,span)*(1.0f-smoothstep(0.95f*span,span+1e-6f,gradient));
-    float w=max(shadow*flat,(1.0f-iso)*texture);
+    // At corners and crossing fine detail neither axis is a stable ratio
+    // reference. Use equal CFA phase weights only when BOTH axial changes
+    // exceed the noise floor. An isolated straight step retains its direction.
+    float crossing=smoothstep(4.0f*s,8.0f*s,span)*
+                   smoothstep(s,4.0f*s,min(abs(a-b),abs(c-d)))*
+                   smoothstep(0.0f,min(s,0.04f*span)+1e-7f,abs(g-t[i]));
+    float w=max(shadow*flat,(1.0f-iso)*max(texture,crossing));
     return mix(g,0.25f*(a+b+c+d),w);
 }
 // At an observed green, use the four diagonal greens plus the center.
@@ -187,10 +193,24 @@ inline float2 chromaRow(threadgroup const float* t,int i) {
     return row;
 }
 
+inline float fringeSupport(threadgroup const float* t,int i,uint site,constant Calibration& c) {
+    float3 wb=c.gains.xyz;
+    float nearby=0.0f;
+    constexpr int dirs[4]={-26,-1,1,26};
+    for (int j=0;j<4;j++) {
+        int d=dirs[j];
+        uint adjacent=site^(j==0 || j==3 ? 2u : 1u);
+        float gain=wb[adjacent==3u ? 2u : min(adjacent,1u)];
+        float a=t[i+d]/gain,b=t[i+3*d]/gain;
+        nearby=max(nearby,min(a,b));
+    }
+    float center=t[i]/wb[site==3u ? 2u : min(site,1u)];
+    return smoothstep(c.limits.x,c.limits.y,nearby)*smoothstep(0.22f,0.55f,nearby-center);
+}
+
 inline float3 cleanChroma(threadgroup const float* t,threadgroup const float2* rows,
                           int i,uint site,float3 rgb,
                           constant Calibration& c,float2 noise) {
-    float3 wb=c.gains.xyz;
     float sigma=sqrt(max(1e-12f,noise.y+noise.x*max(rgb.g,0.0f)));
     float limit=max(c.limits.z,2.0f*sigma);
     float spread=max(max(abs(t[i]-t[i-2]),abs(t[i]-t[i+2])),
@@ -234,17 +254,17 @@ inline float3 cleanChroma(threadgroup const float* t,threadgroup const float2* r
     if (purple>0.0f) {
         // Require a supported near-clipped pair on one ray, never a
         // lone hot pixel or a uniformly purple patch.
-        float nearby=0.0f;
-        constexpr int dirs[4]={-26,-1,1,26};
-        for (int j=0;j<4;j++) {
-            int d=dirs[j];
-            uint adjacent=site^(j==0 || j==3 ? 2u : 1u);
-            float gain=wb[adjacent==3u ? 2u : min(adjacent,1u)];
-            float a=t[i+d]/gain,b=t[i+3*d]/gain;
-            nearby=max(nearby,min(a,b));
+        float edge=fringeSupport(t,i,site,c);
+        // A clipped ray at an observed green can also support the adjacent
+        // reconstructed pixel. Share only evidence, never corrected RGB.
+        // Leave the center gate at full strength, taper across one CFA pitch.
+        if (c.geometry.z==3u && c.optics.noise.z<1.0f && edge<0.75f) {
+            constexpr int offsets[4]={-26,26,-1,1};
+            for (int j=0;j<4;j++) {
+                float support=fringeSupport(t,i+offsets[j],site^(j<2 ? 2u : 1u),c);
+                edge=max(edge,0.75f*(1.0f-c.optics.noise.z)*support);
+            }
         }
-        float center=t[i]/wb[site==3u ? 2u : min(site,1u)];
-        float edge=smoothstep(c.limits.x,c.limits.y,nearby)*smoothstep(0.22f,0.55f,nearby-center);
         float mask=smoothstep(0.015f,0.09f,purple/max(0.05f,dot(p3,bayer::p3Luma)));
         result=mix(result,float3(dot(result,luma)),0.88f*mask*edge);
     }

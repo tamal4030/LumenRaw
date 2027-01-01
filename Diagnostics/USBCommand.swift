@@ -11,7 +11,7 @@ struct USBCommand {
         "status": [], "state": [], "finish": [], "set": controls,
         "meterDark": [], "calibrate": ["covered"], "ettr": [], "scope": ["count"],
         "probe": ["step"], "recover": ["saveToPhotos"],
-        "capture": ["count","saveToPhotos","stopAfter","interrupt","stress30","bracketCap","expectBlocked","requireHDR","kill"]
+        "capture": ["count","expectedFPS","saveToPhotos","stopAfter","interrupt","stress30","bracketCap","expectBlocked","requireHDR","kill"]
     ]
     static let invalid = CameraFailure("Invalid USB command, parameter or control combination.")
 
@@ -25,6 +25,7 @@ struct USBCommand {
             if let v = fields[key], v != "true", v != "false" { throw Self.invalid }
         }
         if let n = fields["count"], !(1...60).contains(Int(n) ?? 0) { throw Self.invalid }
+        if let fps = fields["expectedFPS"], !LongSettings.ladder.contains(Int(fps) ?? 0) { throw Self.invalid }
         if let n = fields["stopAfter"], !(1...600).contains(Int(n) ?? 0) { throw Self.invalid }
         if let n = fields["bracketCap"], !["2","3","4"].contains(n) { throw Self.invalid }
         if op == "probe", !["0","1","2","3","4","5","6"].contains(fields["step"] ?? "") { throw Self.invalid }

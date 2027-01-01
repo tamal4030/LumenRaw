@@ -307,6 +307,31 @@ enum Phase2VectorTests {
         let payload = Data(0..<16)
         let crc = payload.withUnsafeBytes { LRCRC32C(0,$0.baseAddress!,16) }
         precondition(crc == 0xd9c908eb)
+        for fps in [2,5,10,15,30] {
+            for k in fps...33 {
+                let seconds = 1 / Double(k)
+                let pace = LongPace(fps: fps,seconds: seconds,iso: 35,metered: 0)
+                let locked = pace.videoTarget(minimum: 0.000015,maximum: 1,gains: 32...8000,pinned: true)
+                precondition(LongPace.matches(seconds,target: locked.seconds,fps: fps) && locked.iso == 35)
+            }
+        }
+        for seconds in [0.114837,0.117229,0.114161,0.114161,0.114837,0.114161] {
+            let pace = LongPace(fps: 5,seconds: seconds,iso: 35,metered: 0)
+            let locked = pace.videoTarget(minimum: 0.000015,maximum: 1,gains: 32...8000,pinned: true)
+            precondition(locked.seconds == 1.0/9 && LongPace.matches(0.111105,target: locked.seconds,fps: 5))
+        }
+        var packed = h
+        packed.version = 2
+        packed.reserved.0 = 1
+        packed.reserved.1 = 17
+        let compressed = LongCodec.header(packed,crc: crc)
+        let restored = try LongCodec.decode(compressed)
+        precondition(restored.version == 2 && restored.reserved.1 == 17)
+        for i in 0..<128 {
+            var damaged = compressed
+            damaged[i] ^= 1
+            precondition((try? LongCodec.decode(damaged)) == nil)
+        }
         var bytes = LongCodec.header(h,crc: crc)
         precondition(bytes.count == 128 && bytes.prefix(8) == Data("LRAWCHK1".utf8))
         let parsed = try LongCodec.decode(bytes)

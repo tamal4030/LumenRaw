@@ -175,7 +175,8 @@ actor CameraEngine: StillCapturing {
         startup = request
         do {
             if current == nil {
-                if preview == nil { preview = try PreviewRenderer(surface: surface) }
+                if preview?.surface !== surface { preview = try PreviewRenderer(surface: surface) }
+                surface.invalidate()
                 try configure(lens) // commits and releases the device lock before starting
                 session.startRunning()
             }
@@ -1183,6 +1184,10 @@ extension CameraEngine {
             throw CameraFailure("Full-gate video unavailable.")
         }
         let motion = MotionEngine()
+        let surface = preview?.surface
+        let display: SweepDisplay?
+        if pan, let surface { display = try SweepDisplay(surface: surface) }
+        else { display = nil }
         try videoCode(video,code,live: true)
         defer { try? videoCode(video,StreamCode.full,live: false) }
         let meter = read() ?? Reading()
@@ -1194,11 +1199,22 @@ extension CameraEngine {
             await motion.start(handheldVideo: true)
         }
         let control = ExposureControl()
-        let receiver = StreamReceiver(clock: session.synchronizationClock,control: control,ring: pan ? motion.ring : nil)
+        surface?.invalidate()
+        let initial = surface?.calibrationFrames ?? 0
+        var previous = initial
+        var lastChange = ContinuousClock.now
+        var stall = false
+        let receiver = StreamReceiver(clock: session.synchronizationClock,control: control,ring: pan ? motion.ring : nil,
+                                      display: display,ultra: current == .ultraWide)
         video.setSampleBufferDelegate(receiver,queue: frames)
         let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
         while ContinuousClock.now < deadline && !Task.isCancelled && CapturePressure.current != .critical {
             try? await Task.sleep(for: .milliseconds(50))
+            if pan, let surface {
+                let count = surface.calibrationFrames
+                if count != previous { previous = count; lastChange = .now }
+                if ContinuousClock.now >= lastChange.advanced(by: .seconds(1)) { stall = true }
+            }
         }
         control.end(.stop)
         await detach(video)
@@ -1208,9 +1224,20 @@ extension CameraEngine {
         guard count > 0, CapturePressure.current != .critical else {
             throw CameraFailure("The probe stream stopped before completing this pass.")
         }
-        var result = pan ? receiver.trace.fit(current,shutter: d.exposureDuration.seconds, save: saveFit) :
+        let displayed = (surface?.calibrationFrames ?? 0) &- initial
+        surface?.invalidate()
+        let healthy = !stall && displayed > 0 && surface?.drawableFailures == 0 &&
+            control.metrics.dropped == 0 && control.metrics.outOfBuffers == 0
+        var result = pan ? receiver.trace.fit(current,shutter: d.exposureDuration.seconds, save: saveFit && healthy) :
             ["probe":"2","fps":String(fps),"format":FourCC(code).fourCC,"received":String(count),
                 "seconds":String(seconds),"lockedShutter":String(d.exposureDuration.seconds)]
+        if pan {
+            result["calibrationFrames"] = String(displayed)
+            result["received"] = String(count)
+            result["format"] = FourCC(code).fourCC
+            result["continuousPreview"] = String(healthy)
+            if !healthy { result["status"] = "Inconclusive. Preview stalled or measurement dropped." }
+        }
         result["dropped"] = String(control.metrics.dropped)
         result["outOfBuffers"] = String(control.metrics.outOfBuffers)
         return result

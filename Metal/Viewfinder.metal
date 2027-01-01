@@ -29,7 +29,14 @@ fragment half4 viewPixel(Vertex v [[stage_in]], texture2d<half> y [[texture(0)]]
     if (p.x == 2) t = 1 - t;
     if (p.x == 3) t = float2(1 - t.y, t.x);
     float l = y.sample(linearPlane, t).r;
-    float3 rgb = videoRGB(l, float2(uv.sample(linearPlane, t).rg), p.w);
+    float2 c = float2(uv.sample(linearPlane, t).rg);
+    // A measurement feed may be full- or video-range 10-bit, MSB aligned.
+    if ((p.w & 6u)!=0u) {
+        bool limited=(p.w & 4u)!=0u;
+        l=(l*(65535.0f/64.0f)-(limited ? 64.0f : 0.0f))/(limited ? 876.0f : 1023.0f);
+        c=(c*(65535.0f/64.0f)-512.0f)/(limited ? 896.0f : 1023.0f)+128.0f/255.0f;
+    }
+    float3 rgb = videoRGB(l,c,p.w & 1u);
     uint2 cell=min(uint2(saturate(t)*float2(504,378)),uint2(503,377));
     uchar level=p.y ? mask[cell.y*504u+cell.x] : uchar(0);
     if (level!=0) {

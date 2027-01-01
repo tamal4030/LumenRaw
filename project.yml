@@ -32,7 +32,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.lumenraw.app
         PRODUCT_NAME: LumenRaw
         MARKETING_VERSION: "2.0.2"
-        CURRENT_PROJECT_VERSION: "16"
+        CURRENT_PROJECT_VERSION: "17"
         SWIFT_OBJC_BRIDGING_HEADER: App/LumenRaw-Bridging-Header.h
         GCC_ENABLE_OBJC_EXCEPTIONS: YES
         GENERATE_INFOPLIST_FILE: NO
