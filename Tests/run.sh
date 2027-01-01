@@ -22,7 +22,7 @@ clang -fno-fast-math -Wall -Wextra -Werror Diagnostics/CrashSignals.c Tests/Sign
 "$out/Signals" "$out/signal.log"
 "${compiler[@]}" -O -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
     -import-objc-header Tests/Host.h "$out/crc.o" Camera/LongExpTypes.swift Motion/GyroPath.swift \
-    Diagnostics/PhotonTransfer.swift Diagnostics/Measurements.swift Diagnostics/LogStore.swift Camera/CapturePlan.swift Camera/ExposurePlan.swift \
+    Diagnostics/USBCommand.swift Diagnostics/PhotonTransfer.swift Diagnostics/Measurements.swift Diagnostics/LogStore.swift Camera/CapturePlan.swift Camera/ExposurePlan.swift \
     Processing/BayerCalibration.swift Processing/SensorSamples.swift Processing/LosslessPrefix.swift Export/Metadata.swift \
     Export/GainMap.swift Export/HEIFInspector.swift Tests/*.swift -o "$out/Checks"
 "$out/Checks"

@@ -142,31 +142,18 @@ actor PhotoExporter: PhotoExporting {
                         LogStore.shared.warning("ISP HDR rejected auxiliary size")
                         continue
                     }
-                    guard let headroom = HEIFInspector.isoHeadroom(data) else {
+                    guard let tone = HEIFInspector.tone(data), let unity = tone.unity else {
                         LogStore.shared.warning("ISP HDR missing/unsupported ISO item associations, color or headroom")
                         continue
                     }
+                    let headroom = tone.headroom
                     guard headroom >= GainPlanes.threshold else {
                         LogStore.shared.warning("ISP HDR altH=\(headroom) EV below \(GainPlanes.threshold) EV")
                         continue
                     }
-                    if !original, crop.size == delivered,
-                       info[kCGImagePropertyDepth as String] as? Int == 10,
-                       (info[kCGImagePropertyProfileName as String] as? String)?.contains("P3") == true,
-                       let exif = info[kCGImagePropertyExifDictionary as String] as? [String:Any],
-                       exif[kCGImagePropertyExifISOSpeedRatings as String] != nil,
-                       exif[kCGImagePropertyExifSubsecTime as String] != nil,
-                       exif[kCGImagePropertyExifSubsecTimeOriginal as String] != nil,
-                       exif[kCGImagePropertyExifSubsecTimeDigitized as String] != nil,
-                       CGImageSourceGetType(source) as String? == UTType.heic.identifier,
-                       (info[kCGImagePropertyOrientation as String] as? Int ?? 1) == shot.orientation,
-                       (info[kCGImagePropertyGPSDictionary as String] != nil) == (shot.location != nil) {
-                        try data.write(to: url)
-                        LogStore.shared.notice("ISP native Main10 altH=\(headroom) EV")
-                        return delivered
-                    }
                     do {
-                        let map = try captured.cropped(crop,from: delivered,orientation: shot.orientation)
+                        let guarded = try captured.protected(native,unity: unity)
+                        let map = try guarded.cropped(crop,from: delivered,orientation: shot.orientation)
                         guard map.size == Self.half(crop.size) else {
                             LogStore.shared.warning("ISP HDR crop not half resolution")
                             continue
@@ -284,6 +271,10 @@ actor PhotoExporter: PhotoExporting {
             .workingColorSpace:linear,.workingFormat:CIFormat.RGBAh])
         defer { ctx.clearCaches() }
         let base = CIImage(cgImage: master).settingProperties(tags)
+        if url.pathExtension == "tiff" {
+            try ctx.writeTIFFRepresentation(of: base,to: url,format: .RGBA16,colorSpace: p3,options: [:])
+            return
+        }
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         let map = planes?.auxiliary(ctx,p3: p3,linear: linear)
         if planes != nil && map == nil { LogStore.shared.warning("EDR omitted. Half-size auxiliary failed validation.") }

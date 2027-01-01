@@ -2,6 +2,7 @@
 #import "../Diagnostics/CrashSignals.h"
 #include "../Docs/Codex/SharedABI/LumenRawABI.h"
 #include "../Processing/CheckpointCRC.h"
+#include "../Export/ToneColor.h"
 
 NS_ASSUME_NONNULL_BEGIN
 uint64_t LRProcessFootprint(void);

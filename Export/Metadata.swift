@@ -156,6 +156,15 @@ struct NativeDNG {
         }
     }
 
+    func hasUnknownNoiseReduction() throws -> Bool {
+        let sensor = try Self.directory(data, raw, little)
+        let main = try Self.directory(data, root, little)
+        guard let entry = sensor.entries[50935] ?? main.entries[50935],
+              try Self.number(entry,2,2,little) == 5, try Self.number(entry,4,4,little) == 1 else { return false }
+        let offset = try Self.number(entry,8,4,little)
+        return try Self.number(data,offset,8,little) == 0
+    }
+
     func tag(_ key: Int) throws -> [Double] {
         let sensor = try Self.directory(data, raw, little)
         let main = try Self.directory(data, root, little)

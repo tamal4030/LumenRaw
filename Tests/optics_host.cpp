@@ -93,7 +93,7 @@ API void process(float *src,float *dest,int width,int height,uint red,float iso,
                  float shot,float r,float b,float limit,int mode){
     Calibration c{};
     c.transform=float3x3(v3(1,0,0),v3(0,1,0),v3(0,0,1));
-    c.geometry.z=red;c.gains={r,1,b,1};c.limits={.78353f,.83354f,limit,1};c.optics.noise.z=iso;
+    c.geometry.z=red;c.gains={r,1,b,1};c.limits={.78353f,.83354f,limit,1};c.optics.noise.z=iso;c.optics.noise.x=shot;c.optics.noise.y=variance;
     c.optics.noise.w=mode>=3 ? 1.f : 0.f;
     if(mode>=3)mode-=2;
     float2 noise={shot,variance};
@@ -110,7 +110,8 @@ API void process(float *src,float *dest,int width,int height,uint red,float iso,
             int i=(4+j/18)*26+4+j%18;
             uint ch=bayer::channel(int2{j%18,j/18},red);
             float v=mode>0?greenVariance(t,i,c.gains[ch],noise):max(1e-12f,variance+shot*max(0.f,t[i]));
-            green[i]=ch==1u?measuredGreen(t,i,c.optics.noise.w,noise,limit):(mode==0?legacyGreenAt(t,i,iso,v):greenAt(t,i,iso,v));
+            float shadow=mode==0?0.f:(1.f-iso)*shadowMatch(t,i,red,noise,limit);
+            green[i]=ch==1u?measuredGreen(t,i,max(shadow,c.optics.noise.w),noise,limit):(mode==0?legacyGreenAt(t,i,iso,v):(red==3?wideGreen(t,i,iso,v,shadow,limit,noise):greenAt(t,i,iso,v)));
         }
         for(int py=0;py<16;py++)for(int px=0;px<16;px++){
             int i=(py+5)*26+px+5;

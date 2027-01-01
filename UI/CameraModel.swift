@@ -148,7 +148,11 @@ final class CameraModel {
                 usbConsumed = true
                 usbRunning = true
                 UIApplication.shared.isIdleTimerDisabled = true
-                await USBTestRunner(engine: engine, surface: surface, mode: usb).run()
+                if usb == .remote, let id = USBRemote.session(ProcessInfo.processInfo.arguments) {
+                    await USBRemote(self,engine,exporter).run(id)
+                } else {
+                    await USBTestRunner(engine: engine, surface: surface, mode: usb).run()
+                }
                 UIApplication.shared.isIdleTimerDisabled = false
                 usbRunning = false
                 try Task.checkCancellation()
@@ -203,6 +207,14 @@ final class CameraModel {
     }
 
     private func refreshRAW() async {
+        guard await engine.silentMeterAvailable else {
+            if !Task.isCancelled {
+                notice = "Silent RAW metering unavailable on this device."
+                zebras = false
+                if scope.sensor { scope = .off }
+            }
+            return
+        }
         let requested = plan, settings = controls, angle = rotation
         meteringRAW = true
         defer {
@@ -233,29 +245,33 @@ final class CameraModel {
         Task {
             defer { busy = false; nextRAW = .now }
             do {
-                while meteringRAW { try await Task.sleep(for: .milliseconds(20)) }
-                for pass in 0...4 {
-                    guard active, panel == nil else { return }
-                    let m = try await engine.measureRAW(plan,controls: controls,rotation: rotation)
-                    guard active, panel == nil else { return }
-                    if pass == 4 || (pass > 0 && !m.clipped && abs(m.correction) < 0.12) {
-                        surface.publishMask(zebras ? m.mask : nil)
-                        if abs(m.correction) >= 0.12 { notice = "ETTR reached an exposure limit. Check RAW highlights." }
-                        return
-                    }
-                    let target = m.iso*m.seconds*exp2(m.correction)
-                    // Prefer optical exposure over gain within the motion
-                    // budget. An existing slow manual shutter extends it.
-                    let ceiling = max(controls.shutter ?? 0,plan.lens == .wide ? 1.0/30 : 1.0/15)
-                    let time = min(ceiling,target/plan.lens.iso.lowerBound).bounded(Controls.seconds)
-                    controls.hold = false
-                    lockConfirmed = false
-                    controls.ev = 0
-                    controls.shutter = time
-                    controls.iso = (target/time).bounded(plan.lens.iso)
-                    try await engine.apply(controls)
-                }
+                try await runETTR()
             } catch { if active { notice = error.localizedDescription } }
+        }
+    }
+
+    func runETTR() async throws {
+        while meteringRAW { try await Task.sleep(for: .milliseconds(20)) }
+        for pass in 0...4 {
+            guard active, panel == nil else { throw CancellationError() }
+            let m = try await engine.measureRAW(plan,controls: controls,rotation: rotation)
+            guard active, panel == nil else { throw CancellationError() }
+            if pass == 4 || (pass > 0 && !m.clipped && abs(m.correction) < 0.12) {
+                surface.publishMask(zebras ? m.mask : nil)
+                if abs(m.correction) >= 0.12 { notice = "ETTR reached an exposure limit. Check RAW highlights." }
+                return
+            }
+            let target = m.iso*m.seconds*exp2(m.correction)
+            // Prefer optical exposure over gain within the motion
+            // budget. An existing slow manual shutter extends it.
+            let ceiling = max(controls.shutter ?? 0,plan.lens == .wide ? 1.0/30 : 1.0/15)
+            let time = min(ceiling,target/plan.lens.iso.lowerBound).bounded(Controls.seconds)
+            controls.hold = false
+            lockConfirmed = false
+            controls.ev = 0
+            controls.shutter = time
+            controls.iso = (target/time).bounded(plan.lens.iso)
+            try await engine.apply(controls)
         }
     }
 

@@ -18,18 +18,45 @@ struct MetalFinder: UIViewRepresentable {
             model?.meter(CGPoint(x: p.x / bounds.width, y: p.y / bounds.height), hold: hold)
         }
 
+        var overlay = OverlaySettings()
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            updateSurface()
+        }
+        @objc func suspendSurface() {
+            guard let surface = model?.surface, surface.snapshot().layer === layer else { return }
+            surface.attach(nil,flags: overlay)
+        }
+        @objc func updateSurface() {
+            guard let window, window.windowScene?.activationState == .foregroundActive,
+                  bounds.width > 0, bounds.height > 0, let metal = layer as? CAMetalLayer else {
+                suspendSurface()
+                return
+            }
+            let scale = traitCollection.displayScale
+            let size = CGSize(width: (bounds.width*scale).rounded(),height: (bounds.height*scale).rounded())
+            if drawableSize != size {
+                suspendSurface()
+                drawableSize = size
+            }
+            model?.surface.attach(metal,flags: overlay)
+        }
+
         var rotationTask: Task<Void,Never>?
         var rotated: ((UInt32) -> Void)?
         override func layoutSubviews() {
             super.layoutSubviews()
+            updateSurface()
             syncOrientation()
         }
 
         @objc func orientationChanged() {
+            suspendSurface()
             rotationTask?.cancel()
             rotationTask = Task { @MainActor [weak self] in
                 do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
                 self?.syncOrientation()
+                self?.updateSurface()
             }
         }
 
@@ -51,7 +78,15 @@ struct MetalFinder: UIViewRepresentable {
         view.enableSetNeedsDisplay = false
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = true
-        view.autoResizeDrawable = true
+        view.autoResizeDrawable = false
+        if let layer = view.layer as? CAMetalLayer {
+            layer.maximumDrawableCount = 3
+            layer.allowsNextDrawableTimeout = true
+        }
+        NotificationCenter.default.addObserver(view,selector: #selector(Finder.suspendSurface),
+            name: UIApplication.willResignActiveNotification,object: nil)
+        NotificationCenter.default.addObserver(view,selector: #selector(Finder.updateSurface),
+            name: UIApplication.didBecomeActiveNotification,object: nil)
         view.model = model
         // A direct landscape-to-landscape flip can leave the view bounds unchanged.
         NotificationCenter.default.addObserver(view, selector: #selector(Finder.orientationChanged),
@@ -73,7 +108,7 @@ struct MetalFinder: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ view: Finder, coordinator: ()) {
-        NotificationCenter.default.removeObserver(view,name: UIDevice.orientationDidChangeNotification,object: nil)
+        NotificationCenter.default.removeObserver(view)
         view.rotationTask?.cancel()
         view.rotated = nil
         if let surface = view.model?.surface, surface.snapshot().layer === view.layer {
@@ -84,7 +119,8 @@ struct MetalFinder: UIViewRepresentable {
 
     func updateUIView(_ view: Finder, context: Context) {
         view.syncOrientation()
-        model.surface.attach(view.layer as? CAMetalLayer, flags: flags)
+        view.overlay = flags
+        view.updateSurface()
         for case let hardware as AVCaptureEventInteraction in view.interactions { hardware.isEnabled = enabled }
     }
 }

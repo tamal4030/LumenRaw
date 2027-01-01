@@ -30,6 +30,56 @@ struct GainMap {
 
     var label: String { "\(type) \(size?.label ?? "unknown size")" }
 
+    // Native camera maps can raise the entire black floor. Work in the
+    // existing single-channel ISO code domain. Never change the SDR base.
+    // The 2x2 minimum protects mixed blocks and leaves margin for HEVC.
+    func protected(_ image: CGImage, unity: Double) throws -> GainMap {
+        let bad = CameraFailure("Unsupported ISP gain encoding.")
+        let key = kCGImageAuxiliaryDataInfoData as String
+        guard let size, image.width == size.width*2, image.height == size.height*2,
+              let layout, let step = layout[kCGImagePropertyBytesPerRow as String] as? Int,
+              let pixel = layout[kCGImagePropertyPixelFormat as String] as? NSNumber,
+              var data = info[key] as? Data, let space = CGColorSpace(name: CGColorSpace.displayP3),
+              (0...1).contains(unity) else { throw bad }
+        let half = pixel.uint32Value == kCVPixelFormatType_OneComponent16Half
+        guard half || pixel.uint32Value == kCVPixelFormatType_OneComponent8,
+              step >= size.width*(half ? 2 : 1), step <= data.count/size.height,
+              let strip = CGContext(data: nil,width: image.width,height: 16,bitsPerComponent: 8,
+                  bytesPerRow: image.width*4,space: space,
+                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+              let pixels = strip.data?.assumingMemoryBound(to: UInt8.self) else { throw bad }
+        let white = Float(unity)
+        try data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            for y in stride(from: 0,to: image.height,by: 16) {
+                let h = min(16,image.height-y)
+                guard let part = image.cropping(to: CGRect(x: 0,y: y,width: image.width,height: h)) else { throw bad }
+                strip.draw(part,in: CGRect(x: 0,y: 16-h,width: image.width,height: h))
+                func luma(_ i: Int) -> Int {
+                    (77*Int(pixels[i])+150*Int(pixels[i+1])+29*Int(pixels[i+2])) >> 8
+                }
+                for row in 0..<(h/2) {
+                    for x in 0..<size.width {
+                        let i = 8*(row*image.width+x), j = i+image.width*4
+                        let floorY = min(luma(i),luma(i+4),luma(j),luma(j+4))
+                        if floorY >= 195 { continue }
+                        let t = Float(max(0,floorY-145))/50
+                        let weight = t*t*(3-2*t)
+                        let k = (y/2+row)*step+x*(half ? 2 : 1)
+                        let value = half ? Float(bytes.loadUnaligned(fromByteOffset: k,as: Float16.self)) : Float(bytes[k])/255
+                        guard value.isFinite else { throw bad }
+                        if value <= white { continue }
+                        let code = white+(value-white)*weight
+                        if half { bytes.storeBytes(of: Float16(code),toByteOffset: k,as: Float16.self) }
+                        else { bytes[k] = UInt8(clamping: Int(code*255)) }
+                    }
+                }
+            }
+        }
+        var guarded = info
+        guarded[key] = data
+        return GainMap(type: type,info: guarded)
+    }
+
     func cropped(_ crop: Crop, from full: PixelSize, orientation: Int) throws -> GainMap {
         let bad = CameraFailure("Unsupported camera HDR gain map layout.")
         guard var description = layout, let size else { throw bad }

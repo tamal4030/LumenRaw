@@ -118,6 +118,20 @@ inline float4 videoPixel(FRead y, FRead uv, uint2 g, constant LRLinearizeParams&
         q=warpPoint((q+0.5f)/dim,rows,warp,dim);
         if (!all(isfinite(q)) || any(q<0) || any(q>dim-1)) return float4(0);
     }
+    // Interior 420f gathers have already passed the warp bounds check.
+    // Luma is scalar. Avoid a second clamp and unused chroma lanes.
+    if (!p.is10Bit && p.isFullRange) {
+        uint2 lo=uint2(q);
+        float l=y.read(lo).r;
+        if (aligned) {
+            uint2 hi=min(lo+1u,uint2(y.get_width(),y.get_height())-1u);
+            float2 f=q-float2(lo);
+            l=mix(mix(l,y.read(uint2(hi.x,lo.y)).r,f.x),
+                  mix(y.read(uint2(lo.x,hi.y)).r,y.read(hi).r,f.x),f.y);
+        }
+        float2 c=videoCode(uv,q*0.5f+float2(p.chromaOffsetX,-0.25f),0u).xy;
+        return float4(videoP3(l*255.0f,c,p),1.0f);
+    }
     float l=aligned ? videoCode(y,q,p.is10Bit).x :
         (p.is10Bit ? unpack(y,int2(g),1u).x : y.read(g).r*255.0f);
     float2 c=videoCode(uv,q*0.5f+float2(p.chromaOffsetX,-0.25f),p.is10Bit).xy;
@@ -158,9 +172,14 @@ inline void trailObservation(float4 input, FRead y, FRead uv, uint2 gid,
     tau=max(p.tauTrailAbs,p.kTrail*sigma);
     float dy=dot(input.rgb-bg,p3Y);
     float cap=max(1.0f,float(p.nBgCap));
-    bool warm=stats.x<min(cap,float(p.warmupFrames));
+    bool seeded=stats.x>0.0f;
     float decay=color!=nullptr && color->cometDecay>0.0f ? color->cometDecay : p.decayGamma;
-    bool hit=input.a>0 && !warm && dy>tau;
+    // A first-frame light is indistinguishable from a lamp until it
+    // leaves. Promote the old level on a downward transition and restart
+    // the background at the newly exposed value. Never mix the two modes.
+    bool falling=input.a>0 && seeded && dy < -tau;
+    bool hit=input.a>0 && seeded && (dy>tau || falling);
+    float3 candidate=falling ? bg : input.rgb;
     if (!loaded && (hit || decay<1.0f)) {
         t=trailSum.read(gid);
         meta=float2(trailMeta.read(evenSite).r,trailMeta.read(oddSite).r);
@@ -174,7 +193,11 @@ inline void trailObservation(float4 input, FRead y, FRead uv, uint2 gid,
         meta.x+=log(decay);
         if (t.a<1e-6f || meta.y<0.25f*tau) { t=float4(0); meta=float2(0); }
     }
-    if (input.a>0 && (warm || (dy<=max(p.tauBgAbs,p.kBg*sigma) && abs(dy)<=p.kDark*sigma))) {
+    if (input.a>0 && (!seeded || falling)) {
+        bg=input.rgb;
+        stats=float2(1.0f,0.0f);
+        tau=p.tauTrailAbs;
+    } else if (input.a>0 && !hit && dy<=max(p.tauBgAbs,p.kBg*sigma) && abs(dy)<=p.kDark*sigma) {
         if (stats.x>=cap) stats.y*=max(stats.x-2.0f,0.0f)/max(stats.x-1.0f,1.0f);
         stats.x=min(stats.x+1.0f,cap);
         bg+=(input.rgb-bg)/stats.x;
@@ -182,15 +205,19 @@ inline void trailObservation(float4 input, FRead y, FRead uv, uint2 gid,
     }
     if (hit) {
         changed=true;
-        // A clipped background cannot supply reliable skirt chroma.
-        float3 hue=peak(bg)>=p.cGuard ? input.rgb :
-            opticalSkirt(y,uv,gid,color,table,warp,aligned,input.rgb,p.cGuard);
+        // On the reverse transition the old pixels are no longer in
+        // the input planes. Never borrow hue from the newly visible scene.
+        float3 hue=falling || peak(bg)>=p.cGuard ? candidate :
+            opticalSkirt(y,uv,gid,color,table,warp,aligned,candidate,p.cGuard);
         float4 streak(hue,1.0f);
-        float z=p.beta*dy;
+        // Permanent uses the absolute peak and keeps its admission
+        // decision. Later background/variance updates cannot erase it.
+        float strength=decay<1.0f ? abs(dy) : dot(candidate,p3Y);
+        float z=p.beta*strength;
         if (t.a==0) { t=streak; meta.x=z; }
         else if (z>meta.x) { t=t*exp(meta.x-z)+streak; meta.x=z; }
         else t+=exp(z-meta.x)*streak;
-        meta.y=max(meta.y,dy);
+        meta.y=max(meta.y,strength);
     }
 }
 
@@ -342,7 +369,12 @@ inline float3 resolve(FRead a, FRead b, FRead c, FRead d, uint2 g, constant Reso
     if (p.flags.x==0) {
         float4 t=c.read(g);
         float dy=d.read(uint2(2u*g.x+1u,g.y)).r;
-        if (t.w<=0 || dy<=base.a) return base.rgb;
+        if (t.w<=0) return base.rgb;
+        if (p.flags.w!=0u) {
+            if (dy<=dot(base.rgb,p3Y)) return base.rgb;
+            return min(t.rgb*(dy/max(dot(t.rgb,p3Y),1e-6f)),float3(8.0f));
+        }
+        if (dy<=base.a) return base.rgb;
         float3 hue=t.rgb/max(t.w,1e-6f);
         float3 streak=hue*((dot(base.rgb,p3Y)+dy)/max(dot(hue,p3Y),1e-4f));
         return min(mix(base.rgb,streak,smoothstep(base.a,2.5f*base.a,dy)),float3(8.0f));
@@ -445,15 +477,19 @@ kernel void iclk_terms(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
     bool valid=all(isfinite(q)) && all(q>=1) && all(q<=level-2);
     uint2 at=clamp(uint2(xy),uint2(1),uint2(level)-2u);
     float err=valid ? readBilinearR32F(cur,q)-ref.read(at).r : 0.0f;
+    float w=valid ? min(1.0f,0.06f/max(abs(err),1e-6f)) : 0.0f;
+    device float* line=terms+(k/32u)*46u;
+    float loss=simd_sum(w*err*err), support=simd_sum(w);
+    if (lane==0) { line[44]=loss; line[45]=support; }
+    // The fourth evaluation needs no gradient loads or Jacobian.
+    if (params.z==3u) return;
     float dx=(ref.read(at+uint2(1,0)).r-ref.read(at-uint2(1,0)).r)*dim.x*(0.25f/stepPx);
     float dy=(ref.read(at+uint2(0,1)).r-ref.read(at-uint2(0,1)).r)*dim.y*(0.25f/stepPx);
     float2 u=uv*2-1;
     float r=dx*u.x+dy*u.y;
     float J[8]={dx,dy,dx*u.y,dy*u.x,dx*u.x+r,dy*u.y+r,-r*u.x,-r*u.y};
-    float w=valid ? min(1.0f,0.06f/max(abs(err),1e-6f)) : 0.0f;
-    device float* line=terms+(k/32u)*46u;
     int n=0;
-    if (params.z!=3u) {
+    {
         for (int i=0;i<8;i++) {
             for (int j=i;j<8;j++) {
                 float v=simd_sum(w*J[i]*J[j]);
@@ -464,8 +500,6 @@ kernel void iclk_terms(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
             if (lane==0) line[36+i]=rhs;
         }
     }
-    float loss=simd_sum(w*err*err), support=simd_sum(w);
-    if (lane==0) { line[44]=loss; line[45]=support; }
 }
 
 kernel void iclk(device const float* terms [[buffer(0)]], device WarpState& state [[buffer(1)]],

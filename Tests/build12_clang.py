@@ -162,6 +162,27 @@ int main() {
         b.warmupFrames=12; b.rejectRunLimit=60; b.estimator=mode>>1;
         LRLinearizeParams color[6]={};
         uint2 at={0,0};
+        if(mode==0) {
+            for(int x=-1;x<15;x++) {
+                float4 pixel[8]={};
+                float previous=0.f;
+                for(int k=0;k<60;k++) {
+                    // A stationary lamp and 15 sites crossed by the orb,
+                    // including those occupied in the first exposure.
+                    float value=x<0 || (k%24>=x && k%24<x+3) ? .9f : .025f;
+                    float4 light={value,value,value,1};
+                    a.frameIndex=k;
+                    longexp_light_trails_step({&light},{pixel},{pixel+2},{pixel+4},{pixel+6},a,nullptr,at);
+                    float peakY=pixel[7].x;
+                    float displayY=max(pixel[0].x,peakY);
+                    assert(displayY+1e-6f>=previous);
+                    assert(pixel[0].w<=.040001f && pixel[3].x<1e-6f);
+                    if(k>=x) assert(displayY>.89999f);
+                    if(x<0) assert(peakY==0.f && pixel[4].w==0.f);
+                    previous=displayY;
+                }
+            }
+        }
         for(uint start=0;start<93;){
             uint n=start<90 ? 6 : (start==90 ? 2 : 1);
             float4 v[6]={};

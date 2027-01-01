@@ -180,6 +180,11 @@ struct Shot: Sendable {
     let date: Date
 }
 
+enum ScopeMode: String, CaseIterable, Sendable {
+    case off = "Off", rgb = "RGB", luma = "Luma", raw = "RAW RGB", wave = "RAW Wave"
+    var sensor: Bool { self == .raw || self == .wave }
+}
+
 enum Peaking: String, CaseIterable, Sendable {
     case off = "Off", auto = "Auto", on = "On"
 

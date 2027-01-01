@@ -2,11 +2,6 @@ import AVFoundation
 import MetalKit
 import os
 
-enum ScopeMode: String, CaseIterable, Sendable {
-    case off = "Off", rgb = "RGB", luma = "Luma", raw = "RAW RGB", wave = "RAW Wave"
-    var sensor: Bool { self == .raw || self == .wave }
-}
-
 struct OverlaySettings: Sendable {
     var rotation: UInt32 = 1
     var zebra = false
@@ -28,6 +23,38 @@ final class PreviewSurface: Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State(layer: nil, flags: OverlaySettings(),
                                                          magnifier: nil, region: .zero))
+    private struct DrawableHealth: Sendable {
+        var retry = 0.0
+        var failures = 0
+        var completed: UInt64 = 0
+    }
+    private let health = OSAllocatedUnfairLock(initialState: DrawableHealth())
+    func rendered() { health.withLock { $0.completed &+= 1 } }
+    var renderedFrames: UInt64 { health.withLock { $0.completed } }
+    var drawableFailures: Int { health.withLock { $0.failures } }
+
+    // Preview and developing frames share one layer. Do not request a
+    // drawable from a detached, resizing or backgrounded surface.
+    func drawable(_ state: State, loupe: Bool = false) -> CAMetalDrawable? {
+        let current = snapshot()
+        guard let layer = loupe ? state.magnifier : state.layer,
+              layer === (loupe ? current.magnifier : current.layer),
+              current.flags.rotation == state.flags.rotation,
+              layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
+              health.withLock({ $0.retry <= ProcessInfo.processInfo.systemUptime }) else { return nil }
+        guard let target = layer.nextDrawable() else {
+            health.withLock {
+                $0.failures += 1
+                $0.retry = ProcessInfo.processInfo.systemUptime + 0.12
+            }
+            return nil
+        }
+        guard layer === (loupe ? snapshot().magnifier : snapshot().layer),
+              target.texture.width == Int(layer.drawableSize.width),
+              target.texture.height == Int(layer.drawableSize.height) else { return nil }
+        return target
+    }
+
     struct Delivery: Sendable {
         var count: UInt64 = 0
         var width = 0
@@ -98,7 +125,7 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
     private let pipeline: MTLRenderPipelineState
     private let scope: MTLComputePipelineState
     private let cache: CVMetalTextureCache
-    private let slots = DispatchSemaphore(value: 3)
+    private let slots = DispatchSemaphore(value: 2)
     private let counters: [MTLBuffer]
     private var frame = 0
     private var lastPeaking = false
@@ -145,9 +172,9 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
                   CVPixelBufferGetPlaneCount(buffer) == 2, slots.wait(timeout: .now()) == .success else { return }
             surface.receivedFrame(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
             let state = surface.snapshot()
-            guard let layer = state.layer, let y = texture(buffer, 0, .r8Unorm), let uv = texture(buffer, 1, .rg8Unorm),
+            guard state.layer != nil, let y = texture(buffer, 0, .r8Unorm), let uv = texture(buffer, 1, .rg8Unorm),
                   let luma = CVMetalTextureGetTexture(y), let chroma = CVMetalTextureGetTexture(uv),
-                  let cmd = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else {
+                  let cmd = queue.makeCommandBuffer(), let drawable = surface.drawable(state) else {
                 slots.signal()
                 return
             }
@@ -208,13 +235,15 @@ final class PreviewRenderer: NSObject, PreviewInstrument, AVCaptureVideoDataOutp
                 return true
             }
             guard draw(drawable, region: SIMD4(0.5, 0.5, 1, 1), loupe: false) else { slots.signal(); return }
-            if let lens = state.magnifier?.nextDrawable(), draw(lens, region: state.region, loupe: true) {
+            if let lens = surface.drawable(state,loupe: true), draw(lens, region: state.region, loupe: true) {
                 cmd.present(lens)
             }
             let resources = FrameResources(y, uv, bins)
             cmd.addCompletedHandler { @Sendable [surface, slots, resources] completed in
                 defer { slots.signal() }
-                if completed.status == .completed, let bins = resources.bins {
+                guard completed.status == .completed else { return }
+                surface.rendered()
+                if let bins = resources.bins {
                     let start = bins.contents().assumingMemoryBound(to: UInt32.self)
                     surface.publish(Array(UnsafeBufferPointer(start: start, count: 1024)))
                 }

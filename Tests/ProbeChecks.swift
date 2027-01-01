@@ -83,8 +83,8 @@ enum ProbeChecks {
         profile.replaceSubrange(36..<40,with: "acsp".utf8)
         let base = box("colr",Array("prof".utf8) + profile)
         let aux = box("colr",Array("nclx".utf8) + [0,2,0,2,0,2,128])
-        func sample(_ transfer: UInt8, _ essential: UInt8, _ first: UInt8) -> Data {
-            let alt = box("colr",Array("nclx".utf8) + [0,12,0,transfer,0,6,128])
+        func sample(_ transfer: UInt8, _ essential: UInt8, _ first: UInt8, _ icc: [UInt8]? = nil) -> Data {
+            let alt = box("colr",icc ?? (Array("nclx".utf8) + [0,12,0,transfer,0,6,128]))
             let ipco = box("ipco",base + alt + aux)
             let ipma = box("ipma",flags + [0,0,0,3, 0,2,1,129, 0,3,1,essential, 0,4,1,131])
             let refs = box("iref",flags + box("dimg",[0,3,0,2,0,first,0,4]))
@@ -92,6 +92,35 @@ enum ProbeChecks {
             let suffix = box("iprp",ipco + ipma) + extent + data
             return Data(box("meta",prefix + suffix))
         }
+        var pq = [UInt8](repeating: 0,count: 268)
+        pq[2] = 1
+        pq[3] = 12
+        pq[8] = 4
+        pq.replaceSubrange(12..<24,with: "mntrRGB XYZ ".utf8)
+        pq.replaceSubrange(36..<40,with: "acsp".utf8)
+        pq[131] = 3
+        for (i,tag) in ["cicp","wtpt","A2B0"].enumerated() {
+            let offset = 132+12*i
+            pq.replaceSubrange(offset..<(offset+4),with: tag.utf8)
+            pq[offset+7] = UInt8([168,180,200][i])
+            pq[offset+11] = UInt8([12,20,68][i])
+        }
+        pq.replaceSubrange(168..<172,with: "cicp".utf8)
+        pq.replaceSubrange(176..<180,with: [12,16,0,1])
+        pq.replaceSubrange(180..<184,with: "XYZ ".utf8)
+        pq[190] = 0xf6
+        pq[191] = 0xd5
+        pq[193] = 1
+        pq[198] = 0xd3
+        pq[199] = 0x2c
+        pq.replaceSubrange(200..<204,with: "mAB ".utf8)
+        pq[208] = 3
+        pq[209] = 3
+        pq[215] = 32
+        for i in [232,244,256] { pq.replaceSubrange(i..<(i+4),with: "curv".utf8) }
+        precondition(HEIFInspector.isoHeadroom(sample(0,130,2,Array("prof".utf8)+pq)) == 0.15)
+        pq[177] = 13
+        precondition(HEIFInspector.isoHeadroom(sample(0,130,2,Array("prof".utf8)+pq)) == nil)
         let valid = sample(16,130,2)
         precondition(HEIFInspector.isoHeadroom(valid) == 0.15)
         precondition(HEIFInspector.isoHeadroom(sample(13,130,2)) == nil)

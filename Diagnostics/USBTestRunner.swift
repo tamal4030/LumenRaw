@@ -4,9 +4,10 @@ import UIKit
 import os
 
 enum USBMode: String, Sendable {
-    case probes, smoke, suite
+    case probes, smoke, suite, remote
 
     static func launch(_ args: [String]) -> USBMode? {
+        if USBRemote.session(args) != nil { return .remote }
         if args.contains("--usb-suite") { return .suite }
         if args.contains("--usb-smoke") { return .smoke }
         if args.contains("--usb-probes") { return .probes }
@@ -278,7 +279,7 @@ actor USBTestRunner {
         await MainActor.run { UIDevice.current.isBatteryMonitoringEnabled = battery }
     }
 
-    @MainActor private static func displayProbe() async throws -> Bool {
+    @MainActor static func displayProbe() async throws -> Bool {
         let power = ExposurePower()
         power.start()
         defer {
@@ -501,7 +502,7 @@ actor USBTestRunner {
             let requested = metrics.requestedShutter ?? 0
             if requested <= 0 || metrics.lockSamples < 30 || metrics.maxShutterDriftMS > 1000*LongPace.tolerance(requested) || metrics.maxISODrift > 1 ||
                 requestedGain <= 0 || abs((metrics.measuredISO ?? 0) - requestedGain) > max(1,0.01*requestedGain) ||
-                abs((metrics.lockedShutter ?? 0)-requested) > LongPace.tolerance(requested) {
+                !LongPace.matches(metrics.lockedShutter ?? 0,target: requested,fps: metrics.fps) {
                 current.errors.append("Video exposure differs from the metered lock.")
             }
         }

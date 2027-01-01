@@ -61,6 +61,9 @@ enum LongFiles {
 /// the current and previous generations plus one atomic write in progress.
 actor CheckpointStore {
     static let shared = CheckpointStore()
+    static let usb = CheckpointStore("USBInFlight")
+    private let folder: String
+    private init(_ folder: String = "InFlight") { self.folder = folder }
     private let executor = DispatchSerialQueue(label: "com.lumenraw.inflight", qos: .utility)
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
 
@@ -94,12 +97,15 @@ actor CheckpointStore {
               abs(meta.date.timeIntervalSinceNow) < 3_155_760_000 else { return nil }
         return meta
     }
+    private(set) var savedFrames = 0
+
     func available() -> Bool {
-        guard let root = try? LongFiles.folder("InFlight") else { return false }
+        guard let root = try? LongFiles.folder(folder) else { return false }
         return (0...1).contains { FileManager.default.fileExists(atPath: segment(root,$0).path) }
     }
     func clear() {
-        guard let root = try? LongFiles.folder("InFlight") else { return }
+        savedFrames = 0
+        guard let root = try? LongFiles.folder(folder) else { return }
         for url in [segment(root,0),segment(root,1),root.appending(path: "manifest.json"),root.appending(path: "pending")] {
             try? FileManager.default.removeItem(at: url)
         }
@@ -127,7 +133,7 @@ actor CheckpointStore {
     }
 
     func save(_ image: LongImage) throws {
-        let root = try LongFiles.folder("InFlight")
+        let root = try LongFiles.folder(folder)
         let index = manifest(root)?.index == 0 ? 1 : 0
         let pending = root.appending(path: "pending")
         defer { try? FileManager.default.removeItem(at: pending) }
@@ -175,10 +181,11 @@ actor CheckpointStore {
         try file.close()
         guard rename(pending.path,url.path) == 0 else { throw CameraFailure("Checkpoint manifest failed.") }
         try syncDirectory(root)
+        savedFrames = image.frames
     }
 
     func recover() throws -> LongImage {
-        let root = try LongFiles.folder("InFlight")
+        let root = try LongFiles.folder(folder)
         let meta = manifest(root)
         // The manifest is the commit record. Only legacy or torn
         // manifests need a best-effort timestamp fallback.

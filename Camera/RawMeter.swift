@@ -89,7 +89,7 @@ extension CameraEngine {
         var meter = plan
         meter.high = false
         meter.format = .raw
-        let still = try await take(meter,controls: controls,orientation: 1,location: nil)
+        let still = try await take(meter,controls: controls,orientation: 1,location: nil,silentMeter: true)
         return try autoreleasepool { try RawMeter(still,rotation: rotation) }
     }
 }

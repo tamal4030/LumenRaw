@@ -1,12 +1,19 @@
 # Run from Windows PowerShell 5.1 or PowerShell 7 with pymobiledevice3 on PATH.
 [CmdletBinding()]
 param(
-    [ValidateSet('probes','smoke','suite')][string]$Mode = 'suite',
+    [ValidateSet('probes','smoke','suite','full_matrix')][string]$Mode = 'suite',
+    [string]$Scenario,
     [ValidateRange(1,7200)][int]$TimeoutSeconds = 1500,
     [ValidatePattern('^com\.lumenraw\.[A-Za-z0-9.-]+$')][string]$BundleId
 )
 $ErrorActionPreference = 'Stop'
 $Mode = $Mode.ToLowerInvariant()
+if ($Scenario -and $Mode -ne 'full_matrix') { throw 'Use -Scenario with -Mode full_matrix.' }
+if ($Mode -eq 'full_matrix') {
+    . (Join-Path $PSScriptRoot 'usb_matrix.ps1')
+    if (!$Scenario) { $Scenario = Join-Path $PSScriptRoot 'Build16.json' }
+    $steps = @(Read-LumenScenario $Scenario)
+}
 $cli = (Get-Command pymobiledevice3 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $destination = Join-Path (Split-Path $PSScriptRoot -Parent) ('TestResults\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 $null = New-Item -ItemType Directory -Path $destination
@@ -56,7 +63,7 @@ function Invoke-MobileCommand {
                 if ($Console) {
                     $lastOutput = $clock.Elapsed.TotalSeconds
                     $writer.WriteLine($line)
-                    Write-Host $line
+                    Write-Information -InformationAction Continue -MessageData $line
                     if ($line -match '\[USB_TEST_START\] run_id=([0-9a-f-]{36})\s') {
                         $script:startedRun = $Matches[1]
                     }
@@ -114,7 +121,7 @@ function Wait-LumenManifest {
         do {
             $manifest = $null
             try {
-                Receive-LumenFile 'Documents/USBDiagnostics/latest.json' $probe
+                Receive-LumenFile -Remote 'Documents/USBDiagnostics/latest.json' -Local $probe
                 $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $probe | ConvertFrom-Json
             } catch { Write-Warning "Retrying manifest transfer. $_" }
             if ($manifest) {
@@ -149,12 +156,16 @@ if (!$BundleId) {
     $BundleId = $ids[0]
 } elseif ($ids -notcontains $BundleId) { throw "App $BundleId was not found." }
 
-Write-Host "LumenRaw $Mode on $BundleId"
-Write-Host "Local results in $destination"
+Write-Information -InformationAction Continue -MessageData "LumenRaw $Mode on $BundleId"
+Write-Information -InformationAction Continue -MessageData "Local results in $destination"
 $null = Invoke-MobileCommand -Arguments @('mounter','auto-mount') -Seconds 300
 $finished = $null
 $runClock = [Diagnostics.Stopwatch]::StartNew()
 try {
+    if ($Mode -eq 'full_matrix') {
+        Invoke-LumenMatrix $steps
+        return
+    }
     try {
         $finished = Invoke-MobileCommand -Arguments @('developer','core-device','launch-application',
             '--kill-existing',$BundleId,'--console','--',"--usb-$Mode") -Console -Seconds $TimeoutSeconds
@@ -174,7 +185,7 @@ try {
         }
         $expected = [long]$entry.Value
         try {
-            Receive-LumenFile "Documents/USBDiagnostics/$script:startedRun/$path" (Join-Path $destination $path) $expected
+            Receive-LumenFile -Remote "Documents/USBDiagnostics/$script:startedRun/$path" -Local (Join-Path $destination $path) -Expected $expected
         } catch { $failed += $path; Write-Warning "$_" }
     }
     $report = Get-Content -LiteralPath (Join-Path $destination 'report.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -189,7 +200,7 @@ try {
         }},
         @{n='Peak P3';e={if ($_.linearP3) { [math]::Round(($_.linearP3.maximum | Measure-Object -Maximum).Maximum,4) }}},
         @{n='Peak MiB';e={[math]::Round($_.peakFootprintMB/1.048576,1)}} | Format-Table -AutoSize
-    foreach ($path in @('probes.json','report.json','session.log','images')) { Write-Host (Join-Path $destination $path) }
+    foreach ($path in @('probes.json','report.json','session.log','images')) { Write-Information -InformationAction Continue -MessageData (Join-Path $destination $path) }
     foreach ($step in $report.steps) {
         foreach ($warning in $step.warnings) { Write-Warning "$($step.name) | $warning" }
     }

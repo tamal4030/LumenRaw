@@ -73,7 +73,9 @@ actor PhotoAlbum {
         PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject
     }
 
-    func importFile(_ url: URL, shot: Shot) async throws {
+    @discardableResult
+    func importFile(_ url: URL, shot: Shot, identify: Bool = false) async throws -> AlbumItem? {
+        let saved = identify ? OSAllocatedUnfairLock<AlbumItem?>(initialState: nil) : nil
         guard Self.authorized else { throw CameraFailure("Allow Photos access to save to LumenRaw.") }
         let existing = Self.collection()?.localIdentifier
         try await PHPhotoLibrary.shared().performChanges { @Sendable in
@@ -92,9 +94,22 @@ actor PhotoAlbum {
                 create.addResource(with: .photo, fileURL: url, options: options)
                 create.creationDate = shot.date
                 create.location = shot.location?.location
-                if let placeholder = create.placeholderForCreatedAsset { album.addAssets([placeholder] as NSArray) }
+                if let placeholder = create.placeholderForCreatedAsset {
+                    if let saved {
+                        let item = AlbumItem(id: placeholder.localIdentifier)
+                        saved.withLock { $0 = item }
+                    }
+                    album.addAssets([placeholder] as NSArray)
+                }
             }
         }
+        return saved?.withLock { $0 }
+    }
+
+    func diagnosticAssetCount() -> Int? {
+        guard Self.authorized else { return nil }
+        guard let album = Self.collection() else { return 0 }
+        return PHAsset.fetchAssets(in: album,options: nil).count
     }
 
     func recent() -> [AlbumItem] {

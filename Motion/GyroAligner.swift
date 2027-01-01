@@ -41,6 +41,18 @@ final class MotionRing: @unchecked Sendable {
 
     var primed: Bool { head.value.load(ordering: .acquiring) >= 8 }
 
+    func drain(through end: Double, budget: Double) -> [LrawGyroSample] {
+        var result = drain()
+        guard budget > 0, primed else { return result }
+        let deadline = ProcessInfo.processInfo.systemUptime + budget
+        while (result.last?.timestampHostSec ?? -.infinity) < end,
+              ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.001)
+            result.append(contentsOf: drain())
+        }
+        return result
+    }
+
     func drain() -> [LrawGyroSample] {
         let i = tail.value.load(ordering: .relaxed)
         let end = head.value.load(ordering: .acquiring)
@@ -86,6 +98,14 @@ struct GyroAligner {
     private(set) var visualOnly = false
     private(set) var liveK = false
     private(set) var measuredReadout = false
+
+    static func coverageEnd(pts: Double, shutter: Double, lens: RearLens) -> Double {
+        let prefix = "rolling.\(lens.rawValue)."
+        let delay = UserDefaults.standard.double(forKey: prefix+"offset")
+        let measured = UserDefaults.standard.double(forKey: prefix+"readout")
+        let valid = (0.001...0.032).contains(measured) && abs(delay)<0.05
+        return pts + (valid ? delay : 0) + max(shutter,0.5*(shutter+(valid ? measured : 0.012)))
+    }
 
     mutating func append(_ samples: [LrawGyroSample]) {
         path.append(samples)

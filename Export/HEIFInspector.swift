@@ -85,7 +85,7 @@ enum HEIFInspector {
         return nil
     }
 
-    private static func color(_ item: Int, code: [UInt8], ipco: Bytes, ipma: Bytes) -> Bool {
+    private static func color(_ item: Int, code: [UInt8]?, ipco: Bytes, ipma: Bytes) -> Bool {
         guard let links = properties(item,ipma) else { return false }
         var rest = ipco
         var index = 1
@@ -93,6 +93,11 @@ enum HEIFInspector {
             guard let n = integer(rest,count: 4), n >= 8, n <= rest.count else { return false }
             if links[index] == true && rest.dropFirst(4).prefix(4).elementsEqual("colr".utf8) {
                 let payload = rest.prefix(n).dropFirst(8)
+                guard let code else {
+                    let raw = UnsafeRawBufferPointer(rebasing: payload)
+                    guard let start = raw.baseAddress else { return false }
+                    return LRToneColor(start.assumingMemoryBound(to: UInt8.self),raw.count)
+                }
                 if code.isEmpty {
                     return payload.count >= 132 && payload.prefix(4).elementsEqual("prof".utf8) &&
                         payload.dropFirst(40).prefix(4).elementsEqual("acsp".utf8)
@@ -107,7 +112,12 @@ enum HEIFInspector {
 
     // Resolve the tone map's own iloc extent. idat also contains both
     // grid descriptors, so scanning the payload for a version byte is unsafe.
-    private static func headroom(_ item: Int, iloc: Bytes, idat: Bytes) -> Double? {
+    struct Tone {
+        let headroom: Double
+        let unity: Double?
+    }
+
+    private static func headroom(_ item: Int, iloc: Bytes, idat: Bytes) -> Tone? {
         var c = Cursor(bytes: iloc)
         guard c.take(4) == 0x01000000, c.take(2) == 0x4400, let count = c.take(2) else { return nil }
         for _ in 0..<count {
@@ -121,13 +131,28 @@ enum HEIFInspector {
                   (flags == 0x40 && length == 62) || (flags == 0xc0 && length == 142),
                   t.take(4) == 0, let baseDen = t.take(4), baseDen > 0,
                   let num = t.take(4), let den = t.take(4), den > 0 else { return nil }
-            return Double(num)/Double(den)
+            let ev = Double(num)/Double(den)
+            func rational(_ signed: Bool) -> Double? {
+                guard let n = t.take(4), let d = t.take(4), d > 0 else { return nil }
+                return (signed ? Double(Int32(truncatingIfNeeded: n)) : Double(n))/Double(d)
+            }
+            var unity: Double?
+            if flags == 0x40, let lo = rational(true), let hi = rational(true),
+               let gamma = rational(false), let base = rational(true), let alt = rational(true),
+               base == alt, lo <= 0, hi > 0, gamma > 0 {
+                unity = pow(-lo/(hi-lo),gamma)
+            }
+            return Tone(headroom: ev,unity: unity)
         }
         return nil
     }
 
     static func isoHeadroom(_ data: Data) -> Double? {
-        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Double? in
+        tone(data)?.headroom
+    }
+
+    static func tone(_ data: Data) -> Tone? {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Tone? in
             guard let meta = firstBox("meta",in: raw[...]), meta.first == 0 else { return nil }
             let entries = meta.dropFirst(4)
             guard let pitm = firstBox("pitm",in: entries), pitm.first == 0,
@@ -148,7 +173,7 @@ enum HEIFInspector {
                   let iprp = firstBox("iprp",in: entries), let ipco = firstBox("ipco",in: iprp),
                   let ipma = firstBox("ipma",in: iprp),
                   color(base,code: [],ipco: ipco,ipma: ipma),
-                  color(id,code: [0,12,0,16,0,6,128],ipco: ipco,ipma: ipma),
+                  color(id,code: nil,ipco: ipco,ipma: ipma),
                   color(gain,code: [0,2,0,2,0,2,128],ipco: ipco,ipma: ipma),
                   let iloc = firstBox("iloc",in: entries), let idat = firstBox("idat",in: entries) else { return nil }
             return headroom(id,iloc: iloc,idat: idat)

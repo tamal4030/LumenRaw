@@ -3,12 +3,39 @@ import simd
 
 enum StabilizationChecks {
     static func run() throws {
+        try usb()
         gyro()
         try exposure()
         try raw()
         try Phase12Checks.run()
         try logs()
         print("PASS  Phase 1.1 exposure transitions, sample alignment, DNG color and persistent log recovery")
+    }
+
+    private static func usb() throws {
+        var p = CapturePlan(), c = Controls(), l = LongSettings(), long = false, tiff = false
+        var timer = 0, scope = ScopeMode.off, z = false
+        for trial in [1.6,3.2] {
+            var cadence = BulbCadence()
+            cadence.observe(count: 3,boundary: 4.0002)
+            precondition(cadence.cap == 2)
+            cadence.observe(count: 2,boundary: trial)
+            precondition(cadence.cap == (trial < 3 ? 2 : 3))
+        }
+        let set = try USBCommand(["op":"set","mode":"long","format":"HEIC","seconds":"60","iso":"35","tripod":"true"])
+        try set.configure(&p,&c,&l,&long,&tiff,&timer,&scope,&z)
+        precondition(long && p.format == .heic && c.iso == 35 && l.targetFPS == 10 && l.tripod)
+        l.stress30 = true
+        precondition(l.targetFPS == 30)
+        for invalid in [["op":"set","unknown":"yes"],["op":"calibrate"],["op":"capture","count":"61"],
+                        ["op":"set","edr":"1"],["op":"status","iso":"35"]] {
+            precondition((try? USBCommand(invalid)) == nil)
+        }
+        let bad = try USBCommand(["op":"set","iso":"nan"])
+        do {
+            try bad.configure(&p,&c,&l,&long,&tiff,&timer,&scope,&z)
+            preconditionFailure("Accepted NaN ISO")
+        } catch is CameraFailure {}
     }
 
     private static func gyro() {
@@ -68,6 +95,13 @@ enum StabilizationChecks {
         gap.timestampHostSec = 1.1
         tremor.append([gap])
         precondition(tremor.pose(at: 1.05) == nil && tremor.generation == 1)
+        for k in 11...33 {
+            let request = LongPace(fps: 10,seconds: 1/(Double(k)+0.45),iso: 35)
+            let target = request.videoTarget(minimum: 0.000015,maximum: 1,gains: 35...7840,pinned: true)
+            precondition(LongPace.matches(1/Double(k),target: target.seconds,fps: 10))
+            precondition(!LongPace.matches(1/Double(k+1),target: target.seconds,fps: 10))
+        }
+        precondition(tremor.smear(start: 1.08,duration: 0.03,focal: 2980) == nil)
         for fps in [10,15,30] {
             let budget = LongMath.lockBudget(period: 1/Double(fps),previous: 1/30,shutter: LongPace.exposure(fps))
             precondition(budget >= 1 && budget <= 6)

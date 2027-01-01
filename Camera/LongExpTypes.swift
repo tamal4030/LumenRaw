@@ -28,11 +28,16 @@ struct LongSettings: Sendable {
     var calibration = false
     var useDark = false
     var diagnostic = false
+    var usbTrace = false
+    var stress30 = false
+    var bracketCap: Int?
+    var trace: Bool { diagnostic || usbTrace }
     var raw: Bool { style == .lowLightBulb }
     var longRun: Bool { seconds == 0 || seconds >= 60 }
     var hudHz: Double { seconds == 0 || seconds >= 300 ? 5 : (seconds >= 60 ? 10 : 12) }
     var targetFPS: Int {
         if raw { return 1 }
+        if stress30 && seconds == 60 { return 30 }
         switch seconds {
         case 1...5: return 30
         case 6...30: return 15
@@ -98,6 +103,10 @@ struct LongSettings: Sendable {
         let left = calibration ? 5-completed : (seconds == 0 ? bracketLimit : seconds-completed)
         var limit = min(maximum,bracketLimit)
         if elevated && !calibration { limit = min(limit,!fairHeadroom && left.isMultiple(of: 2) ? 2 : 3) }
+        // A two-frame diagnostic cap must still leave a legal tail.
+        if !calibration, let bracketCap, limit >= 3 {
+            limit = bracketCap == 2 && left == 3 ? 3 : min(limit,bracketCap)
+        }
         let count = min(limit,left)
         return count > 2 && left-count == 1 ? count-1 : max(count,0)
     }
@@ -158,6 +167,28 @@ struct LongSettings: Sendable {
     }
 }
 
+// Compare actual dead time per integrated frame, not just wall time
+// per request. Fixed USB A/B passes bypass the adaptive selection.
+struct BulbCadence {
+    private var baseline: Double?
+    private var selected: Int?
+    private var trial = false
+
+    var cap: Int? { trial ? 2 : selected }
+
+    mutating func observe(count: Int, boundary: Double) {
+        guard boundary.isFinite, boundary >= 0.98, selected == nil else { return }
+        let cost = max(0,boundary-1)/Double(count)
+        if trial, count == 2, let baseline {
+            selected = cost < baseline ? 2 : 3
+            trial = false
+        } else if count == 3 && boundary > 1.75 {
+            baseline = cost
+            trial = true
+        }
+    }
+}
+
 struct LongPace: Sendable {
     let fps: Int
     let seconds: Double
@@ -192,6 +223,28 @@ struct LongPace: Sendable {
 
     // Keep sub-millisecond daylight requests distinguishable.
     static func tolerance(_ t: Double) -> Double { min(0.0005,max(0.000015,t*0.05)) }
+
+    // The active stream can round an intermediate duration to the nearest
+    // reciprocal. Never relax the post-lock drift or frame-bound checks.
+    func videoTarget(minimum: Double, maximum: Double, gains: ClosedRange<Double>, pinned: Bool) -> LongPace {
+        let period = 1 / Double(fps)
+        let requested = seconds.bounded(minimum...min(maximum,period))
+        var time = requested
+        if requested >= 0.015, requested < Self.exposure(fps), requested <= 0.1 {
+            let nearest = 1 / (1 / requested).rounded()
+            time = min(Self.exposure(fps),nearest).bounded(minimum...min(maximum,period))
+        }
+        return LongPace(fps: fps,seconds: time,iso: (pinned ? iso : iso*seconds/time).bounded(gains),
+                        metered: metered,protection: protection,fullDutyMeter: fullDutyMeter)
+    }
+
+    static func matches(_ actual: Double, target: Double, fps: Int) -> Bool {
+        guard fps > 0, actual.isFinite, target.isFinite, target > 0, actual > 0,
+              actual <= 1/Double(fps)+0.0001 else { return false }
+        if abs(actual-target) <= tolerance(target) { return true }
+        // At full duty the session can settle at the actual frame period.
+        return target == exposure(fps) && abs(actual-1/Double(fps)) <= 0.0001
+    }
 
     static func exposure(_ fps: Int) -> Double {
         if fps == 1 { return 1 }
@@ -248,8 +301,7 @@ enum LongMath {
             guard count >= 2, count <= Int(LR_MAX_BRACKET_PER_CALL), count <= expected-start else { return false }
             for index in start..<(start+count) where index > 0 {
                 let gap = times[index]-times[index-1]
-                // Five-shot smoke max 1.662 s. Extended, checkpointed runs reached 2.104 s.
-                let limit = index == start ? (expected <= 5 ? 1.75 : 2.2) : 1.05
+                let limit = index == start ? 1.75 : 1.05
                 guard (0.98...limit).contains(gap) else { return false }
             }
             start += count

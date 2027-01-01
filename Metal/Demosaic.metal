@@ -132,6 +132,28 @@ inline float greenAt(threadgroup const float* t,int i,float iso,float variance) 
     float stepWeight=smoothstep(0.01f,0.05f,span)*agree*support;
     return mix(clamp(g,lo,hi),c,stepWeight);
 }
+// On Wide the bias depends on local signal, even at base ISO. Gate by
+// the signal/noise ratio of the whole CFA neighborhood, not the center
+// sample (which would select positive and negative errors differently).
+inline float shadowMatch(threadgroup const float* t,int i,uint red,float2 noise,float floorSigma) {
+    if (red!=3u) return 0.0f;
+    float v=abs(lowPass(t,i));
+    float sigma=max(0.4f*floorSigma,sqrt(max(1e-12f,noise.y+noise.x*v)));
+    return 1.0f-smoothstep(3.0f*sigma,6.0f*sigma,v);
+}
+inline float wideGreen(threadgroup const float* t,int i,float iso,float variance,float shadow,float floorSigma,float2 noise) {
+    float g=greenAt(t,i,iso,variance);
+    if (iso>=1.0f) return g;
+    float a=t[i-1],b=t[i+1],c=t[i-26],d=t[i+26];
+    float span=max(max(a,b),max(c,d))-min(min(a,b),min(c,d));
+    float s=max(floorSigma*0.4f,sqrt(max(1e-12f,noise.y+noise.x*max(0.0f,0.25f*(a+b+c+d)))));
+    float flat=1.0f-smoothstep(5.0f*s,9.0f*s,span);
+    // Opposite high-frequency phases do not resolve an edge direction.
+    float gradient=max(abs(a-b),abs(c-d));
+    float texture=smoothstep(2.5f*s,3.5f*s,span)*(1.0f-smoothstep(0.95f*span,span+1e-6f,gradient));
+    float w=max(shadow*flat,(1.0f-iso)*texture);
+    return mix(g,0.25f*(a+b+c+d),w);
+}
 // At an observed green, use the four diagonal greens plus the center.
 // 0.4 + 4*0.15 = 1 and 0.4² + 4*0.15² = 1/4, matching the four axial
 // observations at R/B. Preserve resolved edges and the signed noise floor.
@@ -206,7 +228,7 @@ inline float3 cleanChroma(threadgroup const float* t,threadgroup const float2* r
     // In flat high-ISO regions the measured red or blue contributes
     // extra luma variance only at its own phase. Carry the matched green
     // detail through the same local color estimate, preserving R-G and B-G.
-    result+=c.optics.noise.w*w*(rgb.g-result.g);
+    result+=max(c.optics.noise.w,(1.0f-c.optics.noise.z)*shadowMatch(t,i,c.geometry.z,noise,c.limits.z))*w*(rgb.g-result.g);
     float3 p3=c.transform*result;
     float purple=min(p3.r,p3.b)-p3.g;
     if (purple>0.0f) {
@@ -259,8 +281,10 @@ kernel void demosaicBayer(texture2d<float,access::read> hi [[texture(0)]],
         int2 q=int2(j%18u,j/18u)+4;
         int i=q.y*26+q.x;
         uint channel=bayer::channel(origin+q,c.geometry.z);
-        green[i]=channel==1u ? measuredGreen(t,i,c.optics.noise.w,noise,c.limits.z) :
-            greenAt(t,i,c.optics.noise.z,greenVariance(t,i,c.gains[channel],noise));
+        float shadow=(1.0f-c.optics.noise.z)*shadowMatch(t,i,c.geometry.z,noise,c.limits.z);
+        green[i]=channel==1u ? measuredGreen(t,i,max(shadow,c.optics.noise.w),noise,c.limits.z) :
+            (c.geometry.z==3u ? wideGreen(t,i,c.optics.noise.z,greenVariance(t,i,c.gains[channel],noise),shadow,c.limits.z,noise) :
+             greenAt(t,i,c.optics.noise.z,greenVariance(t,i,c.gains[channel],noise)));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     int i=(int(tid.y)+5)*26+int(tid.x)+5;
@@ -282,7 +306,7 @@ kernel void demosaicBayer(texture2d<float,access::read> hi [[texture(0)]],
     float bound=max(c.limits.z,eps);
     float contrast=max(max(abs(green[i-1]-G),abs(green[i+1]-G)),
                        max(abs(green[i-26]-G),abs(green[i+26]-G)));
-    float flat=min(1.0f,1.5f*c.optics.noise.z)*(1.0f-smoothstep(4.0f*bound,8.0f*bound,contrast));
+    float flat=max(shadowMatch(t,i,c.geometry.z,noise,c.limits.z),min(1.0f,1.5f*c.optics.noise.z))*(1.0f-smoothstep(4.0f*bound,8.0f*bound,contrast));
     if (flat>0.0f) {
         float3 symmetric;
         if (site==1u || site==2u) {

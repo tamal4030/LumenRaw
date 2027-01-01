@@ -21,6 +21,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate, @unc
     private let expected: Int
     private let control: ExposureControl?
     private struct Delivery {
+        var firstWill: Double?
         var delivered = 0
         var photos = [CapturedStill]()
         var failure: Error?
@@ -50,7 +51,10 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate, @unc
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput,
                                  willCapturePhotoFor settings: AVCaptureResolvedPhotoSettings) {
-        if control != nil { LogStore.shared.notice("RAW willCapture id=\(settings.uniqueID)") }
+        if control != nil {
+            delivery.withLock { if $0.firstWill == nil { $0.firstWill = ProcessInfo.processInfo.systemUptime } }
+            LogStore.shared.notice("RAW willCapture id=\(settings.uniqueID)")
+        }
     }
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
@@ -68,6 +72,10 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate, @unc
             guard raw != shot.plan.high, state.delivered < expected, stream == nil || pts.isFinite else {
                 state.failure = CameraFailure("Invalid photo format, bracket count or sensor timestamp.")
                 return false
+            }
+            if stream != nil { control?.processedRAW(pts,first: state.delivered == 0) }
+            if state.delivered == 0, let first = state.firstWill {
+                control?.firstProcessed(after: ProcessInfo.processInfo.systemUptime-first)
             }
             state.delivered += 1
             if let stream { _ = stream.yield(still) }
@@ -489,6 +497,8 @@ actor CameraEngine: StillCapturing {
         }
     }
 
+    var silentMeterAvailable: Bool { output?.isShutterSoundSuppressionSupported == true }
+
     func read(meter: Bool = true) -> Reading? {
         guard session.isRunning, !session.isInterrupted, let d = camera, let current else { return nil }
         if meter && !preparingShot && longControl == nil { updateMeter(d) }
@@ -500,6 +510,11 @@ actor CameraEngine: StillCapturing {
     }
 
     func take(_ plan: CapturePlan, controls: Controls, orientation: Int, location: Position?) async throws -> CapturedStill {
+        try await take(plan,controls: controls,orientation: orientation,location: location,silentMeter: false)
+    }
+
+    func take(_ plan: CapturePlan, controls: Controls, orientation: Int, location: Position?,
+              silentMeter: Bool) async throws -> CapturedStill {
         guard !preparingShot else { throw CameraFailure("Another photo is in progress.") }
         preparingShot = true
         defer { preparingShot = false }
@@ -550,6 +565,12 @@ actor CameraEngine: StillCapturing {
             }
             settings = AVCapturePhotoSettings(rawPixelFormatType: plan.lens.bayer.rawValue)
             settings.photoQualityPrioritization = .speed
+        }
+        if silentMeter {
+            guard output.isShutterSoundSuppressionSupported else {
+                throw CameraFailure("Silent RAW metering unavailable on this device.")
+            }
+            settings.isShutterSoundSuppressionEnabled = true
         }
         settings.maxPhotoDimensions = CMVideoDimensions(width: Int32(plan.dimensions.width),
                                                        height: Int32(plan.dimensions.height))
@@ -618,6 +639,11 @@ extension CameraEngine {
             }
             d.exposureMode = .continuousAutoExposure
             d.activeVideoMaxFrameDuration = frame
+            // Only the manual RAW exposures need one second. Do not let
+            // inter-bracket AE spend additional seconds exposing preview frames.
+            d.activeVideoMinFrameDuration = CMTime(value: 1,timescale: 30)
+            d.activeMaxExposureDuration = min(frame,max(d.activeFormat.minExposureDuration,
+                CMTime(value: 1,timescale: 30)))
             return
         }
         let id = UUID()
@@ -658,13 +684,13 @@ extension CameraEngine {
             let low = d.activeVideoMinFrameDuration.seconds, high = d.activeVideoMaxFrameDuration.seconds
             let modeOK = d.exposureMode == .custom && !d.isAdjustingExposure
             let gainOK = LongSettings.matchesISO(iso,target: pace.iso) && abs(iso-pace.iso) <= max(1,0.01*pace.iso)
-            let shutterOK = actual > 0 && actual <= period+0.0001 && abs(actual-pace.seconds) <= LongPace.tolerance(pace.seconds)
+            let shutterOK = LongPace.matches(actual,target: pace.seconds,fps: pace.fps)
             let cadenceOK = abs(low-period) < 0.0001 && abs(high-period) < 0.0001
             if modeOK && gainOK && shutterOK && cadenceOK {
                 if since == nil { since = elapsed }
             } else { since = nil }
             let stable = since.map { elapsed-$0 >= min(period,0.1) } ?? false
-            let expired = elapsed >= limit
+            let expired = elapsed >= limit + 0.25
             if expired || (stable && pending.isEmpty) {
                 control.configure(code: code,latency: elapsed*1000,fps: pace.fps)
                 let trace = "video lock target S=\(pace.seconds) ISO=\(pace.iso) period=\(period) " +
@@ -713,6 +739,7 @@ extension CameraEngine {
         guard let output, output.availableRawPhotoPixelFormatTypes.contains(shot.plan.lens.bayer.rawValue),
               output.connection(with: .video)?.isActive == true else { throw CameraFailure("RAW stream interrupted.") }
         let settings = AVCapturePhotoSettings(rawPixelFormatType: shot.plan.lens.bayer.rawValue)
+        if output.isShutterSoundSuppressionSupported { settings.isShutterSoundSuppressionEnabled = true }
         settings.photoQualityPrioritization = .speed
         settings.maxPhotoDimensions = CMVideoDimensions(width: 4032,height: 3024)
         defer { receiver = nil }
@@ -720,13 +747,14 @@ extension CameraEngine {
     }
 
     private func bulbBracket(_ shot: Shot, count: Int, gpu: MetalComputeEngine,
-                             control: ExposureControl, diagnostic: Bool) async throws {
+                             control: ExposureControl, options: LongSettings) async throws {
         let raw = shot.plan.lens.bayer.rawValue
         guard let camera, let output, output.connection(with: .video)?.isActive == true,
               output.availableRawPhotoPixelFormatTypes.contains(raw),
               count > 0, count <= Int(output.maxBracketedCapturePhotoCount) else {
             throw CameraFailure("Manual RAW brackets unavailable.")
         }
+        let rearmTime = ProcessInfo.processInfo.systemUptime
         let rearm = ContinuousClock.now
         let deadline = rearm.advanced(by: .seconds(2))
         while output.captureReadiness != .ready {
@@ -747,6 +775,11 @@ extension CameraEngine {
         settings.maxPhotoDimensions = CMVideoDimensions(width: 4032,height: 3024)
         defer { receiver = nil }
         LogStore.shared.notice("RAW trigger id=\(settings.uniqueID) count=\(count) readinessWait=\(rearm.duration(to: .now))")
+        if options.trace {
+            control.requestedBracket(waitMS: (ProcessInfo.processInfo.systemUptime-rearmTime)*1000,
+                maximum: Int(output.maxBracketedCapturePhotoCount),cap: options.bracketCap ?? options.bracketLimit,
+                ae: camera.activeMaxExposureDuration.seconds)
+        }
         // AVF delivers each processed RAW about one second apart. Consume
         // them in order while this request is still exposing. Always join
         // both the final delegate callback and GPU drain before rearming.
@@ -766,7 +799,7 @@ extension CameraEngine {
         }
         pipe.continuation.finish()
         try await consumer.value
-        if diagnostic { control.bracketCompleted(count) }
+        if options.trace { control.bracketCompleted(count) }
         LogStore.shared.notice("RAW drained id=\(settings.uniqueID) count=\(count)")
     }
 
@@ -856,6 +889,7 @@ extension CameraEngine {
         pending.removeAll()
         exposureLog?.cancel()
         focusLog?.cancel()
+        let oldAEMax = d.activeMaxExposureDuration
         let oldHDR = d.automaticallyAdjustsVideoHDREnabled
         let oldHDRValue = d.isVideoHDREnabled
         let oldStabilization = video.connection(with: .video)?.preferredVideoStabilizationMode
@@ -890,7 +924,7 @@ extension CameraEngine {
                 if c.isCameraIntrinsicMatrixDeliverySupported { c.isCameraIntrinsicMatrixDeliveryEnabled = oldIntrinsics }
             }
             guard !session.isInterrupted else { throw CameraFailure("Session interrupted during restoration.") }
-            try restorePreview(d, controls, hdr: oldHDR, hdrValue: oldHDRValue, boost: oldBoost, smoothFocus: oldFocus)
+            try restorePreview(d, controls, aeMax: oldAEMax, hdr: oldHDR, hdrValue: oldHDRValue, boost: oldBoost, smoothFocus: oldFocus)
             let deadline = ContinuousClock.now.advanced(by: .milliseconds(options.raw ? 3200 : 500))
             repeat {
                 // Dispatch delay also runs when the parent task was cancelled.
@@ -917,10 +951,12 @@ extension CameraEngine {
             abs(d.activeVideoMaxFrameDuration.seconds-ExposurePlan.preview) < 0.001
     }
 
-    private func restorePreview(_ d: AVCaptureDevice, _ controls: Controls, hdr: Bool, hdrValue: Bool,
+    private func restorePreview(_ d: AVCaptureDevice, _ controls: Controls, aeMax: CMTime, hdr: Bool, hdrValue: Bool,
                                 boost: Bool, smoothFocus: Bool) throws {
         try d.lockForConfiguration()
         defer { d.unlockForConfiguration() }
+        d.activeMaxExposureDuration = aeMax.isNumeric && aeMax >= d.activeFormat.minExposureDuration &&
+            aeMax <= d.activeFormat.maxExposureDuration ? aeMax : .invalid
         if !hdr && d.activeFormat.isVideoHDRSupported && !d.automaticallyAdjustsVideoHDREnabled {
             d.isVideoHDREnabled = hdrValue
         }
@@ -934,28 +970,64 @@ extension CameraEngine {
         try expose(d,Controls(),setBias: true)
     }
 
+    private func longMeter(_ d: AVCaptureDevice, control: ExposureControl) async throws -> Reading {
+        // Validate device values before read() can clamp a non-finite offset.
+        // Do not synthesize a meter value, including when a dark key is pinned.
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                LogStore.shared.warning("Rearming exposure meter, attempt \(attempt)")
+                if attempt == 2 {
+                    session.stopRunning()
+                    guard control.exit == .running, !session.isInterrupted else { throw CancellationError() }
+                    session.startRunning()
+                }
+                try d.lockForConfiguration()
+                do {
+                    defer { d.unlockForConfiguration() }
+                    try expose(d,Controls(),setBias: true)
+                }
+                try await Task.sleep(for: .milliseconds(180))
+            }
+            for _ in 0..<20 {
+                guard control.exit == .running, !session.isInterrupted else { throw CancellationError() }
+                if d.exposureTargetOffset.isFinite, d.iso.isFinite, d.iso > 0,
+                   d.exposureDuration.isNumeric, d.exposureDuration.seconds > 0,
+                   let sample = read(meter: false) { return sample }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        stopAfterShot = true
+        throw CameraFailure("Camera meter did not recover. Reconnecting camera.")
+    }
+
     private func runLong(plan: CapturePlan, controls: Controls, orientation: Int, location: Position?,
                          options: LongSettings, control: ExposureControl, fixed: Reading?,
                          video: AVCaptureVideoDataOutput, d: AVCaptureDevice, surface: PreviewSurface) async throws -> LongImage? {
         guard control.exit == .running else { return nil }
-        guard let reading = read(meter: false), let range = d.activeFormat.videoSupportedFrameRateRanges.first(where: {
+        let reading = try await longMeter(d,control: control)
+        guard let range = d.activeFormat.videoSupportedFrameRateRanges.first(where: {
             $0.maxFrameRate >= 30 && $0.minFrameRate <= 1
         }) else { throw CameraFailure("The camera stream is unavailable.") }
+        let formats = options.stress30 ? [StreamCode.full] : StreamCode.priority
         let code = options.raw ? plan.lens.bayer.rawValue :
-            StreamCode.priority.first(where: video.availableVideoPixelFormatTypes.contains)
+            formats.first(where: video.availableVideoPixelFormatTypes.contains)
         guard let code else { throw CameraFailure("No compatible video stream.") }
-        guard d.exposureTargetOffset.isFinite, d.iso.isFinite, d.iso > 0,
-              d.exposureDuration.isNumeric, d.exposureDuration.seconds > 0 else {
-            throw CameraFailure("Exposure meter unavailable. Try again.")
-        }
         let pressure = CapturePressure.current
         let thermal = options.thermalLimit(elevated: pressure != .nominal)
         let minimum = Int(ceil(range.minFrameRate))
         var pace = options.pacing(fixed ?? reading,controls: controls,lens: plan.lens,
                                   minimumFPS: minimum,thermalLimit: thermal)
+        if options.stress30 && pace.fps != 30 { throw CameraFailure("30 fps stress unavailable at current pressure or exposure.") }
         let format = d.activeFormat
         pace.iso = pace.iso.bounded(Double(format.minISO)...Double(format.maxISO))
-        control.setTarget(pace,physicalND: options.physicalND,pressure: pressure)
+        let requested = pace
+        if !options.raw {
+            pace = pace.videoTarget(minimum: format.minExposureDuration.seconds,
+                maximum: format.maxExposureDuration.seconds,gains: Double(format.minISO)...Double(format.maxISO),
+                pinned: controls.iso != nil)
+            LogStore.shared.notice("Video request S=\(requested.seconds) ISO=\(requested.iso) quantized S=\(pace.seconds) ISO=\(pace.iso)")
+        }
+        control.setTarget(pace,physicalND: options.physicalND,pressure: pressure,original: requested)
         LogStore.shared.notice("LONG EXP \(pace.fps)fps S=\(pace.seconds) ISO=\(pace.iso) duty=\(pace.duty) ND=\(pace.ndStops) override=\(options.physicalND) excess=\(pace.excessStops) EV")
         if options.raw && !options.calibration && !options.physicalND {
             // A pre-cover calibration can pin gain, never permission to
@@ -1012,20 +1084,47 @@ extension CameraEngine {
             try await withTaskCancellationHandler {
                 if options.raw {
                     let maximum = Int(output?.maxBracketedCapturePhotoCount ?? 0)
+                    var retried = false
+                    var cadence = BulbCadence()
+                    let adaptive = !options.calibration && options.bracketCap == nil && maximum == 3 &&
+                        (options.seconds == 0 || options.seconds >= 15)
+                    LogStore.shared.notice("RAW bracket maximum=\(maximum) cap=\(options.bracketCap ?? options.bracketLimit) AEmax=\(d.activeMaxExposureDuration.seconds)")
                     while control.exit == .running {
                         let completed = control.progress.count
                         let pressure = CapturePressure.current
                         // A fair thermal reading with nominal free memory can use the
                         // same three-photo bound as the first request of a 5 s stack.
                         let headroom = pressure == .fair && os_proc_available_memory() >= 1_200_000_000
-                        let count = options.bracketSize(completed: completed,maximum: maximum,
+                        var group = options
+                        if adaptive { group.bracketCap = cadence.cap }
+                        let count = group.bracketSize(completed: completed,maximum: maximum,
                                                         elevated: pressure != .nominal,fairHeadroom: headroom)
                         if count == 0 && completed > 0 { control.end(.stop); break }
                         do {
-                            try await bulbBracket(shot,count: count,gpu: gpu,control: control,diagnostic: options.diagnostic)
+                            try await bulbBracket(shot,count: count,gpu: gpu,control: control,options: group)
+                            if let gap = control.bracketBoundary, control.progress.count-completed == count {
+                                if adaptive { cadence.observe(count: count,boundary: gap) }
+                                let progress = control.progress
+                                let duty = Double(progress.count)/max(progress.elapsed,1)
+                                LogStore.shared.notice("Bulb group=\(count) boundary_s=\(gap) duty=\(duty) nextCap=\(cadence.cap ?? maximum)")
+                            }
                         } catch {
-                            control.bracketFailed()
                             let frames = control.progress.count
+                            let failure = error as NSError
+                            if !retried, frames == completed, control.exit == .running,
+                               failure.domain == AVFoundationErrorDomain, failure.code == -11800,
+                               session.isRunning, !session.isInterrupted {
+                                // Final delegate and GPU consumer have joined. Retrying a
+                                // partially consumed group would double-count its prefix.
+                                retried = true
+                                control.rearmed()
+                                LogStore.shared.warning("Rearming empty RAW bracket after -11800")
+                                try await Task.sleep(for: .milliseconds(150))
+                                try manualLock(d,pace,plan.lens,bracket: true)
+                                _ = try await settle(control: control)
+                                continue
+                            }
+                            control.bracketFailed()
                             guard !options.calibration, frames > 0 else { throw error }
                             LogStore.shared.error("Bulb retained \(frames) frames | \(error.localizedDescription)")
                             control.end(.stop)
@@ -1044,12 +1143,19 @@ extension CameraEngine {
             throw error
         }
         await detach(video)
-        await motion.stop()
         if let failure = delivery.failure {
             await gpu.abort()
+            await motion.stop()
             throw failure
         }
-        return try await gpu.finish()
+        do {
+            let image = try await gpu.finish()
+            await motion.stop()
+            return image
+        } catch {
+            await motion.stop()
+            throw error
+        }
     }
 }
 
@@ -1080,12 +1186,12 @@ extension CameraEngine {
         try videoCode(video,code,live: true)
         defer { try? videoCode(video,StreamCode.full,live: false) }
         let meter = read() ?? Reading()
-        let duration = pan ? 0.002 : LongPace.exposure(fps)
+        let duration = pan ? (meter.iso*meter.seconds/current.iso.upperBound).bounded(0.002...0.006) : LongPace.exposure(fps)
         try manualLock(d,LongPace(fps: fps,seconds: duration,iso: meter.iso*meter.seconds/duration),current)
         try await settle()
         if pan {
             guard session.synchronizationClock != nil else { throw CameraFailure("No synchronized gyro clock.") }
-            await motion.start()
+            await motion.start(handheldVideo: true)
         }
         let control = ExposureControl()
         let receiver = StreamReceiver(clock: session.synchronizationClock,control: control,ring: pan ? motion.ring : nil)

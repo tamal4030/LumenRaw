@@ -71,6 +71,8 @@ final class ExposureControl: Sendable {
         var lastProgress = 0.0
         var stopped = 0.0
         var reportedGaps = 0
+        var lastRAW: Double?
+        var boundary: Double?
         var driftWarned = false
         var target: LongPace?
         var metrics = CaptureMetrics()
@@ -176,7 +178,10 @@ final class ExposureControl: Sendable {
             $0.metrics.gpuSpanSeconds = $0.lastGPUEnd - first
             if frames == $0.metrics.batchSize {
                 $0.batchTime.add(ceil(seconds*4000)/4)
-                if trace { $0.metrics.fullBatchMS.append(seconds*1000) }
+                if trace {
+                    $0.metrics.fullBatchMS.append(seconds*1000)
+                    $0.metrics.batchThermal.append(ProcessInfo.processInfo.thermalState.rawValue)
+                }
             }
             if trace { $0.metrics.batchMS.append(seconds*1000) }
             $0.metrics.gpuBatches += 1
@@ -198,9 +203,11 @@ final class ExposureControl: Sendable {
         }
         if warn { LogStore.shared.warning("LONG EXP exposure lock drifted to \(seconds)s ISO \(iso)") }
     }
-    func setTarget(_ pace: LongPace, physicalND: Bool, pressure: CapturePressure) {
+    func setTarget(_ pace: LongPace, physicalND: Bool, pressure: CapturePressure, original: LongPace? = nil) {
         state.withLock {
             $0.target = pace
+            $0.metrics.originalShutter = original?.seconds
+            $0.metrics.originalISO = original?.iso
             $0.metrics.startPressure = pressure.rawValue
             $0.metrics.startThermal = ProcessInfo.processInfo.thermalState.rawValue
             $0.metrics.requestedISO = pace.iso
@@ -296,7 +303,28 @@ final class ExposureControl: Sendable {
             $0.lastProgress = ProcessInfo.processInfo.systemUptime
         }
     }
+    func requestedBracket(waitMS: Double, maximum: Int, cap: Int, ae: Double) {
+        state.withLock {
+            $0.metrics.readinessMS.append(waitMS)
+            $0.metrics.maxBracketCount = maximum
+            $0.metrics.bracketCap = cap
+            $0.metrics.previewAECeiling = ae.isFinite ? ae : nil
+        }
+    }
+    var bracketBoundary: Double? { state.withLock { $0.boundary } }
+
+    func processedRAW(_ pts: Double, first: Bool) {
+        state.withLock { s in
+            if first { s.boundary = s.lastRAW.map { pts-$0 } }
+            s.lastRAW = pts
+        }
+    }
+
+    func firstProcessed(after delay: Double) {
+        state.withLock { if $0.metrics.firstProcessedMS.count < 600 { $0.metrics.firstProcessedMS.append(delay*1000) } }
+    }
     func bracketCompleted(_ count: Int) { state.withLock { $0.metrics.brackets.append(count) } }
+    func rearmed() { state.withLock { $0.metrics.bracketRetries += 1 } }
     func bracketFailed() { state.withLock { $0.metrics.bracketErrors += 1 } }
     func receivedPhoto() {
         state.withLock { $0.lastProgress = ProcessInfo.processInfo.systemUptime }
@@ -318,9 +346,18 @@ struct CaptureMetrics: Sendable, Codable {
     // P010 passes a single owned CVMetalTexture pair straight through.
     var batchSize: Int { format == "420f" ? LongSettings.batchLimit(fps) : 1 }
     var fullBatchMS = [Double]()
+    var batchThermal = [Int]()
     var batchMS = [Double]()
+    var readinessMS = [Double]()
+    var maxBracketCount: Int?
+    var bracketCap: Int?
+    var previewAECeiling: Double?
+    var firstProcessedMS = [Double]()
     var brackets = [Int]()
     var bracketErrors = 0
+    var bracketRetries = 0
+    var originalShutter: Double?
+    var originalISO: Double?
     var fps = 0
     var currentFPS = 0
     var requestedShutter: Double?
