@@ -919,22 +919,67 @@ extension CameraEngine {
         companion = nil
         applied = nil
         do {
-            try videoCode(video,StreamCode.full,live: false)
-            if let c = video.connection(with: .video) {
-                if let oldStabilization, c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = oldStabilization }
-                if c.isCameraIntrinsicMatrixDeliverySupported { c.isCameraIntrinsicMatrixDeliveryEnabled = oldIntrinsics }
-            }
-            guard !session.isInterrupted else { throw CameraFailure("Session interrupted during restoration.") }
-            try restorePreview(d, controls, aeMax: oldAEMax, hdr: oldHDR, hdrValue: oldHDRValue, boost: oldBoost, smoothFocus: oldFocus)
-            let deadline = ContinuousClock.now.advanced(by: .milliseconds(options.raw ? 3200 : 500))
-            repeat {
-                // Dispatch delay also runs when the parent task was cancelled.
-                await withCheckedContinuation { done in
-                    frames.asyncAfter(deadline: .now() + .milliseconds(25)) { done.resume() }
+            // At one fps the first preview-sized output change can reset the
+            // camera service while the device is still locked to a 1 s period.
+            // Retire the long shutter with the full-size pool still in place.
+            let slowVideo = !options.raw && control.metrics.fps == 1
+            if slowVideo {
+                guard !stopAfterShot, session.isRunning, !session.isInterrupted else {
+                    throw CameraFailure("Session stopped before video restoration.")
                 }
-                if previewRecovered(d), pending.isEmpty { break }
-            } while ContinuousClock.now < deadline
-            guard previewRecovered(d) else { throw CameraFailure("Preview AE did not recover.") }
+                try restorePreview(d, controls, aeMax: oldAEMax, hdr: oldHDR, hdrValue: oldHDRValue, boost: oldBoost, smoothFocus: oldFocus)
+                let settleBy = ContinuousClock.now.advanced(by: .milliseconds(3200))
+                while !previewRecovered(d) || !pending.isEmpty {
+                    guard !stopAfterShot, session.isRunning, !session.isInterrupted, ContinuousClock.now < settleBy else {
+                        throw CameraFailure("One-second shutter did not release before preview reconfiguration.")
+                    }
+                    await withCheckedContinuation { done in
+                        frames.asyncAfter(deadline: .now() + .milliseconds(25)) { done.resume() }
+                    }
+                }
+                guard !stopAfterShot, session.isRunning, !session.isInterrupted else {
+                    throw CameraFailure("Session interrupted before preview reconfiguration.")
+                }
+                // Commit dimensions, discard policy and connection properties
+                // together. No await or device lock spans the transaction.
+                do {
+                    session.beginConfiguration()
+                    defer { session.commitConfiguration() }
+                    try videoCode(video,StreamCode.full,live: false)
+                    if let c = video.connection(with: .video) {
+                        if let oldStabilization, c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = oldStabilization }
+                        if c.isCameraIntrinsicMatrixDeliverySupported { c.isCameraIntrinsicMatrixDeliveryEnabled = oldIntrinsics }
+                    }
+                }
+                let initial = surface.frameNumber
+                let deadline = ContinuousClock.now.advanced(by: .milliseconds(2500))
+                repeat {
+                    await withCheckedContinuation { done in
+                        frames.asyncAfter(deadline: .now() + .milliseconds(25)) { done.resume() }
+                    }
+                    if surface.frameNumber > initial && previewRecovered(d) { break }
+                } while session.isRunning && !session.isInterrupted && !stopAfterShot && ContinuousClock.now < deadline
+                guard session.isRunning, !session.isInterrupted, !stopAfterShot,
+                      video.connection(with: .video)?.isActive == true, surface.frameNumber > initial,
+                      previewRecovered(d) else { throw CameraFailure("No live frame after one-second shutter.") }
+            } else {
+                try videoCode(video,StreamCode.full,live: false)
+                if let c = video.connection(with: .video) {
+                    if let oldStabilization, c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = oldStabilization }
+                    if c.isCameraIntrinsicMatrixDeliverySupported { c.isCameraIntrinsicMatrixDeliveryEnabled = oldIntrinsics }
+                }
+                guard !session.isInterrupted else { throw CameraFailure("Session interrupted during restoration.") }
+                try restorePreview(d, controls, aeMax: oldAEMax, hdr: oldHDR, hdrValue: oldHDRValue, boost: oldBoost, smoothFocus: oldFocus)
+                let deadline = ContinuousClock.now.advanced(by: .milliseconds(options.raw ? 3200 : 500))
+                repeat {
+                    // Dispatch delay also runs when the parent task was cancelled.
+                    await withCheckedContinuation { done in
+                        frames.asyncAfter(deadline: .now() + .milliseconds(25)) { done.resume() }
+                    }
+                    if previewRecovered(d), pending.isEmpty { break }
+                } while ContinuousClock.now < deadline
+                guard previewRecovered(d) else { throw CameraFailure("Preview AE did not recover.") }
+            }
             if !stopAfterShot && !options.diagnostic {
                 try configureControls(controls,restoring: true)
             }

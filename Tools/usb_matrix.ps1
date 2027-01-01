@@ -75,7 +75,7 @@ function Invoke-LumenLaunch {
     $null = Invoke-MobileCommand -Arguments @('developer','core-device','launch-application',
         '--kill-existing',$BundleId,'--','--usb-remote',$script:sessionID)
     $ready = Wait-LumenResult "$script:mailbox/ready.json" (Join-Path $script:sessionDir 'ready.json')
-    if ($ready.id -cne $script:sessionID -or [int]$ready.build -ne 17) { throw 'Wrong session or build.' }
+    if ($ready.id -cne $script:sessionID -or [int]$ready.build -ne 18) { throw 'Wrong session or build.' }
 }
 
 function Receive-LumenStep {
@@ -108,6 +108,23 @@ function Receive-LumenStep {
         }
     }
     return $r
+}
+
+function Get-LumenInterruptedFrameCount {
+    param($Step,$Report)
+    if ($Report.captures.Count -ne 1 -or $Report.state.checkpoint -ne 'true') { throw 'Missing interrupted checkpoint.' }
+    $trace = $Report.captures[0]
+    $fps = [int]$trace.fps
+    $seconds = [int]$Step.stopAfter
+    if ($seconds -lt 1 -or $seconds -gt 600 -or $fps -notin @(1,2,5,10,15,30) -or
+        [int]$trace.currentFPS -ne $fps -or $trace.dropped -or $trace.outOfBuffers -or $trace.spilledFrames) {
+        throw 'Invalid interrupted capture cadence.'
+    }
+    $expected = $seconds * $fps
+    if ([int]$Report.state.savedFrames -ne $expected -or [int]$trace.measuredFrames -ne $expected) {
+        throw "Expected $expected integrated and checkpointed frames."
+    }
+    return $expected
 }
 
 function Test-LumenStress {
@@ -179,7 +196,7 @@ function Invoke-LumenMatrix {
             }
         }
         if ($r.status -eq 'pass' -and $r.op -eq 'capture' -and $step.interrupt -eq 'true') {
-            if ($step.stopAfter -eq '12') { $checkpoint = 120 }
+            $checkpoint = Get-LumenInterruptedFrameCount $step $r
             continue
         }
         if ($r.status -eq 'pass' -and $r.op -eq 'capture' -and $r.state.format -eq 'DNG') {

@@ -61,7 +61,10 @@ final class CameraModel {
     private var returnToPro = false
     private var armed = false
     private var usbConsumed = false
-    // Lens changes made by the mailbox must not restart the owning SwiftUI task.
+    @ObservationIgnored private var remoteTask: Task<Void, Never>?
+    @ObservationIgnored private var remote: USBRemote?
+    @ObservationIgnored private var remotePhase = ScenePhase.inactive
+    // Hold normal camera connection until the mailbox releases the session.
     var remoteFinished = false
     var usbRunning = false
     var recovery = false
@@ -111,7 +114,56 @@ final class CameraModel {
     var latest: AlbumItem?
     var locked: Bool { busy || armed || remaining > 0 || usbRunning }
 
+    // The app owns this model. Reconstructing a view or changing its task ID
+    // cannot tear down the sole consumer of a sequenced USB mailbox.
+    func remoteScene(_ phase: ScenePhase) {
+        remotePhase = phase
+        remote?.scene(active: phase == .active, background: phase == .background)
+        guard phase == .active, !remoteFinished, remoteTask == nil,
+              let id = USBRemote.session(ProcessInfo.processInfo.arguments) else { return }
+        usbRunning = true
+        let session = USBRemote(self,engine,exporter)
+        remote = session
+        remoteTask = Task { @MainActor in
+            let oldIdle = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = oldIdle
+                remote = nil
+                remoteTask = nil
+                usbRunning = false
+                remoteFinished = true
+            }
+            if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+                _ = await AVCaptureDevice.requestAccess(for: .video)
+            }
+            guard !Task.isCancelled, AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+                problem = "Camera access is required for USB diagnostics."
+                return
+            }
+            let histogram = Task { @MainActor in
+                var last: UInt64 = 0
+                while !Task.isCancelled {
+                    if remotePhase == .active, active, scope != .off, !scope.sensor,
+                       surface.snapshot().flags.scope == scope, let bins = surface.freshHistogram(after: last) {
+                        last = surface.histogramNumber
+                        live.histogram = bins
+                    }
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                }
+            }
+            defer { histogram.cancel() }
+            usbConsumed = await session.run(id)
+        }
+    }
+
+    func terminateRemote() {
+        remote?.scene(active: false,background: true)
+        remoteTask?.cancel()
+    }
+
     func connect(_ enabled: Bool, usb: USBMode?) async {
+        if usb == .remote && !remoteFinished { return }
         active = false
         surface.publishMask(nil)
         live.histogram = []
@@ -146,18 +198,13 @@ final class CameraModel {
         guard !Task.isCancelled else { return }
         do {
             while usbRunning { try await Task.sleep(for: .milliseconds(50)) }
-            if let usb, !usbConsumed {
+            if let usb, usb != .remote, !usbConsumed {
                 usbConsumed = true
                 usbRunning = true
                 UIApplication.shared.isIdleTimerDisabled = true
-                if usb == .remote, let id = USBRemote.session(ProcessInfo.processInfo.arguments) {
-                    await USBRemote(self,engine,exporter).run(id)
-                } else {
-                    await USBTestRunner(engine: engine, surface: surface, mode: usb).run()
-                }
+                await USBTestRunner(engine: engine, surface: surface, mode: usb).run()
                 UIApplication.shared.isIdleTimerDisabled = false
                 usbRunning = false
-                if usb == .remote { remoteFinished = true }
                 try Task.checkCancellation()
             }
             guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
@@ -578,6 +625,7 @@ extension CameraModel {
             guard await engine.ownsSession(id) else { return }
             if let reason {
                 LogStore.shared.warning("Camera interrupted reason=\(reason)")
+                remote?.interrupted()
                 interrupt()
             } else {
                 LogStore.shared.notice("Camera interruption ended")

@@ -84,7 +84,7 @@ assert 'guard !pyr.isEmpty' in swift and 'terms: opt.tripod ? nil' in swift
 assert 'if !opt.raw && !opt.tripod && !opt.calibration' in swift
 assert 'if !options.tripod && !options.calibration' in swift
 assert 'Double(size) * period' in swift and 'thermal-degraded' in swift
-assert settings['CURRENT_PROJECT_VERSION']=='17' and settings['MARKETING_VERSION']=='2.0.2'
+assert settings['CURRENT_PROJECT_VERSION']=='18' and settings['MARKETING_VERSION']=='2.0.2'
 assert 'state.staticThreadgroupMemoryLength <= 32768' in cache
 assert all(term not in swift for term in ['.jpeg', '.tiff', 'case flat =', 'formats[54]', 'import CoreML'])
 assert swift.count('CIContext(mtlDevice:') == 1

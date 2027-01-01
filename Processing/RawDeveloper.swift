@@ -122,6 +122,12 @@ struct RawDeveloper {
             }
             return try inspect(buffer, dng: NativeDNG(bytes), shot: still.shot, raw: raw)
         }
+        // Only the 12 MP Wide still path opts in. Bulb shares inspect()
+        // and the demosaic kernel, but retains its own variance calibration.
+        if still.shot.plan.lens == .wide, constants.geometry.z == 3 {
+            let match = BayerCalibration.stillMatch(iso: still.shot.reading.iso,crossover: constants.optics.noise.z)
+            constants.optics.noise.w = max(constants.optics.noise.w,match)
+        }
         // Share one aligned 16-bit master between Metal and Core Graphics.
         // A texture readback plus Data/CFData bridging used to leave multiple
         // full 93 MiB allocations live through the encoder.

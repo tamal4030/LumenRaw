@@ -452,10 +452,7 @@ final class MetalComputeEngine: @unchecked Sendable {
         bind(encoder)
         let tg: MTLSize
         if name.hasPrefix("iclk") { tg = MTLSize(width: 256,height: 1,depth: 1) }
-        else if name.hasPrefix("video_") {
-            // Complete SIMD32 groups for both batch gathers, including the last row.
-            tg = MTLSize(width: 8,height: 8,depth: 1)
-        } else { tg = MTLSize(width: 16,height: 16,depth: 1) }
+        else { tg = MTLSize(width: 16,height: 16,depth: 1) }
         encoder.dispatchThreads(MTLSize(width: width,height: height,depth: 1),threadsPerThreadgroup: tg)
         if shared == nil { encoder.endEncoding() }
     }
@@ -791,7 +788,13 @@ final class MetalComputeEngine: @unchecked Sendable {
             let tail = batch.count-1
             let close = GyroAligner.coverageEnd(pts: batch[tail].input.pts,
                 shutter: run.shot.reading.seconds,lens: run.shot.plan.lens)
-            let wait = backlog == nil ? 0 : min(0.15,max(0.045,run.shot.reading.seconds+0.012))
+            // Keep the short-exposure budget. A 250 ms shutter can still be
+            // open at the old 150 ms ceiling. Only the serial 420f worker waits.
+            let shutter = run.shot.reading.seconds
+            let span = max(shutter,close-batch[tail].input.pts)
+            let ceiling = max(0.150,span+0.012)
+            let remaining = close-ProcessInfo.processInfo.systemUptime
+            let wait = backlog == nil ? 0 : min(ceiling,max(0.045,max(shutter,remaining)+0.012))
             let samples = run.ring.drain(through: close,budget: wait)
             batch[tail].input.samples = samples
             gyro.append(samples)

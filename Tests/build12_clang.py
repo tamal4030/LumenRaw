@@ -110,7 +110,7 @@ float4 videoPixel(Tex y,Tex,uint2 g,const LRLinearizeParams&,const float*,const 
 float2 batchCenter(uint2 g,Tex y,uint mask){
     return mask ? ((__builtin_convertvector(g,float2)+.5f)/make2(float(y.get_width()),float(y.get_height())))*2-1 : (float2)0.f;
 }
-float4 batchPixel(Tex y,Tex uv,uint2 g,const LRLinearizeParams& p,const float* rows,const WarpState& w,bool a,uint,float2){
+float4 batchPixel(Tex y,Tex uv,uint2 g,const LRLinearizeParams& p,const float* rows,const WarpState& w,bool a,float2){
     return videoPixel(y,uv,g,p,rows,w,a);
 }
 #define thread
@@ -213,8 +213,8 @@ int main() {
             a.frameIndex=start;
             b.frameIndex=start;
             uint2 batch={n,63};
-            video_trails_batch({fused},{fused+2},{fused+4},{fused+6},tex,tex,a,color,rows,w,batch,at,0);
-            video_smooth_batch({fused+8},{fused+10},tex,tex,b,color,rows,w,batch,at,0);
+            video_trails_batch({fused},{fused+2},{fused+4},{fused+6},tex,tex,a,color,rows,w,batch,at);
+            video_smooth_batch({fused+8},{fused+10},tex,tex,b,color,rows,w,batch,at);
             for(int j=0;j<12;j++) for(int c=0;c<4;c++) assert(abs(fused[j][c]-ref[j][c])<1e-6f);
             start+=n;
         }

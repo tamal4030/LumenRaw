@@ -51,6 +51,7 @@ struct MetalFinder: UIViewRepresentable {
             }
             center.addObserver(self,selector: #selector(orientationChanged),
                                name: UIDevice.orientationDidChangeNotification,object: nil)
+            lastDirection = UIDevice.current.orientation
         }
 
         @objc func meter(_ gesture: UIGestureRecognizer) {
@@ -101,7 +102,23 @@ struct MetalFinder: UIViewRepresentable {
             syncOrientation()
         }
 
+        // Device pitch has no interface rotation. Remember the last valid
+        // direction across the flat interval, including an unchanged-size flip.
+        private var lastDirection: UIDeviceOrientation = .unknown
         @objc func orientationChanged() {
+            let direction = UIDevice.current.orientation
+            guard direction.isValidInterfaceOrientation, direction != lastDirection else { return }
+            let first = !lastDirection.isValidInterfaceOrientation
+            lastDirection = direction
+            // A view can be created while flat. UIKit names the two
+            // landscape interface orientations opposite to the device.
+            if first, let current = window?.windowScene?.effectiveGeometry.interfaceOrientation {
+                switch (direction,current) {
+                case (.landscapeLeft,.landscapeRight), (.landscapeRight,.landscapeLeft),
+                     (.portrait,.portrait), (.portraitUpsideDown,.portraitUpsideDown): return
+                default: break
+                }
+            }
             suspendSurface()
             rotationTask?.cancel()
             rotationTask = Task { @MainActor [weak self] in

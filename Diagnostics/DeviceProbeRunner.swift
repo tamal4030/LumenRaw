@@ -217,12 +217,34 @@ actor CalibrationLab {
                 var offset = 0.0
                 for pair in 0..<16 {
                     let t = 0.000015*pow(0.001/0.000015,Double(pair)/15)
-                    let a = try await patch(iso,t)
-                    let first = lastPatch
-                    let b = try await patch(iso,t)
+                    var a = try await patch(iso,t)
+                    var first = lastPatch
+                    var b = try await patch(iso,t)
+                    var retries = 0
+                    func matched(_ x: ProbeRow, _ y: ProbeRow) -> Bool {
+                        guard let left = x["measuredSeconds"].flatMap(Double.init),
+                              let right = y["measuredSeconds"].flatMap(Double.init) else { return false }
+                        return x["measuredISO"] == y["measuredISO"] &&
+                            abs(left-right) <= max(0.000001,t*0.03)
+                    }
+                    // The first exposure after a step can be one setting late.
+                    // Keep the latest frame and reacquire only on EXIF mismatch.
+                    while !matched(first,lastPatch) && retries < 2 {
+                        row["pair\(pair)_mismatch\(retries)"] = "\(first) -> \(lastPatch)"
+                        a = b
+                        first = lastPatch
+                        b = try await patch(iso,t)
+                        retries += 1
+                    }
+                    row["pair\(pair)_exposures"] = "\(first) / \(lastPatch)"
                     for phase in 0..<4 {
                         let p = PhotonTransfer(a,b,phase: phase,dark: true)
-                        let failures = p.darkFailures
+                        let mask = ["median":String(p.median),"MAD":String(p.mad),"cutoff":String(p.cutoff),
+                                    "min":String(p.minimum),"max":String(p.maximum),"low":String(p.rejectedLow),
+                                    "high":String(p.rejectedHigh),"invalid":String(p.invalid),"rejected":String(4096-p.n)]
+                        row["pair\(pair)_\(phase)_mask"] = mask.keys.sorted().map { "\($0)=\(mask[$0]!)" }.joined(separator: ",")
+                        var failures = p.darkFailures
+                        if !matched(first,lastPatch) { failures.append("exposure mismatch") }
                         if !failures.isEmpty {
                             row["status"] = "Inconclusive. Invalid dark pair"
                             row["lens"] = lens.title
@@ -234,6 +256,7 @@ actor CalibrationLab {
                             row["rawN"] = "4096"
                             row["n"] = String(p.n)
                             row["failed"] = failures.joined(separator: ",")
+                            for (key,value) in mask { row[key] = value }
                             row["thresholds"] = PhotonTransfer.darkThresholds
                             for (key,value) in first { row["A."+key] = value }
                             for (key,value) in lastPatch { row["B."+key] = value }

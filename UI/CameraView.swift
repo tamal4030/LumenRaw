@@ -9,16 +9,17 @@ extension Color {
 struct CameraView: View {
     let usbMode: USBMode?
     @Environment(\.scenePhase) private var phase
-    @State private var model = CameraModel()
+    @Bindable var model: CameraModel
 
     private struct SessionKey: Equatable {
         let running: Bool
         let lens: RearLens
         let retry: Int
+        let remoteFinished: Bool
     }
 
     var body: some View {
-        let key = SessionKey(running: phase != .background && model.panel == nil, lens: usbMode == .remote && !model.remoteFinished ? .wide : model.plan.lens, retry: model.retry)
+        let key = SessionKey(running: phase != .background && model.panel == nil, lens: usbMode == .remote && !model.remoteFinished ? .wide : model.plan.lens, retry: model.retry, remoteFinished: model.remoteFinished)
         GeometryReader { geo in
             let wide = geo.size.width > geo.size.height
             ZStack(alignment: .top) {
@@ -76,7 +77,8 @@ struct CameraView: View {
         .statusBarHidden()
         .task(id: key) { await model.connect(key.running, usb: usbMode) }
         .task(id: key.running) { if key.running { await model.sensors.run() } }
-        .onChange(of: phase) {
+        .onChange(of: phase, initial: true) {
+            if usbMode == .remote { model.remoteScene(phase) }
             if phase != .active {
                 if model.remaining > 0 { model.cancelTimer() }
                 model.interrupt()
@@ -84,7 +86,10 @@ struct CameraView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in model.interrupt() }
         .onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { _ in model.interrupt() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in model.interrupt() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+            model.terminateRemote()
+            model.interrupt()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             model.pressureChanged()
         }

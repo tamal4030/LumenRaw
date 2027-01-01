@@ -16,11 +16,88 @@ enum ProbeChecks {
         let dict = try JSONSerialization.jsonObject(with: value) as? [String: Any]
         precondition(dict?["fourCC"] as? String == "rggb")
         checkMotion()
+        checkReadout()
+        checkDarkMask()
         checkContainers()
         try CameraChecks.run()
         try Phase2VectorTests.run()
         try StabilizationChecks.run()
         print("PASS  FourCC, dimensions, JSON, motion timing and HEIF primary item parsing")
+    }
+
+    private static func checkDarkMask() {
+        var a = [Double](repeating: 0,count: 128*128)
+        var b = a
+        for i in 0..<4096 {
+            let site = i/64*256 + 2*(i%64)
+            let value = i < 2593 ? 0.0 : (i % 2 == 0 ? -0.001 : 0.001)
+            let noise = i % 2 == 0 ? -0.0002 : 0.0002
+            a[site] = value+noise
+            b[site] = value-noise
+        }
+        let bad = PhotonTransfer(a,b,phase: 0,dark: true)
+        precondition(bad.n == 2593 && bad.darkFailures == ["n"])
+        precondition(bad.minimum < 0 && bad.maximum > 0 && bad.mad == 0 && bad.median == 0)
+        precondition(bad.cutoff == 1.0/14268 && bad.rejectedLow+bad.rejectedHigh == 1503)
+        a[0] = .nan
+        let invalid = PhotonTransfer(a,b,phase: 0,dark: true)
+        precondition(invalid.invalid == 1 && invalid.darkFailures.contains("nonfinite"))
+    }
+
+    private static func checkReadout() {
+        // A plumb chart under yaw. Rotate the phone through 180 degrees
+        // and reverse the sensor motion without changing the sensor axes.
+        for lens in RearLens.allCases {
+            let focal = lens == .wide ? 2980.0 : 1485.0
+            for sign in [-1.0,1.0] {
+                let delay = sign*0.072
+                func x(_ time: Double) -> Double {
+                    2016 + focal*tan(sign*0.12*sin(5*time))
+                }
+                var points = [ReadoutTrace.Point]()
+                for i in 0..<210 {
+                    let t = Double(i)/30
+                    let speed = (x(t+1.0/30)-x(t-1.0/30))*15
+                    points.append(.init(t: t,x: x(t),skew: 2+speed*0.012,fx: focal,fy: focal,
+                                        cx: 2016,cy: 1512,height: 3024,track: 0,sign: 1))
+                }
+                func sweep(_ offset: Double, flip: Bool = false, gap: Bool = false) -> [String:String] {
+                    var samples = [LrawGyroSample]()
+                    for i in -30...730 {
+                        if gap && (310...330).contains(i) { continue }
+                        var s = LrawGyroSample()
+                        s.timestampHostSec = Double(i)/100
+                        s.gx = Float(sign)
+                        let rate = 0.6*cos(5*(s.timestampHostSec-offset-0.002))
+                        s.rx = (flip ? -sign : sign)*rate
+                        samples.append(s)
+                    }
+                    let trace = ReadoutTrace(ultra: lens == .ultraWide,edges: points,rates: samples)
+                    var row = trace.fit(lens,shutter: 0.004,save: false)
+                    row["continuousPreview"] = "true"
+                    row["dropped"] = "0"
+                    row["outOfBuffers"] = "0"
+                    return row
+                }
+                var row = sweep(delay)
+                precondition(ReadoutTrace.accepted(row))
+                precondition(abs(Double(row["ptsOffset_s"]!)! - delay) < 0.0011)
+                precondition(abs(Double(row["T_ro_s"]!)! - 0.012) < 1e-7)
+                precondition(Double(row["gyroResidualPxPer30HzFrame"]!)! < 0.1)
+                row["continuousPreview"] = "false"
+                precondition(!ReadoutTrace.accepted(row))
+                precondition(!ReadoutTrace.accepted(sweep(delay,flip: true)))
+                precondition(!ReadoutTrace.accepted(sweep(delay,gap: true)))
+                precondition(sweep(sign*0.120)["offsetAtLimit"] == "true")
+            }
+        }
+        precondition(!ReadoutTrace.accepted(["continuousPreview":"true"]))
+        for iso in [32.0,100,125,400,1600,2000,8000] {
+            let crossover: Float = iso < 800 ? 0 : 1
+            precondition(BayerCalibration.stillMatch(iso: iso,crossover: crossover) == 0)
+        }
+        precondition(BayerCalibration.stillMatch(iso: 640,crossover: 0.76) == 1)
+        precondition(BayerCalibration.stillMatch(iso: 800,crossover: 1) == 1)
     }
 
     private static func checkMotion() {

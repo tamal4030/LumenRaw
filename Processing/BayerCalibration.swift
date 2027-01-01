@@ -233,6 +233,12 @@ extension BayerCalibration {
         return 600
     }
 
+    // Follow the same four-neighbor crossover as greenAt. Return to the
+    // separately calibrated high-ISO branch before its existing ramp.
+    static func stillMatch(iso: Double, crossover: Float) -> Float {
+        min(1,1.5*crossover)*(1-smooth(800,1600,Float(iso)))
+    }
+
     func constants(crop: Crop, scale: Float, look: ZeroProcessLook, iso: Double = 100) -> Calibration {
         var o = optics
         let rn = Self.readNoise(iso)

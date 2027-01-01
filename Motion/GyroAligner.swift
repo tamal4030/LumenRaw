@@ -103,7 +103,7 @@ struct GyroAligner {
         let prefix = "rolling.\(lens.rawValue)."
         let delay = UserDefaults.standard.double(forKey: prefix+"offset")
         let measured = UserDefaults.standard.double(forKey: prefix+"readout")
-        let valid = (0.001...0.032).contains(measured) && abs(delay)<0.05
+        let valid = ReadoutTrace.valid(readout: measured,offset: delay)
         return pts + (valid ? delay : 0) + max(shutter,0.5*(shutter+(valid ? measured : 0.012)))
     }
 
@@ -131,7 +131,7 @@ struct GyroAligner {
         let prefix = "rolling.\(lens.rawValue)."
         let delay = UserDefaults.standard.double(forKey: prefix+"offset")
         let measured = UserDefaults.standard.double(forKey: prefix+"readout")
-        measuredReadout = (0.001...0.032).contains(measured) && abs(delay)<0.05
+        measuredReadout = ReadoutTrace.valid(readout: measured,offset: delay)
         let readout = measuredReadout ? measured : 0.012
         let mid = pts+(measuredReadout ? delay : 0)+shutter*0.5
         let out = destination.contents().advanced(by: offsetBytes).assumingMemoryBound(to: Float.self)

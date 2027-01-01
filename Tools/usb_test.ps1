@@ -4,7 +4,8 @@ param(
     [ValidateSet('probes','smoke','suite','full_matrix')][string]$Mode = 'suite',
     [string]$Scenario,
     [ValidateRange(1,7200)][int]$TimeoutSeconds = 1500,
-    [ValidatePattern('^com\.lumenraw\.[A-Za-z0-9.-]+$')][string]$BundleId
+    [ValidatePattern('^com\.lumenraw\.[A-Za-z0-9.-]+$')][string]$BundleId,
+    [string]$OutputRoot
 )
 $ErrorActionPreference = 'Stop'
 $Mode = $Mode.ToLowerInvariant()
@@ -15,7 +16,8 @@ if ($Mode -eq 'full_matrix') {
     $steps = @(Read-LumenScenario $Scenario)
 }
 $cli = (Get-Command pymobiledevice3 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-$destination = Join-Path (Split-Path $PSScriptRoot -Parent) ('TestResults\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+if (!$OutputRoot) { $OutputRoot = Join-Path (Split-Path $PSScriptRoot -Parent) 'TestResults' }
+$destination = Join-Path $OutputRoot (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
 $null = New-Item -ItemType Directory -Path $destination
 $consoleFile = Join-Path $destination 'console.log'
 $ansi = [char]27 + '\[[0-?]*[ -/]*[@-~]'

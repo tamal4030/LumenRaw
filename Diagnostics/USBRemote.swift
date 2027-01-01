@@ -25,6 +25,12 @@ private struct USBResult: Encodable {
     var assetsBefore: Int?
     var assetsAfter: Int?
     var captureDuty: Double?
+    var cooldownSeconds: Double?
+    var captureSeconds: Double?
+    var integrationSeconds: Double?
+    var exportSeconds: Double?
+    var idleSeconds: Double?
+    var cadenceChange: String?
 }
 
 private struct USBFile: Encodable {
@@ -62,7 +68,7 @@ final class USBRemote {
     private var pinned: Reading?
     private var lastError = ""
     private var lastCode = ""
-    private var lastFits = [String:Double]()
+    private var lastFits = [String:(readout: Double,offset: Double)]()
     private var result = USBResult(id: "",sequence: 0)
     private var media = [URL]()
     private let files = FileManager.default
@@ -76,7 +82,70 @@ final class USBRemote {
         exporter = writer
     }
 
+    private var foreground = true
+    private var restart = true
+    private var stopTask: Task<Void,Never>?
+    private var operation: Task<Void,Error>?
+    private var generation = 0
+
+    func scene(active: Bool, background: Bool) {
+        foreground = active
+        if background {
+            interrupted()
+            if stopTask == nil { stopTask = Task { await engine.stop() } }
+        }
+    }
+
+    func interrupted() {
+        generation &+= 1
+        restart = true
+        m.active = false
+        operation?.cancel()
+    }
+
+    // Inactivity pauses the consumer. A camera interruption cancels only
+    // the in-flight command. Never replay a command whose input was removed.
+    private func ready() async throws {
+        var retries = 0
+        while true {
+            try Task.checkCancellation()
+            if let stop = stopTask {
+                await stop.value
+                stopTask = nil
+            }
+            let epoch = generation
+            guard foreground else {
+                try await Task.sleep(for: .milliseconds(100))
+                continue
+            }
+            // A stopped session may still report the old interruption until
+            // it is started again. Wait only while the camera is held.
+            if await engine.interrupted, !(await engine.released) {
+                restart = true
+                try await Task.sleep(for: .milliseconds(100))
+                continue
+            }
+            guard epoch == generation, foreground else { continue }
+            if restart {
+                do { try await start() }
+                catch {
+                    try Task.checkCancellation()
+                    guard epoch == generation, foreground else { continue }
+                    guard retries < 2 else { throw error }
+                    retries += 1
+                    try await Task.sleep(for: .milliseconds(250))
+                    continue
+                }
+                guard epoch == generation, foreground else { continue }
+                restart = false
+            }
+            return
+        }
+    }
+
     private func start() async throws {
+        try Task.checkCancellation()
+        guard foreground else { throw CancellationError() }
         try await engine.start(m.plan.lens,controls: m.controls,surface: m.surface)
         m.active = true
         try await Task.sleep(for: .milliseconds(650))
@@ -122,6 +191,9 @@ final class USBRemote {
         }
         result.state["checkpoint"] = String(await CheckpointStore.usb.available())
         result.state["checkpointBytes"] = String(await CheckpointStore.usb.storedBytes)
+        if result.state["checkpoint"] == "true" {
+            result.state["savedFrames"] = String(await CheckpointStore.usb.savedFrames)
+        }
     }
 
     private func configure(_ cmd: USBCommand) async throws {
@@ -230,16 +302,21 @@ final class USBRemote {
         if m.longMode && !l.raw {
             // Let pressure subside between trials. Never change the target
             // to award a pass to a thermally downgraded exposure.
+            let cooling = ProcessInfo.processInfo.systemUptime
             for _ in 0..<120 {
                 if CapturePressure.current == .nominal { break }
                 try await Task.sleep(for: .seconds(1))
             }
+            result.cooldownSeconds = ProcessInfo.processInfo.systemUptime-cooling
         }
+        try await ready()
         if await engine.read(meter: false) == nil { try await start() }
         if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+        try await ready()
         let angle = FinderGeometry.exif(m.rotation)
         if !m.longMode {
             for i in 0..<cmd.count {
+                try await ready()
                 let url = root.appending(path: "\(result.sequence)-\(i)").appendingPathExtension(ext)
                 let still = try await engine.take(m.plan,controls: m.controls,orientation: angle,location: nil)
                 _ = try await exporter.writeStill(still,to: url)
@@ -281,7 +358,12 @@ final class USBRemote {
         }
         defer { watch.cancel() }
         let image: LongImage?
+        let captureStart = ProcessInfo.processInfo.systemUptime
         do {
+            defer {
+                result.captureSeconds = ProcessInfo.processInfo.systemUptime-captureStart
+                result.integrationSeconds = control.progress.elapsed
+            }
             image = try await engine.exposeLong(plan: m.plan,controls: m.controls,orientation: angle,
                 location: nil,options: l,control: control,fixed: pinned)
         } catch {
@@ -313,7 +395,14 @@ final class USBRemote {
            (l.useDark && !image.dark) { result.errors.append("Capture integrity") }
         let requiredFPS = expectedFPS ?? l.targetFPS
         if stopping == nil && (metrics.fps != requiredFPS || image.frames != l.seconds*requiredFPS) {
+            if metrics.fps != requiredFPS {
+                result.cadenceChange = metrics.startPressure == 0 ? "exposure-selected" : "start pressure or exposure"
+            }
             result.errors.append("Degraded cadence or incomplete exposure")
+        }
+        if metrics.currentFPS != metrics.fps {
+            result.cadenceChange = metrics.spilledFrames >= 3 && metrics.maxQueueFrames >= LongSettings.batchSize+2
+                ? "in-run slowdown with backlog" : "in-run pressure slowdown"
         }
         if l.raw && stopping == nil {
             if metrics.bracketRetries > 0 { result.errors.append("Recovered -11800 during Bulb") }
@@ -372,7 +461,9 @@ final class USBRemote {
 
     private func save(_ image: LongImage, _ cmd: USBCommand) async throws {
         let url = root.appending(path: "\(result.sequence)-0.heic")
+        let exportStart = ProcessInfo.processInfo.systemUptime
         try await exporter.writeLong(image,to: url)
+        result.exportSeconds = ProcessInfo.processInfo.systemUptime-exportStart
         try await inspect(url,image.shot,cmd,long: image)
         await CheckpointStore.usb.clear()
     }
@@ -434,16 +525,16 @@ final class USBRemote {
             if step == 2 {
                 // Stage the first sweep in this mailbox. Replace neither lens's
                 // calibration until both independent repeats meet the fit gates.
-                var fits = [String:Double]()
+                var fits = [String:(readout: Double,offset: Double)]()
                 var candidates = [(Int,RearLens,Double,Double)]()
-                for (i,row) in result.probes.enumerated() where row["status"] == "Measured empirical fit" {
+                for (i,row) in result.probes.enumerated() where ReadoutTrace.accepted(row) {
                     guard let name = row["lens"], let lens = RearLens.allCases.first(where: { $0.title == name }),
                           let seconds = row["T_ro_s"].flatMap(Double.init),
                           let offset = row["ptsOffset_s"].flatMap(Double.init) else { continue }
-                    if let old = lastFits[name], abs(seconds-old) > 0.002 {
+                    if let old = lastFits[name], abs(seconds-old.readout) > 0.002 || abs(offset-old.offset) > 0.002 {
                         result.errors.append("Probe 3 repeat differs by over 2 ms on "+name)
                     }
-                    fits[name] = seconds
+                    fits[name] = (seconds,offset)
                     candidates.append((i,lens,seconds,offset))
                 }
                 if fits.count != 2 { result.errors.append("Probe 3 did not measure both fits") }
@@ -464,9 +555,14 @@ final class USBRemote {
 
     private func receive(_ name: String) async throws -> USBCommand.Fields {
         let url = root.appending(path: name)
-        let limit = ContinuousClock.now.advanced(by: .seconds(1800))
+        // Count active polling intervals only. A suspended process can wake
+        // long after a wall-clock deadline without ever having polled.
+        var polls = 0
         repeat {
             try Task.checkCancellation()
+            if name != "ack.in", !foreground || restart || stopTask != nil {
+                try await ready()
+            }
             if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
                 guard size <= 8192 else { throw bad }
                 if let data = try? Data(contentsOf: url), data.last == 125 {
@@ -474,20 +570,22 @@ final class USBRemote {
                     return (try? JSONDecoder().decode(USBCommand.Fields.self,from: data)) ?? [:]
                 }
             }
+            if foreground { polls += 1 }
             try await Task.sleep(for: .milliseconds(200))
-        } while ContinuousClock.now < limit
+        } while polls < 9000
         throw CameraFailure("USB session expired.")
     }
 
-    func run(_ id: String) async {
+    func run(_ id: String) async -> Bool {
+        var acknowledged = false
         let (p,c,l,long,timer,scope,z) = (m.plan,m.controls,m.long,m.longMode,m.timer,m.scope,m.zebras)
         root = root.appending(path: "LRUSB-"+id,directoryHint: .isDirectory)
         do {
             try files.createDirectory(at: root,withIntermediateDirectories: false)
             // Retain unacknowledged evidence if the app is interrupted.
-            try await start()
-            let ready = ["id":id,"build":Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""]
-            try USBInspection.write(ready,to: root.appending(path: "ready.json"))
+            try await ready()
+            let handshake = ["id":id,"build":Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""]
+            try USBInspection.write(handshake,to: root.appending(path: "ready.json"))
             var previous = [URL]()
             for seq in 1...10000 {
                 var fields = try await receive("\(seq).in")
@@ -507,10 +605,25 @@ final class USBRemote {
                         do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
                     }
                 }
+                defer { sampler.cancel() }
                 let checkAlbum = result.op == "scope" || result.op == "ettr"
                 if checkAlbum { result.assetsBefore = await m.album.diagnosticAssetCount() }
-                do { try await perform(USBCommand(fields)) }
-                catch { result.errors.append(error.localizedDescription) }
+                do {
+                    try await ready()
+                    let command = try USBCommand(fields)
+                    let work = Task { @MainActor in
+                        try Task.checkCancellation()
+                        try await self.perform(command)
+                        try Task.checkCancellation()
+                    }
+                    operation = work
+                    defer { operation = nil }
+                    try await work.value
+                } catch is CancellationError {
+                    try Task.checkCancellation()
+                    result.errors.append("Command interrupted. Inspect its result before issuing another capture.")
+                } catch { result.errors.append(error.localizedDescription) }
+                try await ready()
                 if checkAlbum {
                     result.assetsAfter = await m.album.diagnosticAssetCount()
                     if result.assetsBefore == nil || result.assetsAfter != result.assetsBefore {
@@ -518,16 +631,27 @@ final class USBRemote {
                     }
                 }
                 if ["capture","recover","scope","calibrate","status","set","state","probe"].contains(result.op) && result.status != "checkpoint" {
+                    let idleStart = ProcessInfo.processInfo.systemUptime
                     await engine.flushPreview()
                     m.surface.invalidate()
+                    let initial = m.surface.frameNumber
                     let first = m.surface.renderedFrames
-                    for i in 0..<24 {
+                    let fps = result.captures.last?.currentFPS ?? 0
+                    let seconds = fps > 0 ? max(1.2,2.0/Double(fps)+0.5) : 1.2
+                    for i in 0..<Int(ceil(seconds*20)) {
                         try await Task.sleep(for: .milliseconds(50))
-                        if m.surface.renderedFrames > first && LRProcessFootprint() < 275_000_000 { break }
+                        if !foreground || restart { try await ready() }
+                        if m.surface.frameNumber > initial, m.surface.renderedFrames > first,
+                           LRProcessFootprint() < 275_000_000 { break }
                         if i == 1 || i == 8 { LRReleaseExportMemory() }
                     }
+                    result.idleSeconds = ProcessInfo.processInfo.systemUptime-idleStart
                     result.idleBytes = LRProcessFootprint()
-                    if m.surface.renderedFrames <= first || m.surface.drawableFailures > 0 {
+                    if await engine.read(meter: false) == nil {
+                        result.errors.append("Camera stopped during preview recovery")
+                        restart = true
+                    }
+                    if m.surface.frameNumber <= initial || m.surface.renderedFrames <= first || m.surface.drawableFailures > 0 {
                         result.errors.append("Preview stalled or drawable unavailable")
                     }
                     if !(1..<300_000_000).contains(Int(result.idleBytes ?? 0)) { result.errors.append("Idle RAM") }
@@ -562,6 +686,7 @@ final class USBRemote {
                 if result.op == "finish" {
                     let ack = try await receive("ack.in")
                     guard ack["id"] == id else { throw bad }
+                    acknowledged = true
                     try files.removeItem(at: root)
                     break
                 }
@@ -576,5 +701,6 @@ final class USBRemote {
         m.timer = timer
         m.scope = scope
         m.zebras = z
+        return acknowledged
     }
 }

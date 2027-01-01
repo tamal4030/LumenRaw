@@ -28,9 +28,11 @@ struct LumenRawApp: App {
         }
     }
 
+    @State private var camera = CameraModel()
+
     var body: some Scene {
         WindowGroup {
-            CameraView(usbMode: USBMode.launch(ProcessInfo.processInfo.arguments))
+            CameraView(usbMode: USBMode.launch(ProcessInfo.processInfo.arguments), model: camera)
                 .preferredColorScheme(.dark)
         }
     }

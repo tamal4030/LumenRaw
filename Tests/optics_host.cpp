@@ -89,12 +89,20 @@ API void optics(float *params,float *out,float r,float alpha){
     auto w=bayer::cubic(r);
     for(int i=0;i<4;i++)out[2+i]=w[i];
 }
-API void process(float *src,float *dest,int width,int height,uint red,float iso,float variance,
-                 float shot,float r,float b,float limit,int mode){
+// A non-null profile selects the shader's tile phase, real transform and
+// continuous noise weight. Keep the historical mode oracle reproducible.
+API void develop(float *src,float *dest,int width,int height,uint red,float iso,float variance,
+                 float shot,float r,float b,float limit,int mode,const float *profile){
     Calibration c{};
     c.transform=float3x3(v3(1,0,0),v3(0,1,0),v3(0,0,1));
     c.geometry.z=red;c.gains={r,1,b,1};c.limits={.78353f,.83354f,limit,1};c.optics.noise.z=iso;c.optics.noise.x=shot;c.optics.noise.y=variance;
     c.optics.noise.w=mode>=3 ? 1.f : 0.f;
+    if(profile) {
+        for(int k=0;k<3;k++){
+            c.transform.a[k]=profile[3*k]; c.transform.b[k]=profile[3*k+1]; c.transform.c[k]=profile[3*k+2];
+        }
+        c.optics.noise.w=profile[9];
+    }
     if(mode>=3)mode-=2;
     float2 noise={shot,variance};
     for(int y=0;y<height;y+=16)for(int x=0;x<width;x+=16){
@@ -108,10 +116,12 @@ API void process(float *src,float *dest,int width,int height,uint red,float iso,
         if(mode==2)for(int j=0;j<416;j++)rows[j]=chromaRow(t,(j/16)*26+j%16+5);
         for(int j=0;j<324;j++){
             int i=(4+j/18)*26+4+j%18;
-            uint ch=bayer::channel(int2{j%18,j/18},red);
+            int shift=profile ? -1 : 0; // origin = group - 5, q = lane + 4
+            uint ch=bayer::channel(int2{j%18+shift,j/18+shift},red);
             float v=mode>0?greenVariance(t,i,c.gains[ch],noise):max(1e-12f,variance+shot*max(0.f,t[i]));
             float shadow=mode==0?0.f:(1.f-iso)*shadowMatch(t,i,red,noise,limit);
-            green[i]=ch==1u?measuredGreen(t,i,max(shadow,c.optics.noise.w),noise,limit):(mode==0?legacyGreenAt(t,i,iso,v):(red==3?wideGreen(t,i,iso,v,shadow,limit,noise):greenAt(t,i,iso,v)));
+            float match=red==3 && limit<.0075f && t[i]<c.limits.x*c.gains[ch] ? (profile ? profile[18] : 0.f) : 0.f;
+            green[i]=ch==1u?measuredGreen(t,i,max(shadow,c.optics.noise.w),noise,limit,match):(mode==0?legacyGreenAt(t,i,iso,v):(red==3?wideGreen(t,i,iso,v,shadow,limit,noise,match):greenAt(t,i,iso,v)));
         }
         for(int py=0;py<16;py++)for(int px=0;px<16;px++){
             int i=(py+5)*26+px+5;
@@ -121,6 +131,40 @@ API void process(float *src,float *dest,int width,int height,uint red,float iso,
             if(mode==2)out=cleanChroma(t,rows+(py+5)*16+px,i,site,out,c,noise);
             for(int k=0;k<3;k++)dest[3*((y+py)*width+x+px)+k]=out[k];
         }
+    }
+}
+API void process(float *src,float *dest,int width,int height,uint red,float iso,float variance,
+                 float shot,float r,float b,float limit,int mode){
+    develop(src,dest,width,height,red,iso,variance,shot,r,b,limit,mode,nullptr);
+}
+API void wideTrace(const float *rgb,float *out,int w,int h,const float *profile,float shot,float variance,uint look){
+    float3x3 transform{};
+    OpticalParams o{};
+    for(int k=0;k<3;k++){
+        transform.a[k]=profile[3*k]; transform.b[k]=profile[3*k+1]; transform.c[k]=profile[3*k+2];
+    }
+    for(int k=0;k<4;k++) o.radial[k]=profile[10+k];
+    o.vignette.x=profile[14];o.tangent.w=profile[17];
+    const float cx=w*profile[15],cy=h*profile[16];
+    const float radius=std::hypot(max(cx,w-cx),max(cy,h-cy));
+    const float scale=dot(transform*v3(1.f),bayer::p3Luma)/.83354f;
+    for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+        int i=y*w+x;
+        float3 v={rgb[3*i],rgb[3*i+1],rgb[3*i+2]};
+        float dx=(x+.5f-cx)/radius, dy=(y+.5f-cy)/radius;
+        float3 lens=v*bayer::falloff(min(1.f,dx*dx+dy*dy),o);
+        float3 a=(transform*lens)/.83354f;
+        float3 display=bayer::tone(a,look,float2(shot*scale,variance*scale*scale));
+        float3 master{};
+        for(int k=0;k<3;k++){
+            float z=display[k];
+            float code=z<=.0031308f?12.92f*z:1.055f*pow(z,1.f/2.4f)-.055f;
+            master[k]=std::round(saturate(code)*65535.f)/65535.f;
+        }
+        out[4*i]=dot(lens,bayer::p3Luma);
+        out[4*i+1]=dot(a,bayer::p3Luma);
+        out[4*i+2]=dot(display,bayer::p3Luma);
+        out[4*i+3]=dot(master,bayer::p3Luma);
     }
 }
 API void mosaic(float *src,float *dest,int width,int height,uint red,float iso,float variance){

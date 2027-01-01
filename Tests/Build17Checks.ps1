@@ -13,6 +13,22 @@ if (@($steps | Where-Object visual).Count -lt 13 -or @($steps | Where-Object str
     @($steps | Where-Object { $_.lens -eq 'wide' -and $_.iso -eq '2500' -and $_.format -eq 'DNG' }).Count -ne 1) {
     throw 'Lost Build 17 coverage.'
 }
+foreach ($fps in @(5,10)) {
+    $report = @{state=@{checkpoint='true';savedFrames=12*$fps};captures=@(@{fps=$fps;currentFPS=$fps;measuredFrames=12*$fps})}
+    $step = @{stopAfter='12'}
+    if ((Get-LumenInterruptedFrameCount $step $report) -ne 12*$fps) { throw 'Recovery count.' }
+    foreach ($invalid in @('saved','slowed','short')) {
+        $bad = @{state=$report.state.Clone();captures=@($report.captures[0].Clone())}
+        switch ($invalid) {
+            'saved' { $bad.state.savedFrames++ }
+            'slowed' { $bad.captures[0].currentFPS=2 }
+            'short' { $bad.captures[0].measuredFrames-- }
+        }
+        $rejected = $false
+        try { $null = Get-LumenInterruptedFrameCount $step $bad } catch { $rejected = $true }
+        if (!$rejected) { throw "Invalid prefix accepted ($invalid)." }
+    }
+}
 $script:trace = @{fullBatchMS=@(150.0)*300;batchThermal=@(0)*300;deliveredFrames=1800;format='420f'
     startThermal=0;checkpointFrames=@(150,1050);checkpointBytes=@(120000000,120000001);fps=30;currentFPS=30;dropped=0;spilledFrames=0;outOfBuffers=0}
 foreach ($case in 'flat','one','two','threshold','increasing','limit','spill','short','cadence','drop','buffer','missing','plateau','incomplete','exact','warm') {
@@ -94,7 +110,10 @@ function Invoke-SimulatedMobile {
                         $state.savedFrames='150'
                         $script:pending=150
                     } elseif ($request.interrupt -eq 'true') {
-                        $script:pending=120
+                        $script:pending=60
+                        $state.savedFrames='60'
+                        $state.checkpoint='true'
+                        $data.captures=@(@{fps=5;currentFPS=5;measuredFrames=60})
                     } elseif ($request.expectBlocked -eq 'true') {
                         $data.status='blocked'
                     } elseif ($request.op -in 'capture','recover') {
@@ -121,7 +140,7 @@ function Invoke-SimulatedMobile {
                 'pull' {
                     $name = Split-Path $Arguments[3] -Leaf
                     if ($name -eq 'ready.json') {
-                        $bytes = $utf8.GetBytes((@{id=$script:sessionID;build='17'} | ConvertTo-Json))
+                        $bytes = $utf8.GetBytes((@{id=$script:sessionID;build='18'} | ConvertTo-Json))
                     } else { $bytes = $script:payloads[$name] }
                     [IO.File]::WriteAllBytes($Arguments[4],$bytes)
                 }
@@ -148,7 +167,7 @@ if ($env:LR_OFFLINE_DIR) {
     $matrix.Replace('Read-Host','Read-SimulatedAnswer') | Set-Content -LiteralPath (Join-Path $mock 'usb_matrix.ps1') -Encoding UTF8
     Copy-Item -LiteralPath (Join-Path $tools 'Build17.json') -Destination $mock
     function Read-SimulatedAnswer { return 'YES' }
-    & (Join-Path $mock 'usb_test.ps1') -Mode full_matrix -TimeoutSeconds 2 6>$null
+    & (Join-Path $mock 'usb_test.ps1') -Mode full_matrix -OutputRoot (Join-Path $mock 'runs') -TimeoutSeconds 2 6>$null
     if (!(Test-Path -LiteralPath (Join-Path $mock 'ack'))) { throw 'No final acknowledgment.' }
     Write-Output 'PASS full_matrix default scenario, scripted prompts, verified transfers, kill/relaunch and final ACK'
 }

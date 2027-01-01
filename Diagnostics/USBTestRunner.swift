@@ -209,12 +209,14 @@ actor USBTestRunner {
             current.postExportMB = Double(LRProcessFootprint()) / 1_000_000
             let idleStart = ProcessInfo.processInfo.systemUptime
             await engine.flushPreview()
+            surface.invalidate()
             let initial = surface.frameNumber
             let baseline = surface.renderedFrames
             // Let completed command handlers and ImageIO release their last references.
             for attempt in 0..<20 {
                 try await Task.sleep(for: .milliseconds(50))
-                if surface.renderedFrames > baseline && LRProcessFootprint() < 275_000_000 { break }
+                if surface.frameNumber > initial, surface.renderedFrames > baseline,
+                   LRProcessFootprint() < 275_000_000 { break }
                 if attempt == 1 || attempt == 8 { LRReleaseExportMemory() }
             }
             let idle = Double(LRProcessFootprint()) / 1_000_000
@@ -285,11 +287,20 @@ actor USBTestRunner {
             let names = ["packing_format_overscan_opcodes", "iso_noise", "rolling_shutter", "stream_30fps", "stream_15fps"]
             for (index, name) in names.enumerated() {
                 try await step(name) {
+                    if index == 2 {
+                        line("ACTION", "Pan across a plumb edge in landscape, left and right for BOTH seven-second sweeps.")
+                    }
                     let rows = try await lab.run(index, automated: true,surface: surface)
                     records += rows
-                    if index == 2 && rows.contains(where: { $0["continuousPreview"] != "true" }) {
-                        previewFailed = true
-                        current.errors.append("Calibration display or measurement interrupted.")
+                    if index == 2 {
+                        let lenses = Set(rows.compactMap { $0["lens"] })
+                        if rows.contains(where: { $0["continuousPreview"] != "true" }) {
+                            previewFailed = true
+                            current.errors.append("Calibration display or measurement interrupted.")
+                        }
+                        if lenses != Set(RearLens.allCases.map(\.title)) || !rows.allSatisfy(ReadoutTrace.accepted) {
+                            current.errors.append("Rolling shutter needs a valid bidirectional fit on each lens.")
+                        }
                     }
                     current.frames = rows.compactMap { $0["received"].flatMap(Int.init) }.reduce(0, +)
                     if rows.contains(where: { ($0["outOfBuffers"].flatMap(Int.init) ?? 0) > 0 }) {

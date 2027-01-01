@@ -10,6 +10,13 @@ struct PhotonTransfer {
     let drift: Double
     let n: Int
     let maximum: Double
+    let minimum: Double
+    let median: Double
+    let mad: Double
+    let cutoff: Double
+    let rejectedLow: Int
+    let rejectedHigh: Int
+    let invalid: Int
 
     init(_ a: [Double],_ b: [Double],phase: Int,dark: Bool) {
         var signal = [Double](), delta = [Double]()
@@ -20,18 +27,26 @@ struct PhotonTransfer {
                 delta.append(a[i]-b[i])
             }
         }
-        var keep = [Bool](repeating: true,count: signal.count)
-        if dark {
-            // Identify hot sites by the pair MEAN. Clipping differences
-            // directly would bias the temporal variance downward.
-            let median = signal.sorted()[2048]
-            let deviation = signal.map { abs($0-median) }
-            let cutoff = max(1.0/14268,3*deviation.sorted()[2048])
-            keep = deviation.map { $0 <= cutoff }
-        }
+        let finite = signal.indices.filter { signal[$0].isFinite && delta[$0].isFinite }
+        let values = finite.map { signal[$0] }
+        invalid = signal.count-finite.count
+        minimum = values.min() ?? .nan
+        maximum = values.max() ?? .nan
+        let middle = dark && !values.isEmpty ? values.sorted()[values.count/2] : 0
+        let spread = dark && !values.isEmpty ? values.map { abs($0-middle) }.sorted()[values.count/2] : 0
+        // Use the pair mean only. Truncating differences would bias the
+        // temporal noise estimate. Preserve the measured mask until a capped
+        // distribution can distinguish hot sites from quantization.
+        let limit = dark ? max(1.0/14268,3*spread) : Double.infinity
+        median = middle
+        mad = spread
+        cutoff = limit
+        rejectedLow = values.filter { middle-$0 > limit }.count
+        rejectedHigh = values.filter { $0-middle > limit }.count
+        var keep = [Bool](repeating: false,count: signal.count)
+        for i in finite { keep[i] = abs(signal[i]-middle) <= limit }
         let indices = signal.indices.filter { keep[$0] }
         n = indices.count
-        maximum = signal.max() ?? 0
         let count = Double(max(n,1))
         let mu = indices.reduce(0.0) { $0+signal[$1] }/count
         let bias = indices.reduce(0.0) { $0+delta[$1] }/count
@@ -56,11 +71,12 @@ struct PhotonTransfer {
         if !variance.isFinite || variance <= 0 { failed.append("variance") }
         if !mean.isFinite || abs(mean) >= 0.015 { failed.append("mean") }
         if n <= 3500 { failed.append("n") }
+        if invalid > 0 { failed.append("nonfinite") }
         return failed
     }
 
     func valid(clip: Double) -> Bool {
-        mean >= 0.02 && mean <= 0.60 && mean < 0.70*clip && maximum < clip &&
+        invalid == 0 && mean >= 0.02 && mean <= 0.60 && mean < 0.70*clip && maximum < clip &&
             variance > 0 && drift <= 0.01 && max(abs(rhoX),abs(rhoY)) <= 0.05
     }
 

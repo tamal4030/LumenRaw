@@ -24,7 +24,7 @@ def compare_blends(directory):
     source = source.replace('b.motionScale=1; b.readNoiseB=.000016f; b.huberK=1.345f;',
                             'b.motionScale=mode==1?2:1; b.readNoiseB=.000016f; b.huberK=mode==1?2:1.345f;')
     calls = source[source.index('            video_trails_batch('):source.index('            for(int j=0;j<12;j++)')]
-    previous = calls.replace('video_', 'old::video_').replace('fused','prior').replace('batch,at,0','batch,at')
+    previous = calls.replace('video_', 'old::video_').replace('fused','prior')
     source = source.replace(calls,previous+calls+
         '            assert(!__builtin_memcmp(prior,fused,sizeof(prior)));\n')
     assert 'old::video_smooth_batch' in source and 'old::video_trails_batch' in source and 'mode==1?2:1' in source
@@ -39,7 +39,7 @@ def compare_blends(directory):
     exe = directory/'blend.exe'
     subprocess.run(args+['-o',exe],check=True)
     subprocess.run([exe],check=True)
-    print('PASS Build 16 vs 17 bitwise FP32 batch state, 1..6 frames, decay, water, crowds, dropped warp')
+    print('PASS Build 16 vs current bitwise FP32 batch state, 1..6 frames, decay, water, crowds, dropped warp')
     ir = directory/'blend.ll'
     subprocess.run(args+['-S','-emit-llvm','-o',ir],check=True)
     lines=ir.read_text().splitlines()
@@ -47,12 +47,16 @@ def compare_blends(directory):
         if line.startswith('define ') and 'video_smooth_batch' in line:
             ops = [op for row in lines[i+1:lines.index('}',i)] for op in
                    re.findall(r'= (fadd|fsub|fmul|fdiv|fcmp|shufflevector)\b',row)]
-            print('Clang static Smooth IR', '16' if '3old' in line else '17',
+            print('Clang static Smooth IR', '16' if '3old' in line else 'current',
                   {op:ops.count(op) for op in sorted(set(ops))})
 
 
 def clang():
-    shader = read("Metal/LongExpShaders.metal")
+    # Reproduce B17's actual SIMD gather against its immutable source.
+    # The current direct kernels are compared to B16 below and to both in B18.
+    def pinned(name):
+        return subprocess.check_output(['git','show','415dcd7db5718fdfb266eb0d41fe95debaadfd02:'+name]).decode()
+    shader = pinned("Metal/LongExpShaders.metal")
     center = shader[shader.index("inline float2 batchCenter"):shader.index("// The camera's 420f planes")]
     center = center.replace("float2(0.0f)","(float2)0.f").replace("float2(g)","__builtin_convertvector(g,float2)")
     center = center.replace("float2 dim=float2(float(y.get_width()),float(y.get_height()));",
@@ -62,7 +66,7 @@ def clang():
     assert shared.count('.read(') == 3 and shared.count('simd_shuffle(') == 8
     assert shader.count("input=batchPixel(") == 2
     assert "simd_all(valid)" in shader and "if (!simd_all(all(offset<=uint2(4,3)) && all(rel<=uint2(8,4))))" in shader
-    assert "MTLSize(width: 8,height: 8,depth: 1)" in read("Processing/LongExpBlender.swift")
+    assert "MTLSize(width: 8,height: 8,depth: 1)" in pinned("Processing/LongExpBlender.swift")
     assert 4032%8 == 3024%8 == 0
     assert 'p.warmupFrames = 0' in read('Processing/LongExpBlender.swift')
     assert 'if (p.exposureScale==1.0f) return rgb;' in shader
@@ -84,7 +88,7 @@ def clang():
                             '-Wall','-Wextra','-Werror',*inputs,'-o',exe],check=True)
             subprocess.run([exe],check=True)
     n=4032*3024*6
-    print('Full six-frame coherent block equivalents, logical instructions before cache')
+    print('Historical B17 coherent-block counts, logical instructions before cache')
     for aligned in (True,False):
         old, new=(8,3) if aligned else (5,2)
         print('aligned' if aligned else 'tripod', 'reads',old*n,'->',new*n,
