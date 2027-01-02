@@ -31,6 +31,28 @@ def frozen(path,revision=BASE):
     return subprocess.check_output(['git','show',revision+':'+path]).decode('utf8')
 
 
+def msl_keywords():
+    # The host C++ shim accepts Metal qualifiers as identifiers. Look for
+    # declarator punctuation, allowing real qualifiers like device float*.
+    name = re.compile(r'\b(?:coherent|device|constant|thread|threadgroup|threadgroup_imageblock|'
+                      r'object_data|ray_data|kernel|vertex|fragment|mesh|object|intersection|visible|stitchable)'
+                      r'\b(?=\s*[=,;()\[{])')
+
+    def collisions(source):
+        # Preserve offsets for diagnostics while skipping comments, strings,
+        # attributes and the MSL 3.2 coherent(device) qualifier.
+        code = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\[\[.*?\]\]|\bcoherent\s*\(\s*device\s*\)',
+                      lambda m: ' '*len(m[0]),source,flags=re.S)
+        return [(source.count('\n',0,m.start())+1,m[0]) for m in name.finditer(code)]
+
+    assert collisions('float coherent=smoothstep(a,b,c);\nvoid f(float thread);') == [(1,'coherent'),(2,'thread')]
+    assert not collisions('kernel void f(coherent(device) device float* p [[buffer(0)]]); // coherent;')
+    for path in ('Metal/Demosaic.metal','Metal/LongExpShaders.metal'):
+        hits = collisions(read(path))
+        assert not hits, (path,hits)
+    print('PASS Metal reserved names in demosaic and long exposure shaders')
+
+
 def quarantine():
     for path in ('Camera','App','UI','Export','Motion','Processing','Diagnostics','Metal','Tools'):
         changed = subprocess.check_output(['git','diff','--name-only',BASE,'--',path]).decode().splitlines()
@@ -618,6 +640,7 @@ def replay(path):
 
 
 if __name__ == '__main__':
+    msl_keywords()
     quarantine()
     archived()
     synthetic()

@@ -222,9 +222,9 @@ inline float resolvedDetail(threadgroup const float* t,int i,float variance) {
     float gap=sqrt((xx-yy)*(xx-yy)+4.0f*xy*xy);
     float minor=max(0.0f,0.5f*(xx+yy-gap));
     float major=xx+yy-minor;
-    float coherent=smoothstep(128.0f*variance,256.0f*variance,major)*
+    float detailWeight=smoothstep(128.0f*variance,256.0f*variance,major)*
                    (1.0f-smoothstep(96.0f*variance,128.0f*variance,minor));
-    if (coherent>=1.0f) return 1.0f;
+    if (detailWeight>=1.0f) return 1.0f;
 
     // A steep, slightly slanted step can turn the sampled gradient at
     // its crest. Check for two distinct, locally uniform sides beyond
@@ -237,9 +237,9 @@ inline float resolvedDetail(threadgroup const float* t,int i,float variance) {
         float flatR=max(abs(r-t[i+offset+side]),abs(r-t[i+offset-side]));
         float stepWeight=smoothstep(4.0f*sigma,8.0f*sigma,abs(r-l))*
                          (1.0f-smoothstep(0.75f*sigma,1.5f*sigma,max(flatL,flatR)));
-        coherent=max(coherent,stepWeight);
+        detailWeight=max(detailWeight,stepWeight);
     }
-    return coherent;
+    return detailWeight;
 }
 
 // On the green lattice the axial mean has response (cos x + cos y)/2.
