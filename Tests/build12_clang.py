@@ -117,6 +117,7 @@ float4 batchPixel(Tex y,Tex uv,uint2 g,const LRLinearizeParams& p,const float* r
 #define device
 #define kernel
 #define constant const
+constexpr bool lrVideoFast=false;
 #define float2(...) make2(__VA_ARGS__)
 #define float3(...) (float3)(__VA_ARGS__)
 #define float4(...) make4(__VA_ARGS__)

@@ -35,8 +35,9 @@ def wide_profile(m, iso, weight, match):
     # Reject a different calibration instead of silently using it on other shots.
     t = m['tags']
     assert t['50778'] == [17] and t['50779'] == [21] and not any(t[k] for k in ('50723','50724','50727','50964','50965'))
-    assert abs(t['50728'][0]-.46550745)<1e-6
-    mix = .74219817
+    neutral, mix = {620.3077: (.46550745,.74219817),
+                    143.82812: (.40602695941027334,1.)}[iso]
+    assert abs(t['50728'][0]-neutral)<1e-6
     cm = ((1-mix)*np.array(t['50721']) + mix*np.array(t['50722'])).reshape(3,3)
     xyz = np.linalg.solve(cm,np.diag(t['50728']))
     bradford = np.array([[.8951,.2664,-.1614],[-.7502,1.7135,.0367],[.0389,-.0685,1.0296]])
@@ -53,8 +54,10 @@ def wide_profile(m, iso, weight, match):
 
 def trace_paired(api, m, cfa, rgb, r, b, var, shot):
     h,w = cfa.shape
-    iso = 620.3077  # live reading from session.log for EXIF 640
-    z = math.log2(iso/400)
+    # The pipeline used the live readings logged for the two paired stills.
+    exif = m['exif']['ISOSpeedRatings'][0]
+    iso = {640:620.3077,160:143.82812}[exif]
+    z = min(1,max(0,math.log2(iso/400)))
     z = z*z*(3-2*z)
     limit = 2.5*.00075*math.sqrt(iso/100)
     ptr = np.ctypeslib.ndpointer(dtype=np.float32,flags='C_CONTIGUOUS')
@@ -62,20 +65,41 @@ def trace_paired(api, m, cfa, rgb, r, b, var, shot):
     api.wideTrace.restype = None
     stages = np.empty((h,w,4),'f')
     center = np.s_[h//2-512:h//2+512,w//2-512:w//2+512]
+    def crop(y,radius):
+        return y[h//2-radius:h//2+radius,w//2-radius:w//2+radius]
+    def symmetric(y):
+        ratio = parity(y)
+        return ratio/(1+ratio/200)
     def metrics(y):
-        return np.array([parity(y),parity(y[center])])
-    for name,weight,match in [('B17',0.,0.),('m4',1.,0.),('B18',1.,1.)]:
+        # Preserve historical 1024 and add the hardware audit's 1000 crop.
+        return np.array([parity(y),parity(y[center]),symmetric(crop(y,500))])
+    controls = [('B17',0.,0.),('m4',1.,0.)] if exif==640 else []
+    for name,weight,match in controls+[('B19',float(exif==640),float(exif==640))]:
         profile = wide_profile(m,iso,weight,match)
         api.develop(cfa,rgb,w,h,3,z,var,shot,r,b,limit,2,profile)
-        for look in ([1,2,3] if match else [1]):
+        for look in ([1,2,3] if name=='B19' else [1]):
             api.wideTrace(rgb,stages,w,h,profile,shot,var,look)
             green, lens, linear, display, master = [metrics(a) for a in
                 (rgb[...,1],stages[...,0],stages[...,1],stages[...,2],stages[...,3])]
-            print('Wide whole/ctr1k (%)',name,'look',look,'G',green,'lens Y',lens,
+            print('Wide whole/1024/1000 (%)',exif,name,'look',look,'G',green,'lens Y',lens,
                   'P3 Y',linear,'display Y',display,'master Y',master,flush=True)
-            if match:
-                assert max(abs(green[0]),abs(linear[0])) <= .055
+            if name=='B19':
+                assert max(abs(green[0]),abs(linear[0])) <= (.055 if exif==640 else .11)
                 assert np.max(np.abs([display,master])) <= .11
+                if exif==160:
+                    assert np.max(np.abs([green,linear])) <= .11
+                    tile = symmetric(crop(stages[...,2],100))
+                    y = crop(stages[...,2],500)
+                    a,b0,c,d = y[::2,::2],y[::2,1::2],y[1::2,::2],y[1::2,1::2]
+                    mean,delta = (a+b0+c+d)*.25,(a+d-b0-c)*.5
+                    bins = []
+                    for lo,hi in [(.01,.05),(.05,.1),(.1,.2),(.2,.4)]:
+                        ok = (mean>=lo)&(mean<hi)
+                        assert ok.sum() > 100
+                        bins.append(100*delta[ok].sum(dtype='d')/mean[ok].sum(dtype='d'))
+                    print('ISO 160 center 200 / signed luma bins (%)',tile,np.array(bins),flush=True)
+                    assert abs(tile) <= .11
+                    assert max(map(abs,bins)) <= .11
 
 
 def replay(api, tmp, path):
@@ -109,7 +133,7 @@ def replay(api, tmp, path):
     alt = 6-mode
     api.process(cfa,rgb,w,h,3,z,var,shot,r,b,limit,alt)
     print(f"  alternate m{alt} G={parity(rgb[...,1]):+.7f}% Y={parity(rgb @ np.array([.2289746,.6917385,.0792869],'d')):+.7f}%",flush=True)
-    if iso == 640 and abs(t['50728'][0]-.46550745)<1e-6:
+    if iso in (160,640):
         trace_paired(api,m,cfa,rgb,r,b,var,shot)
     # Use the actual tile origin on every DNG. Keep the independent
     # pre-B18 m2/m4 goldens above to catch drift in the legacy reference.
@@ -123,7 +147,7 @@ def replay(api, tmp, path):
     api.develop(cfa,rgb,w,h,3,z,var,shot,r,b,limit,2,profile)
     g = parity(rgb[...,1])
     l = parity(rgb @ np.array([.2289746,.6917385,.0792869],'d'))
-    print(f"  B18 ISO {iso} G={g:+.7f}% Y={l:+.7f}%",flush=True)
+    print(f"  B19 ISO {iso} G={g:+.7f}% Y={l:+.7f}%",flush=True)
     if iso == 640:
         assert max(abs(g),abs(l)) <= .055
     return iso,g,l,int(clip.sum()),historical
@@ -147,9 +171,12 @@ def run(extra=()):
         assert all(abs(e)<=.11 for _,g,y,_,old in rows for e in (g,y,*old)), rows
         for row,reference in zip(rows[2:4],[(-.0067480,-.0055264),(-.0000368,-.0000371)]):
             assert np.allclose(row[4],reference,rtol=0,atol=1e-6), row
-        if len(extra) == 3:
+        if len(extra) >= 3:
             assert any(r[0] == 640 and r[3] == 0 for r in rows[6:])
             assert any(r[0] <= 125 and r[3] > 0 for r in rows[6:]) and max(r[0] for r in rows[6:]) >= 2000
+        if len(extra) == 4:
+            assert sorted(r[0] for r in rows[6:]) == [125,160,640,2500]
+            assert len(set(p.resolve() for p in archive+list(extra))) == 10
         print(f'PASS {len(rows)} Wide DNGs')
 
 

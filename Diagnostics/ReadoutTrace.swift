@@ -18,6 +18,7 @@ struct ReadoutTrace {
         var v: Double { (height*0.5-cy)/fy }
         let track: Int
         let sign: Int32
+        var liveK = false
     }
     private var edges = [Point]()
     private var rates = [LrawGyroSample]()
@@ -89,9 +90,11 @@ struct ReadoutTrace {
         lost = false
         let fallback = ultra ? 1485.0 : 2980.0
         var fx = fallback, fy = fallback, cx = Double(w)/2, cy = Double(h)/2
+        var liveK = false
         if let k = sample.k, abs(Double(k.columns.0.x)-fallback) < 0.4*fallback,
            abs(Double(k.columns.1.y)-fallback) < 0.4*fallback,
            abs(Double(k.columns.2.x)-cx) < 400, abs(Double(k.columns.2.y)-cy) < 300 {
+            liveK = true
             fx = Double(k.columns.0.x)
             fy = Double(k.columns.1.y)
             cx = Double(k.columns.2.x)
@@ -99,7 +102,7 @@ struct ReadoutTrace {
         }
         let skew = (bottom.x-top.x)*Double(h)/Double(2*distance)
         edges.append(Point(t: sample.pts,x: mid.x,skew: skew,fx: fx,fy: fy,cx: cx,cy: cy,
-                           height: Double(h),track: track,sign: mid.sign))
+                           height: Double(h),track: track,sign: mid.sign,liveK: liveK))
     }
     #endif
 
@@ -124,34 +127,62 @@ struct ReadoutTrace {
         return valid(readout: readout,offset: offset)
     }
 
-    // Fixed sensor axes. Project -omega x ray and correct for the motion
-    // of a slanted line measured at a fixed row, independent of UI rotation.
-    private func flow(_ p: Point, _ rate: SIMD3<Double>) -> Double {
-        let omega = LongMath.cameraFromDevice * rate
-        let u = p.u, v = p.v
-        let dx = omega.x*u*v - omega.y*(1+u*u) + omega.z*v
-        let dy = omega.x*(1+v*v) - omega.y*u*v - omega.z*u
-        return p.fx*dx - p.skew/p.height*p.fy*dy
-    }
-
-    // Integrate piecewise-linear rates over the optical difference interval.
-    private func average(from start: Double, to end: Double, index: inout Int) -> SIMD3<Double>? {
+    // Integrate the passive rotation of the sensor ray, in chronological
+    // order. Each clipped linear rate segment contributes its exact mean.
+    // Keeping both half intervals also handles nonuniform video timestamps.
+    private func rotation(from start: Double, to end: Double, index: inout Int) -> simd_quatd? {
         while index+1 < rates.count && rates[index+1].timestampHostSec <= start { index += 1 }
-        var j = index, time = start
-        var sum = SIMD3<Double>.zero
+        var time = start
+        var total = simd_quatd(real: 1, imag: .zero)
         while time < end {
-            guard j+1 < rates.count else { return nil }
-            let r = rates[j], next = rates[j+1]
+            guard index+1 < rates.count else { return nil }
+            let r = rates[index], next = rates[index+1]
             let span = next.timestampHostSec-r.timestampHostSec
             guard span > 0, span <= 0.035, time >= r.timestampHostSec else { return nil }
             let until = min(end,next.timestampHostSec)
             let f = (0.5*(time+until)-r.timestampHostSec)/span
-            let mid = SIMD3(r.rx + (next.rx-r.rx)*f,r.ry + (next.ry-r.ry)*f,r.rz + (next.rz-r.rz)*f)
-            sum += mid*(until-time)
+            let rate = SIMD3(r.rx + (next.rx-r.rx)*f,r.ry + (next.ry-r.ry)*f,r.rz + (next.rz-r.rz)*f)
+            let omega = LongMath.cameraFromDevice * rate
+            let speed = simd_length(omega)
+            guard speed.isFinite else { return nil }
+            if speed > 0 {
+                let step = simd_quatd(angle: -speed*(until-time),axis: omega/speed)
+                total = step * total
+            }
             time = until
-            j += 1
+            if time == next.timestampHostSec { index += 1 }
         }
-        return sum/(end-start)
+        return total
+    }
+
+    // A measured line is a plane through the optical center. Rotate its
+    // normal and intersect the endpoint's own center row. The observation
+    // is a secant across a..b, not an instantaneous derivative at p.
+    private func projectedX(_ normal: SIMD3<Double>, at point: Point) -> Double? {
+        guard abs(normal.x) > 1e-9 else { return nil }
+        let x = point.cx-point.fx*(normal.y*point.v+normal.z)/normal.x
+        return x.isFinite ? x : nil
+    }
+
+    // Post-capture only. Explicit little-endian doubles, independent of
+    // Swift/C padding. Never publish a partial sweep as replayable data.
+    private func replay(shutter: Double, costs: [(Double,Double)]) -> String? {
+        guard edges.count <= 256, rates.count <= 1024, costs.count <= 201 else { return nil }
+        var data = Data(capacity: 8*(5+11*edges.count+7*rates.count+2*costs.count))
+        func put(_ x: Double) {
+            withUnsafeBytes(of: x.bitPattern.littleEndian) { data.append(contentsOf: $0) }
+        }
+        put(1); put(shutter); put(Double(edges.count)); put(Double(rates.count)); put(Double(costs.count))
+        for p in edges {
+            put(p.t); put(p.x); put(p.skew); put(p.fx); put(p.fy); put(p.cx); put(p.cy)
+            put(p.height); put(Double(p.track)); put(Double(p.sign)); put(p.liveK ? 1 : 0)
+        }
+        for r in rates {
+            put(r.timestampHostSec); put(r.rx); put(r.ry); put(r.rz)
+            put(Double(r.gx)); put(Double(r.gy)); put(Double(r.gz))
+        }
+        for (shift,error) in costs { put(shift); put(error) }
+        return data.base64EncodedString()
     }
 
     // A plumb edge follows the projection of gravity. Remove its changing
@@ -186,7 +217,7 @@ struct ReadoutTrace {
             failures[name] = 0
         }
         guard shutter.isFinite, shutter > 0 else { return result }
-        var pairs = [(Point,Double,Double,Double)]()
+        var pairs = [(Point,Double,Point,Point)]()
         let bound = Double(Self.searchMS)/1000
         var power = 0.0
         let start = rates.first?.timestampHostSec ?? .infinity
@@ -202,7 +233,7 @@ struct ReadoutTrace {
             guard abs(p.skew) < 180 else { failures["skewFail",default: 0] += 1; continue }
             guard a.t-bound >= start, b.t+bound+shutter <= end else { failures["gyroFail",default: 0] += 1; continue }
             guard abs(a.x+v*(p.t-a.t)-p.x) < 20 else { failures["linearFail",default: 0] += 1; continue }
-            pairs.append((p,v,a.t,b.t))
+            pairs.append((p,v,a,b))
             power += v*v
         }
         for (key,count) in failures { result[key] = String(count) }
@@ -224,16 +255,32 @@ struct ReadoutTrace {
             var index = 0
             var error = 0.0
             for (p,v,a,b) in pairs {
-                guard let rate = average(from: a+center,to: b+center,index: &index) else {
+                // Adjacent central differences overlap. Carry only the start
+                // cursor forward across pairs, never the previous end cursor.
+                while index+1 < rates.count && rates[index+1].timestampHostSec <= a.t+center { index += 1 }
+                var cursor = index
+                let slope = p.skew/p.height*p.fy/p.fx
+                let normal = SIMD3<Double>(1,-slope,slope*p.v-p.u)
+                guard let left = rotation(from: a.t+center,to: p.t+center,index: &cursor),
+                      let right = rotation(from: p.t+center,to: b.t+center,index: &cursor),
+                      let xa = projectedX(left.inverse.act(normal),at: a),
+                      let xb = projectedX(right.act(normal),at: b) else {
                     gaps += 1
                     error = .infinity
                     break
                 }
-                let diff = v-flow(p,rate)
+                let diff = v-(xb-xa)/(b.t-a.t)
                 error += diff*diff
             }
             costs.append((shift,error))
             if error < best { best = error; delta = shift }
+        }
+        if !save {
+            if let payload = replay(shutter: shutter,costs: costs) {
+                result["sweepF64LE"] = payload
+            } else {
+                result["sweepReplay"] = "over capacity"
+            }
         }
         result["gyroGapOffsets"] = String(gaps)
         guard best.isFinite else { result["reason"] = "no continuous gyro interval"; return result }

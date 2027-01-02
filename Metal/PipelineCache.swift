@@ -25,20 +25,39 @@ final class PipelineCache: @unchecked Sendable {
         exportQueue = queue
         device = gpu
         var states = [String: MTLComputePipelineState]()
+        func makeState(_ name: String, video: Bool? = nil) throws -> MTLComputePipelineState {
+            let function: MTLFunction
+            if var fast = video {
+                let constants = MTLFunctionConstantValues()
+                constants.setConstantValue(&fast,type: .bool,index: 0)
+                function = try library.makeFunction(name: name,constantValues: constants)
+            } else if let plain = library.makeFunction(name: name) {
+                function = plain
+            } else {
+                LogStore.shared.error("Missing Metal function \(name)")
+                throw CameraFailure("A camera shader is unavailable.")
+            }
+            return try gpu.makeComputePipelineState(function: function)
+        }
         for name in ["liveHistogram", "prepareBayer", "demosaicBayer", "resolveBayer", "developBayer", "highlightRamp", "long_master",
                      "linearize_raw_bayer", "gyro_luma",
                      "video_trails_batch", "video_smooth_batch", "gyro_down", "iclk_terms", "iclk", "iclk_quality",
                      "longexp_bulb_accumulate_ds", "resolve_snapshot", "dark_copy", "dark_median", "dark_cells"] {
-            guard let function = library.makeFunction(name: name) else {
-                LogStore.shared.error("Missing Metal function \(name)")
-                throw CameraFailure("A camera shader is unavailable.")
-            }
-            let state = try gpu.makeComputePipelineState(function: function)
+            let video = name == "video_trails_batch" || name == "video_smooth_batch"
+            let state = try makeState(name,video: video ? false : nil)
             guard state.maxTotalThreadsPerThreadgroup >= 256, state.staticThreadgroupMemoryLength <= 32768,
                   !name.hasPrefix("iclk") || state.threadExecutionWidth == 32 else {
                 throw CameraFailure("Unsupported Metal thread group size.")
             }
             states[name] = state
+            // The generic path remains valid for every input. Never compile
+            // on a camera callback or select a variant with a smaller TG limit.
+            if video, gpu.supportsFamily(.apple8), let fast = try? makeState(name,video: true),
+               fast.threadExecutionWidth == 32, fast.threadExecutionWidth == state.threadExecutionWidth,
+               fast.maxTotalThreadsPerThreadgroup >= state.maxTotalThreadsPerThreadgroup,
+               fast.staticThreadgroupMemoryLength <= state.staticThreadgroupMemoryLength {
+                states[name+"_420f"] = fast
+            }
         }
         compute = states
         func render(_ name: String) throws -> MTLRenderPipelineState {

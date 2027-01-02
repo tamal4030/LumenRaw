@@ -122,6 +122,7 @@ API void develop(float *src,float *dest,int width,int height,uint red,float iso,
             float shadow=mode==0?0.f:(1.f-iso)*shadowMatch(t,i,red,noise,limit);
             float match=red==3 && limit<.0075f && t[i]<c.limits.x*c.gains[ch] ? (profile ? profile[18] : 0.f) : 0.f;
             green[i]=ch==1u?measuredGreen(t,i,max(shadow,c.optics.noise.w),noise,limit,match):(mode==0?legacyGreenAt(t,i,iso,v):(red==3?wideGreen(t,i,iso,v,shadow,limit,noise,match):greenAt(t,i,iso,v)));
+            if(mode>0) green[i]=phaseGreen(t,i,ch,green[i],c,noise,widePhaseWeight(red,limit));
         }
         for(int py=0;py<16;py++)for(int px=0;px<16;px++){
             int i=(py+5)*26+px+5;

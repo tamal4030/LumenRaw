@@ -16,7 +16,8 @@ enum ProbeChecks {
         let dict = try JSONSerialization.jsonObject(with: value) as? [String: Any]
         precondition(dict?["fourCC"] as? String == "rggb")
         checkMotion()
-        checkReadout()
+        checkReadout(shift: 0)
+        checkReadout(shift: 24)
         checkDarkMask()
         checkContainers()
         try CameraChecks.run()
@@ -38,28 +39,40 @@ enum ProbeChecks {
         let bad = PhotonTransfer(a,b,phase: 0,dark: true)
         precondition(bad.n == 2593 && bad.darkFailures == ["n"])
         precondition(bad.minimum < 0 && bad.maximum > 0 && bad.mad == 0 && bad.median == 0)
-        precondition(bad.cutoff == 1.0/14268 && bad.rejectedLow+bad.rejectedHigh == 1503)
+        precondition(bad.cutoff == 2.0/3567.0 && bad.rejectedLow+bad.rejectedHigh == 1503)
+        for i in 2593..<4096 {
+            let site = i/64*256 + 2*(i%64)
+            let mean = (i % 2 == 0 ? -1.0 : 1.0)/3567.0
+            a[site] = mean+0.0002
+            b[site] = mean-0.0002
+        }
+        let dark = PhotonTransfer(a,b,phase: 0,dark: true)
+        precondition(dark.mad == 0 && dark.n == 4096 && dark.darkFailures.isEmpty)
+        precondition(dark.variance > 0 && dark.variance.isFinite)
         a[0] = .nan
         let invalid = PhotonTransfer(a,b,phase: 0,dark: true)
         precondition(invalid.invalid == 1 && invalid.darkFailures.contains("nonfinite"))
     }
 
-    private static func checkReadout() {
+    private static func checkReadout(shift: Double) {
         // A plumb chart under yaw. Rotate the phone through 180 degrees
         // and reverse the sensor motion without changing the sensor axes.
         for lens in RearLens.allCases {
             let focal = lens == .wide ? 2980.0 : 1485.0
             for sign in [-1.0,1.0] {
                 let delay = sign*0.072
+                func principal(_ time: Double) -> Double {
+                    2016 + shift*sin(8*time)
+                }
                 func x(_ time: Double) -> Double {
-                    2016 + focal*tan(sign*0.12*sin(5*time))
+                    principal(time) + focal*tan(sign*0.12*sin(5*time))
                 }
                 var points = [ReadoutTrace.Point]()
                 for i in 0..<210 {
                     let t = Double(i)/30
                     let speed = (x(t+1.0/30)-x(t-1.0/30))*15
                     points.append(.init(t: t,x: x(t),skew: 2+speed*0.012,fx: focal,fy: focal,
-                                        cx: 2016,cy: 1512,height: 3024,track: 0,sign: 1))
+                                        cx: principal(t),cy: 1512,height: 3024,track: 0,sign: 1,liveK: true))
                 }
                 func sweep(_ offset: Double, flip: Bool = false, gap: Bool = false) -> [String:String] {
                     var samples = [LrawGyroSample]()
@@ -81,6 +94,8 @@ enum ProbeChecks {
                 }
                 var row = sweep(delay)
                 precondition(ReadoutTrace.accepted(row))
+                let bytes = Data(base64Encoded: row["sweepF64LE"] ?? "")
+                precondition(bytes?.count == 8*(5+210*11+761*7+201*2))
                 precondition(abs(Double(row["ptsOffset_s"]!)! - delay) < 0.0011)
                 precondition(abs(Double(row["T_ro_s"]!)! - 0.012) < 1e-7)
                 precondition(Double(row["gyroResidualPxPer30HzFrame"]!)! < 0.1)

@@ -75,7 +75,7 @@ function Invoke-LumenLaunch {
     $null = Invoke-MobileCommand -Arguments @('developer','core-device','launch-application',
         '--kill-existing',$BundleId,'--','--usb-remote',$script:sessionID)
     $ready = Wait-LumenResult "$script:mailbox/ready.json" (Join-Path $script:sessionDir 'ready.json')
-    if ($ready.id -cne $script:sessionID -or [int]$ready.build -ne 18) { throw 'Wrong session or build.' }
+    if ($ready.id -cne $script:sessionID -or [int]$ready.build -ne 19) { throw 'Wrong session or build.' }
 }
 
 function Receive-LumenStep {

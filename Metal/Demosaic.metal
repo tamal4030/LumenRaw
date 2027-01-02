@@ -189,6 +189,52 @@ inline float measuredGreen(threadgroup const float* t,int i,float strength,float
     float unresolved=smoothstep(0.02f*span,0.04f*span+1e-7f,level);
     return mix(g,pooled,max(strength*(1.0f-edge),match*0.25f*change*unresolved));
 }
+// limits.z is 2.5 * BayerCalibration.readNoise(ISO). Within this range
+// the square law is invertible. Keep both adjoining calibrations intact.
+inline float widePhaseWeight(uint red,float floorSigma) {
+    if (red!=3u) return 0.0f;
+    float relative=floorSigma/0.001875f;
+    float sensitivity=100.0f*relative*relative;
+    return smoothstep(126.0f,140.0f,sensitivity)*(1.0f-smoothstep(175.0f,199.0f,sensitivity));
+}
+
+// On the green lattice the axial mean has response (cos x + cos y)/2.
+// Half center + half diagonal mean gives (1 + cos x cos y)/2. They
+// agree along either axis and both cancel an alternating phase. Keep
+// the existing directional solution on coherent steps and highlights.
+inline float phaseGreen(threadgroup const float* t,int i,uint ch,float g,
+                        constant Calibration& c,float2 noise,float strength) {
+    float x=t[i];
+    if (strength<=0.0f || x>=c.limits.x*c.gains[ch]) return g;
+    float level=lowPass(t,i);
+    if (level>=0.65f) return g;
+    float a=t[i-1],b=t[i+1],d=t[i-26],e=t[i+26];
+    float a1=t[i-25],b1=t[i+25],d1=t[i-27],e1=t[i+27];
+    float mean=0.25f*(a+b+d+e);
+    float dg=0.25f*(a1+b1+d1+e1);
+    float s=sqrt(max(1e-12f,noise.y+noise.x*max(0.0f,level)));
+    float lap=ch==1u ? abs(x-dg) : 0.5f*abs(a+b-d-e);
+    float slope=ch==1u ? max(abs(a1-b1),abs(d1-e1)) : max(abs(a-b),abs(d-e));
+    float w=1.0f-smoothstep(1.0f,2.0f,slope/(10.0f*(s+lap)));
+    // Retain an extra 3.5% of the measured site near the noise floor.
+    float diagonal=0.5f-0.035f*(1.0f-smoothstep(10.0f*s,19.0f*s,level));
+    float target=ch==1u ? mix(x,dg,diagonal) : mean;
+    // A resolved two-level step has no third level anywhere in the 3x3
+    // support, even when only a diagonal neighbor crosses the boundary.
+    float lo=min(min(a,b),min(d,e)),hi=max(max(a,b),max(d,e));
+    lo=min(lo,min(min(a1,b1),min(d1,e1)));
+    hi=max(hi,max(max(a1,b1),max(d1,e1)));
+    float range=hi-lo;
+    float third=max(min(a-lo,hi-a),min(b-lo,hi-b));
+    third=max(third,max(min(d-lo,hi-d),min(e-lo,hi-e)));
+    third=max(third,max(min(a1-lo,hi-a1),min(b1-lo,hi-b1)));
+    third=max(third,max(min(d1-lo,hi-d1),min(e1-lo,hi-e1)));
+    third=max(third,min(abs(x-lo),abs(x-hi)));
+    float edge=smoothstep(2.0f*s,4.0f*s,range)*(1.0f-smoothstep(0.01f*range,0.04f*range+1.e-7f,third));
+    float protect=max(edge,smoothstep(0.45f,0.65f,level));
+    return mix(g,target,strength*w*(1.0f-protect));
+}
+
 inline float2 differencePair(threadgroup const float* t,threadgroup const float* green,
                              int i,int d,float eps) {
     float l=green[i-d],r=green[i+d],g=green[i];
@@ -316,15 +362,18 @@ kernel void demosaicBayer(texture2d<float,access::read> hi [[texture(0)]],
     // 0.0075 = 2.5 * readNoise(1600). The higher-ISO variance ramp and
     // multi-frame reconstruction keep their original edge response.
     float match=frames==0.0f && c.geometry.z==3u && c.limits.z<0.0075f ? c.optics.noise.w : 0.0f;
+    float phase=frames==0.0f && hi.get_width()==4032u && hi.get_height()==3024u
+        ? widePhaseWeight(c.geometry.z,c.limits.z) : 0.0f;
     for (uint j=id;j<324u;j+=stepCount) {
         int2 q=int2(j%18u,j/18u)+4;
         int i=q.y*26+q.x;
         uint channel=bayer::channel(origin+q,c.geometry.z);
         float shadow=(1.0f-c.optics.noise.z)*shadowMatch(t,i,c.geometry.z,noise,c.limits.z);
         float localMatch=t[i]<c.limits.x*c.gains[channel] ? match : 0.0f;
-        green[i]=channel==1u ? measuredGreen(t,i,max(shadow,c.optics.noise.w),noise,c.limits.z,localMatch) :
+        float estimate=channel==1u ? measuredGreen(t,i,max(shadow,c.optics.noise.w),noise,c.limits.z,localMatch) :
             (c.geometry.z==3u ? wideGreen(t,i,c.optics.noise.z,greenVariance(t,i,c.gains[channel],noise),shadow,c.limits.z,noise,localMatch) :
              greenAt(t,i,c.optics.noise.z,greenVariance(t,i,c.gains[channel],noise)));
+        green[i]=phaseGreen(t,i,channel,estimate,c,noise,phase);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     int i=(int(tid.y)+5)*26+int(tid.x)+5;

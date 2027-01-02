@@ -100,20 +100,26 @@ def gathers(shaders):
     a,b,c = (shaders[i] for i in (16,17,18))
     new = part(c,'inline float3 videoCode','inline float3 opticalSkirt')
     ref = part(a,'inline float3 videoCode','inline float3 opticalSkirt')
-    assert new.replace('batchPixel','videoPixel').replace('bool aligned, float2 centered','bool aligned').replace(
+    assert 'if (lrVideoFast || (!p.is10Bit && p.isFullRange))' in new
+    generic = new.replace('lrVideoFast || (!p.is10Bit && p.isFullRange)','!p.is10Bit && p.isFullRange')
+    assert generic.replace('batchPixel','videoPixel').replace('bool aligned, float2 centered','bool aligned').replace(
         'warpCentered(centered,','warpPoint((q+0.5f)/dim,') == ref
     assert part(c,'inline float2 warpCentered','inline float3 videoCode') == part(
         b,'inline float2 warpCentered','inline float3 videoCode')
     assert 'batchCenter(at,yPlane,uint(aligned))' in c
-    assert 'if (p.exposureScale==1.0f) return rgb;' in c and 'p.exposureScale = 1' in read('Processing/LongExpBlender.swift')
+    assert 'if (lrVideoFast || p.exposureScale==1.0f) return rgb;' in c and 'p.exposureScale = 1' in read('Processing/LongExpBlender.swift')
     assert 'MTLSize(width: 8,height: 8' not in read('Processing/LongExpBlender.swift')
     assert 'MTLSize(width: 16,height: 16' in read('Processing/LongExpBlender.swift')
-    assert read('Metal/PipelineCache.swift') == read('Metal/PipelineCache.swift',16)
+    cache = read('Metal/PipelineCache.swift')
+    for boundary in ('state.maxTotalThreadsPerThreadgroup >= 256','state.staticThreadgroupMemoryLength <= 32768',
+                     'state.threadExecutionWidth == 32','fast.maxTotalThreadsPerThreadgroup >= state.maxTotalThreadsPerThreadgroup',
+                     'fast.staticThreadgroupMemoryLength <= state.staticThreadgroupMemoryLength'):
+        assert boundary in cache
     print('Aligned coherent 6-frame source, scalar coordinate divisions / unit RGB multiplies / float2 shuffles')
     for version,shader in shaders.items():
         path = part(shader,'inline float3 videoCode','inline float median9')
         hoist = path.count('centered=batchCenter(gid,luma[0],batch.y)')
-        skip = 'if (p.exposureScale==1.0f) return rgb;' in shader
+        skip = 'p.exposureScale==1.0f) return rgb;' in shader
         counts = (2 if hoist==2 else 12,0 if skip else 18,6*path.count('simd_shuffle('))
         print('B%d'%version,counts)
         assert counts == {16:(12,18,0),17:(2,0,48),18:(2,0,0)}[version]
@@ -408,7 +414,7 @@ def recovery():
 def dark():
     transfer = read('Diagnostics/PhotonTransfer.swift')
     lab = read('Diagnostics/DeviceProbeRunner.swift')
-    assert 'max(1.0/14268,3*spread)' in transfer and 'n <= 3500' in transfer
+    assert 'max(2.0/3567.0,3*spread)' in transfer and 'n <= 3500' in transfer
     assert 'retries < 2' in lab and 'abs(left-right) <= max(0.000001,t*0.03)' in lab
     for token in ('median','MAD','cutoff','min','max','low','high','invalid','rejected'):
         assert '"'+token+'"' in lab
@@ -419,7 +425,7 @@ def dark():
         a,b = signal+noise,signal-noise
         mean = (a+b)/2
         mid = np.sort(mean)[2048]
-        limit = max(1/14268,3*np.sort(abs(mean-mid))[2048])
+        limit = max(2/3567,3*np.sort(abs(mean-mid))[2048])
         mask = abs(mean-mid)<=limit
         assert mask.sum()==retained and (mask.sum()>3500)==(retained>3500)
         assert np.var((a-b)[mask])>0

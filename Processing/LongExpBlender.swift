@@ -253,12 +253,58 @@ private struct Submission: @unchecked Sendable {
     }
 }
 
+#if LR_GPU_DIAGNOSTICS
+// Opt-in profiling build only. One six-timestamp buffer per in-flight
+// video slot, reused only after the completion handler returns the slot.
+private struct VideoStageTimes: @unchecked Sendable {
+    let buffer: MTLCounterSampleBuffer
+
+    init?(_ device: MTLDevice) {
+        guard device.supportsCounterSampling(.atStageBoundary),
+              let set = device.counterSets?.first(where: { $0.name == MTLCommonCounterSet.timestamp.rawValue })
+        else { return nil }
+        let descriptor = MTLCounterSampleBufferDescriptor()
+        descriptor.counterSet = set
+        descriptor.storageMode = .shared
+        descriptor.sampleCount = 6
+        guard let samples = try? device.makeCounterSampleBuffer(descriptor: descriptor) else { return nil }
+        buffer = samples
+    }
+
+    func encoder(_ command: MTLCommandBuffer, _ start: Int) -> MTLComputeCommandEncoder? {
+        let pass = MTLComputePassDescriptor()
+        pass.sampleBufferAttachments[0].sampleBuffer = buffer
+        pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = start
+        pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = start+1
+        return command.makeComputeCommandEncoder(descriptor: pass)
+    }
+
+    func report(_ command: MTLCommandBuffer, checkpoint: Bool, first: Int, accepted: Int, total: Int) {
+        let n = checkpoint ? 6 : 4
+        guard let data = try? buffer.resolveCounterRange(0..<n), data.count == n*8 else { return }
+        let ticks = data.withUnsafeBytes { bytes in
+            (0..<n).map { bytes.loadUnaligned(fromByteOffset: $0*8,as: UInt64.self) }
+        }
+        var intervals = [UInt64]()
+        for i in stride(from: 0,to: n,by: 2) {
+            guard ticks[i+1] >= ticks[i], ticks[i+1] != UInt64.max else { return }
+            intervals.append(ticks[i+1]-ticks[i])
+        }
+        let ms = (command.gpuEndTime-command.gpuStartTime)*1000
+        LogStore.shared.notice("GPU first=\(first) accepted=\(accepted)/\(total) totalMS=\(ms) registration/blend/snapshot ticks=\(intervals)")
+    }
+}
+#endif
+
 // Each in-flight command owns distinct CPU-written registration data. The
 // full-resolution state and pyramids are GPU-only, tracked on one Metal queue.
 struct RegistrationSlot: @unchecked Sendable {
     let rows: MTLBuffer
     let warp: MTLBuffer
     let terms: MTLBuffer?
+#if LR_GPU_DIAGNOSTICS
+    fileprivate var timings: VideoStageTimes?
+#endif
     static let warpBytes = 112
     static let rowBytes = 3024*9*4
 }
@@ -299,6 +345,9 @@ final class MetalComputeEngine: @unchecked Sendable {
     private let psos: [String: MTLComputePipelineState]
     private let preview: MTLRenderPipelineState
     private var building: RegistrationSlot?
+#if LR_GPU_DIAGNOSTICS
+    private var activeTimes: VideoStageTimes?
+#endif
     private var batch = [Observation]()
     private var firstPTS: Double?
     private var warnedColor = false
@@ -427,7 +476,17 @@ final class MetalComputeEngine: @unchecked Sendable {
                 warp: buffer(RegistrationSlot.warpBytes*LongSettings.batchSize),
                 terms: opt.tripod ? nil : buffer(LongSettings.registrationTermsBytes))
         }
+#if LR_GPU_DIAGNOSTICS
+        available = OSAllocatedUnfairLock(initialState: slots.map { original in
+            var slot = original
+            if opt.trace && !opt.stress30 && !opt.tripod && !opt.calibration {
+                slot.timings = VideoStageTimes(device)
+            }
+            return slot
+        })
+#else
         available = OSAllocatedUnfairLock(initialState: slots)
+#endif
         var levels = [[MTLTexture]]()
         if !opt.raw && !opt.tripod && !opt.calibration {
             for _ in 0..<2 {
@@ -444,7 +503,13 @@ final class MetalComputeEngine: @unchecked Sendable {
     private func encode(_ command: MTLCommandBuffer, _ name: String, _ textures: [MTLTexture],
                         _ width: Int = 4032, _ height: Int = 3024, using shared: MTLComputeCommandEncoder? = nil,
                         _ bind: (MTLComputeCommandEncoder) -> Void) throws {
-        guard let pso = psos[name], let encoder = shared ?? command.makeComputeCommandEncoder() else {
+#if LR_GPU_DIAGNOSTICS
+        let timed = shared == nil ? activeTimes?.encoder(command,name == "resolve_snapshot" ? 4 : 2) : nil
+        let pass = shared ?? timed ?? command.makeComputeCommandEncoder()
+#else
+        let pass = shared ?? command.makeComputeCommandEncoder()
+#endif
+        guard let pso = psos[name], let encoder = pass else {
             throw CameraFailure("Cannot encode the exposure.")
         }
         encoder.setComputePipelineState(pso)
@@ -590,6 +655,15 @@ final class MetalComputeEngine: @unchecked Sendable {
             }
             return
         }
+        // Decide once per batch, including tails. Do not specialize mixed
+        // formats, variable exposure, Comet decay or Tukey rejection.
+        func videoPipeline(_ name: String, eligible: Bool) -> String {
+            guard eligible, run.code == StreamCode.full, !batch.isEmpty,
+                  batch.allSatisfy({ $0.color.is10Bit == 0 && $0.color.isFullRange == 1 &&
+                      $0.color.exposureScale == 1 && $0.color.cometDecay == 0 }) else { return name }
+            let fast = name+"_420f"
+            return psos[fast] == nil ? name : fast
+        }
         func bindVideo(_ e: MTLComputeCommandEncoder, _ slot: RegistrationSlot) {
             var mask: UInt32 = 0
             for index in 0..<LongSettings.batchSize {
@@ -613,7 +687,8 @@ final class MetalComputeEngine: @unchecked Sendable {
             p.kTrail = 5; p.sigmaFloor = 0.004; p.cGuard = 0.92
             p.decayGamma = opt.comet ? exp2(-1 / (Float(run.fps)*4)) : 1
             p.hdrCap = 8; p.frameIndex = i; p.warmupFrames = 0; p.nBgCap = 1800
-            try encode(cmd,"video_trails_batch",states) { e in
+            let kernel = videoPipeline("video_trails_batch",eligible: !opt.comet && p.decayGamma == 1)
+            try encode(cmd,kernel,states) { e in
                 setUniform(p,e,0)
                 bindVideo(e,slot)
             }
@@ -624,7 +699,8 @@ final class MetalComputeEngine: @unchecked Sendable {
             p.readNoiseB = 0.004*0.004; p.tukeyC = 4.685; p.estimator = opt.tukey ? 1 : 0
             p.frameIndex = i; p.warmupFrames = UInt32(max(1,run.fps*2/5)); p.rejectRunLimit = 60
             guard let slot else { throw CameraFailure("Missing Smooth input.") }
-            try encode(cmd,"video_smooth_batch",states) { e in
+            let kernel = videoPipeline("video_smooth_batch",eligible: p.estimator == 0)
+            try encode(cmd,kernel,states) { e in
                 setUniform(p,e,0)
                 bindVideo(e,slot)
             }
@@ -782,6 +858,11 @@ final class MetalComputeEngine: @unchecked Sendable {
             }
         }
         guard let cmd = queue.makeCommandBuffer() else { throw CameraFailure("Cannot schedule capture.") }
+#if LR_GPU_DIAGNOSTICS
+        activeTimes = slot.timings
+        defer { activeTimes = nil }
+        let first = count
+#endif
         if !pyr.isEmpty {
             // Sole consumer on the serial worker. Cover the last shutter
             // without sleeping the camera delegate or extrapolating rotation.
@@ -800,7 +881,12 @@ final class MetalComputeEngine: @unchecked Sendable {
             gyro.append(samples)
             // Serial dispatches preserve dependencies on the scratch, warp
             // and pyramid buffers without ending 46 encoders per frame.
-            guard let encoder = cmd.makeComputeCommandEncoder() else { throw CameraFailure("Registration unavailable.") }
+#if LR_GPU_DIAGNOSTICS
+            let registrationPass = activeTimes?.encoder(cmd,0) ?? cmd.makeComputeCommandEncoder()
+#else
+            let registrationPass = cmd.makeComputeCommandEncoder()
+#endif
+            guard let encoder = registrationPass else { throw CameraFailure("Registration unavailable.") }
             defer { encoder.endEncoding() }
             for index in batch.indices {
                 let input = batch[index].input
@@ -871,6 +957,9 @@ final class MetalComputeEngine: @unchecked Sendable {
                     lastRMS = sample.rms
                 }
             }
+#if LR_GPU_DIAGNOSTICS
+            slot.timings?.report(command,checkpoint: checkpoint,first: first,accepted: accepted,total: observations.count)
+#endif
             // Checkpointed captures have a single GPU slot, released
             // only after this prefix (including rejection bits) is consumed.
             let prefix = control.acceptBatch(accepted,rms: lastRMS)

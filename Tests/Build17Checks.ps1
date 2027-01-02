@@ -140,7 +140,7 @@ function Invoke-SimulatedMobile {
                 'pull' {
                     $name = Split-Path $Arguments[3] -Leaf
                     if ($name -eq 'ready.json') {
-                        $bytes = $utf8.GetBytes((@{id=$script:sessionID;build='18'} | ConvertTo-Json))
+                        $bytes = $utf8.GetBytes((@{id=$script:sessionID;build='19'} | ConvertTo-Json))
                     } else { $bytes = $script:payloads[$name] }
                     [IO.File]::WriteAllBytes($Arguments[4],$bytes)
                 }

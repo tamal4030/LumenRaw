@@ -35,9 +35,9 @@ struct PhotonTransfer {
         let middle = dark && !values.isEmpty ? values.sorted()[values.count/2] : 0
         let spread = dark && !values.isEmpty ? values.map { abs($0-middle) }.sorted()[values.count/2] : 0
         // Use the pair mean only. Truncating differences would bias the
-        // temporal noise estimate. Preserve the measured mask until a capped
-        // distribution can distinguish hot sites from quantization.
-        let limit = dark ? max(1.0/14268,3*spread) : Double.infinity
+        // temporal noise estimate. A quantized median can have zero MAD.
+        // Keep two sensor DN (eight quarter-DN steps) on the 4095-528 range.
+        let limit = dark ? max(2.0/3567.0,3*spread) : Double.infinity
         median = middle
         mad = spread
         cutoff = limit

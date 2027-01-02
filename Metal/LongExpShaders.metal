@@ -47,8 +47,14 @@ inline float3 codeAt(FRead t, float2 xy, uint ten) {
     return mix(mix(unpack(t,p,ten),unpack(t,p+int2(1,0),ten),f.x),
                mix(unpack(t,p+int2(0,1),ten),unpack(t,p+1,ten),f.x),f.y);
 }
+// Specialized only for a verified 420f/unit batch and Permanent or Huber.
+// Matrix, transfer, gamut, chroma siting and row seeds still vary per frame.
+constant bool lrVideoFast [[function_constant(0)]];
 inline float3 videoP3(float y, float2 c, constant LRLinearizeParams& p) {
-    if (p.is10Bit) {
+    if (lrVideoFast) {
+        y = y/255.0f;
+        c = (c-128.0f)/255.0f;
+    } else if (p.is10Bit) {
         y = p.isFullRange ? y/1023.0f : (y-64.0f)/876.0f;
         c = (c-512.0f)/(p.isFullRange ? 1023.0f : 896.0f);
     } else {
@@ -76,7 +82,7 @@ inline float3 videoP3(float y, float2 c, constant LRLinearizeParams& p) {
                        float3(0.177538f,0.966806f,0.072397f),
                        float3(0,0,0.910520f))*rgb;
     }
-    if (p.exposureScale==1.0f) return rgb;
+    if (lrVideoFast || p.exposureScale==1.0f) return rgb;
     return rgb*p.exposureScale;
 }
 // All warps are inverse gathers in unrotated sensor coordinates. The solver
@@ -131,7 +137,7 @@ inline float4 batchPixel(FRead y, FRead uv, uint2 g, constant LRLinearizeParams&
     }
     // Interior 420f gathers have already passed the warp bounds check.
     // Luma is scalar. Avoid a second clamp and unused chroma lanes.
-    if (!p.is10Bit && p.isFullRange) {
+    if (lrVideoFast || (!p.is10Bit && p.isFullRange)) {
         uint2 lo=uint2(q);
         float l=y.read(lo).r;
         if (aligned) {
@@ -184,7 +190,8 @@ inline void trailObservation(float4 input, FRead y, FRead uv, uint2 gid,
     float dy=dot(input.rgb-bg,p3Y);
     float cap=max(1.0f,float(p.nBgCap));
     bool seeded=stats.x>0.0f;
-    float decay=color!=nullptr && color->cometDecay>0.0f ? color->cometDecay : p.decayGamma;
+    float decay=lrVideoFast ? 1.0f :
+        (color!=nullptr && color->cometDecay>0.0f ? color->cometDecay : p.decayGamma);
     // A first-frame light is indistinguishable from a lamp until it
     // leaves. Promote the old level on a downward transition and restart
     // the background at the newly exposed value. Never mix the two modes.
@@ -273,14 +280,14 @@ inline void smoothObservation(float4 input, thread float4& mu, thread float4& s,
         if (mu.w>=float(p.warmupFrames)) {
             float sigma = sqrt(max(p.readNoiseB,s.y/max(s.x-s.w/max(s.x,1.0f),1.0f)));
             float u = abs(dy)/(sigma*p.motionScale);
-            if (p.estimator) {
+            if (!lrVideoFast && p.estimator) {
                 float f = saturate(1-u*u/(p.tukeyC*p.tukeyC));
                 w = f*f;
             } else w = min(1.0f,p.huberK/max(u,1e-6f));
         }
         // Tukey downweights every nonzero residual, including ordinary
         // sensor noise. Only a zero-weight sample is a Tukey rejection.
-        bool rejected = p.estimator != 0u ? w == 0.0f : w < 1.0f;
+        bool rejected = (!lrVideoFast && p.estimator != 0u) ? w == 0.0f : w < 1.0f;
         s.z = rejected ? s.z+1.0f : 0.0f;
         if (s.z>float(p.rejectRunLimit)) { mu=float4(0); s=float4(0); w=1; }
         s.x += w;
@@ -473,6 +480,15 @@ kernel void gyro_down(FRead src [[texture(0)]], FWrite dst [[texture(1)]], uint2
     dst.write(float4(sum*(1.0f/256.0f)),g);
 }
 
+// Both IC-LK callers prove finite coordinates in [1,level-2] first.
+// Keep floor/fract and the same ordered mixes as the clamped R32F helper.
+inline float interiorR32F(FRead t,float2 q) {
+    uint2 p=uint2(floor(q));
+    float2 f=fract(q);
+    return mix(mix(t.read(p).r,t.read(p+uint2(1,0)).r,f.x),
+               mix(t.read(p+uint2(0,1)).r,t.read(p+1u).r,f.x),f.y);
+}
+
 // Distribute 4096 samples over 16 independent threadgroups. Every SIMD
 // group produces one of 128 rows. No pixel thread owns a matrix solve.
 kernel void iclk_terms(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
@@ -489,7 +505,7 @@ kernel void iclk_terms(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
     float2 q=(warpPoint(uv,rows,state,dim)-0.5f)/stepPx;
     bool valid=all(isfinite(q)) && all(q>=1) && all(q<=level-2);
     uint2 at=clamp(uint2(xy),uint2(1),uint2(level)-2u);
-    float err=valid ? readBilinearR32F(cur,q)-ref.read(at).r : 0.0f;
+    float err=valid ? interiorR32F(cur,q)-ref.read(at).r : 0.0f;
     float w=valid ? min(1.0f,0.06f/max(abs(err),1e-6f)) : 0.0f;
     device float* line=terms+(k/32u)*46u;
     float loss=simd_sum(w*err*err), support=simd_sum(w);
@@ -624,7 +640,7 @@ kernel void iclk_quality(FRead ref [[texture(0)]], FRead cur [[texture(1)]],
         if (grad<0.015f) continue;
         float base=ref.read(at).r;
         total.x+=min(4.0f,abs(cur.read(at).r-base)/grad);
-        total.y+=min(4.0f,abs(readBilinearR32F(cur,q)-base)/grad);
+        total.y+=min(4.0f,abs(interiorR32F(cur,q)-base)/grad);
         total.z+=1;
     }
     float4 part=float4(simd_sum(total.x),simd_sum(total.y),simd_sum(total.z),simd_sum(total.w));
