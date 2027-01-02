@@ -191,11 +191,55 @@ inline float measuredGreen(threadgroup const float* t,int i,float strength,float
 }
 // limits.z is 2.5 * BayerCalibration.readNoise(ISO). Within this range
 // the square law is invertible. Keep both adjoining calibrations intact.
-inline float widePhaseWeight(uint red,float floorSigma) {
-    if (red!=3u) return 0.0f;
-    float relative=floorSigma/0.001875f;
+inline float widePhaseWeight(constant Calibration& c) {
+    // RawDeveloper marks Wide stills on the demosaic copy only. An
+    // odd/odd crop can put Ultra Wide red at the very same CFA site.
+    if ((c.geometry.w & 0x80000000u)==0u || c.geometry.z!=3u) return 0.0f;
+    float relative=c.limits.z/0.001875f;
     float sensitivity=100.0f*relative*relative;
     return smoothstep(126.0f,140.0f,sensitivity)*(1.0f-smoothstep(175.0f,199.0f,sensitivity));
+}
+
+// Central differences two pixels apart compare like CFA sites. In a
+// resolved stripe or soft edge, the local gradients share one direction
+// even at a crest. A 2x2 phase offset alone contributes no gradient.
+inline float resolvedDetail(threadgroup const float* t,int i,float variance) {
+    float xx=0.0f,xy=0.0f,yy=0.0f;
+    // Measure structure around the 3x3 correction. Each quadrant
+    // contributes eight gradient pairs. The outermost tap is four
+    // sites away, inside the green halo.
+    for (int y=-3;y<=3;y++) for (int x=-3;x<=3;x++) {
+        if (x==0 || y==0 || (abs(x)==1 && abs(y)==1)) continue;
+        int j=i+y*26+x;
+        float dx=t[j+1]-t[j-1],dy=t[j+26]-t[j-26];
+        xx+=dx*dx;
+        xy+=dx*dy;
+        yy+=dy*dy;
+    }
+    // Each of 32 two-site differences contributes two noise variances.
+    // Require 2-4 times that energy across the feature, allowing up to
+    // 1.5-2 times the expected noise along it.
+    float gap=sqrt((xx-yy)*(xx-yy)+4.0f*xy*xy);
+    float minor=max(0.0f,0.5f*(xx+yy-gap));
+    float major=xx+yy-minor;
+    float coherent=smoothstep(128.0f*variance,256.0f*variance,major)*
+                   (1.0f-smoothstep(96.0f*variance,128.0f*variance,minor));
+    if (coherent>=1.0f) return 1.0f;
+
+    // A steep, slightly slanted step can turn the sampled gradient at
+    // its crest. Check for two distinct, locally uniform sides beyond
+    // the transition, using only the existing halo.
+    float sigma=sqrt(variance);
+    for (int axis=0;axis<2;axis++) {
+        int offset=axis==0 ? 3 : 78,side=axis==0 ? 26 : 1;
+        float l=t[i-offset],r=t[i+offset];
+        float flatL=max(abs(l-t[i-offset+side]),abs(l-t[i-offset-side]));
+        float flatR=max(abs(r-t[i+offset+side]),abs(r-t[i+offset-side]));
+        float stepWeight=smoothstep(4.0f*sigma,8.0f*sigma,abs(r-l))*
+                         (1.0f-smoothstep(0.75f*sigma,1.5f*sigma,max(flatL,flatR)));
+        coherent=max(coherent,stepWeight);
+    }
+    return coherent;
 }
 
 // On the green lattice the axial mean has response (cos x + cos y)/2.
@@ -212,7 +256,10 @@ inline float phaseGreen(threadgroup const float* t,int i,uint ch,float g,
     float a1=t[i-25],b1=t[i+25],d1=t[i-27],e1=t[i+27];
     float mean=0.25f*(a+b+d+e);
     float dg=0.25f*(a1+b1+d1+e1);
-    float s=sqrt(max(1e-12f,noise.y+noise.x*max(0.0f,level)));
+    float variance=max(1e-12f,noise.y+noise.x*max(0.0f,level));
+    float detail=resolvedDetail(t,i,variance);
+    if (detail>=1.0f) return g;
+    float s=sqrt(variance);
     float lap=ch==1u ? abs(x-dg) : 0.5f*abs(a+b-d-e);
     float slope=ch==1u ? max(abs(a1-b1),abs(d1-e1)) : max(abs(a-b),abs(d-e));
     float w=1.0f-smoothstep(1.0f,2.0f,slope/(10.0f*(s+lap)));
@@ -231,8 +278,10 @@ inline float phaseGreen(threadgroup const float* t,int i,uint ch,float g,
     third=max(third,max(min(d1-lo,hi-d1),min(e1-lo,hi-e1)));
     third=max(third,min(abs(x-lo),abs(x-hi)));
     float edge=smoothstep(2.0f*s,4.0f*s,range)*(1.0f-smoothstep(0.01f*range,0.04f*range+1.e-7f,third));
-    float protect=max(edge,smoothstep(0.45f,0.65f,level));
-    return mix(g,target,strength*w*(1.0f-protect));
+    // Fade only over the last fifth of the signal range below the
+    // highlight guard. A broad fade leaves partially matched phases.
+    float protect=max(edge,smoothstep(0.52f,0.65f,level));
+    return mix(g,target,strength*w*(1.0f-detail)*(1.0f-protect));
 }
 
 inline float2 differencePair(threadgroup const float* t,threadgroup const float* green,
@@ -363,7 +412,7 @@ kernel void demosaicBayer(texture2d<float,access::read> hi [[texture(0)]],
     // multi-frame reconstruction keep their original edge response.
     float match=frames==0.0f && c.geometry.z==3u && c.limits.z<0.0075f ? c.optics.noise.w : 0.0f;
     float phase=frames==0.0f && hi.get_width()==4032u && hi.get_height()==3024u
-        ? widePhaseWeight(c.geometry.z,c.limits.z) : 0.0f;
+        ? widePhaseWeight(c) : 0.0f;
     for (uint j=id;j<324u;j+=stepCount) {
         int2 q=int2(j%18u,j/18u)+4;
         int i=q.y*26+q.x;

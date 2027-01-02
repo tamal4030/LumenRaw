@@ -156,10 +156,14 @@ struct RawDeveloper {
             pass.setComputePipelineState(pipeline)
             let planes = name == "prepareBayer" ? [raw,mosaic] : [mosaic,mosaic,camera]
             for (index,plane) in planes.enumerated() { pass.setTexture(plane,index: index) }
-            pass.setBytes(&constants,length: MemoryLayout<Calibration>.stride,index: 0)
             if name == "demosaicBayer" {
+                let plan = still.shot.plan
+                var demosaic = constants.forDemosaic(wideStill: plan.lens == .wide && !plan.high)
+                pass.setBytes(&demosaic,length: MemoryLayout<Calibration>.stride,index: 0)
                 var frames: Float = 0
                 pass.setBytes(&frames,length: 4,index: 1)
+            } else {
+                pass.setBytes(&constants,length: MemoryLayout<Calibration>.stride,index: 0)
             }
             pass.dispatchThreads(MTLSize(width: size.width,height: size.height,depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 16,height: 16,depth: 1))

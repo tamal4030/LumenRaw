@@ -88,6 +88,13 @@ def trace_paired(api, m, cfa, rgb, r, b, var, shot):
                 assert np.max(np.abs([display,master])) <= .11
                 if exif==160:
                     assert np.max(np.abs([green,linear])) <= .11
+                    for label,stage in [('display',2),('master',3)]:
+                        center1k = crop(stages[...,stage],500)
+                        tiles = np.array([[symmetric(center1k[y:y+200,x:x+200])
+                                           for x in range(0,1000,200)] for y in range(0,1000,200)])
+                        print('ISO 160',label,'25 tiles (%) min/max/center',
+                              tiles.min(),tiles.max(),tiles[2,2],flush=True)
+                        assert np.max(abs(tiles)) <= .11,(look,label,tiles)
                     tile = symmetric(crop(stages[...,2],100))
                     y = crop(stages[...,2],500)
                     a,b0,c,d = y[::2,::2],y[::2,1::2],y[1::2,::2],y[1::2,1::2]
@@ -100,6 +107,13 @@ def trace_paired(api, m, cfa, rgb, r, b, var, shot):
                     print('ISO 160 center 200 / signed luma bins (%)',tile,np.array(bins),flush=True)
                     assert abs(tile) <= .11
                     assert max(map(abs,bins)) <= .11
+
+
+def green_noise(tags):
+    # NoiseProfile may describe all sites together or give a pair per color.
+    noise = tags['51041']
+    assert len(noise) in (2,6)
+    return noise[2:4] if len(noise)==6 else noise
 
 
 def replay(api, tmp, path):
@@ -116,7 +130,7 @@ def replay(api, tmp, path):
     assert src.max() <= 4095
     gains = 1/np.array(t['50728'])
     r, _, b = gains/gains.min()
-    shot, var = t['51041'][2:4] or t['51041'][:2]
+    shot, var = green_noise(t)
     limit = 2.5*min(.012,.00075*math.sqrt(max(1,iso/100)))
     z = min(1,max(0,math.log2(iso/400)))
     z = z*z*(3-2*z)

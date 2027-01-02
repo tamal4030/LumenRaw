@@ -155,13 +155,22 @@ struct ReadoutTrace {
         return total
     }
 
-    // A measured line is a plane through the optical center. Rotate its
+    // A plumb line and the optical center define a plane. Rotate its
     // normal and intersect the endpoint's own center row. The observation
     // is a secant across a..b, not an instantaneous derivative at p.
     private func projectedX(_ normal: SIMD3<Double>, at point: Point) -> Double? {
         guard abs(normal.x) > 1e-9 else { return nil }
         let x = point.cx-point.fx*(normal.y*point.v+normal.z)/normal.x
         return x.isFinite ? x : nil
+    }
+
+    // Only the center ray and gravity are simultaneous. The top and bottom
+    // rows see different poses, so their skew belongs in the readout fit.
+    private func plumbNormal(_ p: Point, at time: Double, index: inout Int) -> SIMD3<Double>? {
+        guard let gravity = cameraGravity(at: time,index: &index) else { return nil }
+        // Plane normal = gravity × center ray. No division by the slope
+        // denominator or landscape acceptance test at speculative offsets.
+        return simd_cross(gravity,SIMD3<Double>(p.u,p.v,1))
     }
 
     // Post-capture only. Explicit little-endian doubles, independent of
@@ -185,9 +194,7 @@ struct ReadoutTrace {
         return data.base64EncodedString()
     }
 
-    // A plumb edge follows the projection of gravity. Remove its changing
-    // geometric slope. The remaining fixed chart tilt is an intercept.
-    private func verticalSkew(_ p: Point, at time: Double, index: inout Int) -> Double? {
+    private func cameraGravity(at time: Double, index: inout Int) -> SIMD3<Double>? {
         while index+1 < rates.count && rates[index+1].timestampHostSec <= time { index += 1 }
         guard index+1 < rates.count else { return nil }
         let a = rates[index], b = rates[index+1]
@@ -196,7 +203,13 @@ struct ReadoutTrace {
         let f = (time-a.timestampHostSec)/span
         let g = SIMD3<Double>(Double(a.gx),Double(a.gy),Double(a.gz))
         let next = SIMD3<Double>(Double(b.gx),Double(b.gy),Double(b.gz))
-        let gravity = LongMath.cameraFromDevice * (g+(next-g)*f)
+        return LongMath.cameraFromDevice * (g+(next-g)*f)
+    }
+
+    // A plumb edge follows the projection of gravity. Remove its changing
+    // geometric slope. The remaining fixed chart tilt is an intercept.
+    private func verticalSkew(_ p: Point, at time: Double, index: inout Int) -> Double? {
+        guard let gravity = cameraGravity(at: time,index: &index) else { return nil }
         let vertical = gravity.y-p.v*gravity.z
         guard abs(vertical) > 0.6 else { return nil }
         return p.height*(p.fx/p.fy)*(gravity.x-p.u*gravity.z)/vertical
@@ -259,9 +272,8 @@ struct ReadoutTrace {
                 // cursor forward across pairs, never the previous end cursor.
                 while index+1 < rates.count && rates[index+1].timestampHostSec <= a.t+center { index += 1 }
                 var cursor = index
-                let slope = p.skew/p.height*p.fy/p.fx
-                let normal = SIMD3<Double>(1,-slope,slope*p.v-p.u)
                 guard let left = rotation(from: a.t+center,to: p.t+center,index: &cursor),
+                      let normal = plumbNormal(p,at: p.t+center,index: &cursor),
                       let right = rotation(from: p.t+center,to: b.t+center,index: &cursor),
                       let xa = projectedX(left.inverse.act(normal),at: a),
                       let xb = projectedX(right.act(normal),at: b) else {

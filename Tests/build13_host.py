@@ -22,7 +22,7 @@ def section(s, start, end):
     return s[s.index(start):s.index(end,s.index(start))]
 
 
-def compile_shaders(tmp):
+def compile_shaders(tmp, *, shader=shader, harness=None):
     code = section(header,'struct OpticalParams','inline float supported')
     code += section(header,'inline float opposed','inline float2 relative')
     code += section(header,'constant float3x3 AGX_P3_IN','inline float3 encodeP3')+'}\n'
@@ -32,7 +32,9 @@ def compile_shaders(tmp):
     old = old.replace('max(1.0f-stationary,smoothstep(3.0f*sigma,5.0f*sigma,span))','1.0f-stationary')
     code += old.replace('greenAt','legacyGreenAt').replace('min(1.0f,1.5f*iso)','iso').replace(
         '7.0f*sigma,14.0f*sigma,max(0.5f*same,span)','3.0f*sigma,6.0f*sigma,max(same,span)')
-    cpp = Path('Tests/optics_host.cpp').read_text().replace('// INSERT',code)
+    if harness is None:
+        harness = Path('Tests/optics_host.cpp').read_text()
+    cpp = harness.replace('// INSERT',code)
     rgb = section(shader,'    float G=green[i];','    out=cleanChroma(')
     rgb = rgb.replace('float flat=', 'float flat=mode==0 ? 0.0f : ')
     cpp = cpp.replace('// RGB',re.sub('    float eps=.*','',rgb))

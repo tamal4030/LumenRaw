@@ -91,11 +91,12 @@ API void optics(float *params,float *out,float r,float alpha){
 }
 // A non-null profile selects the shader's tile phase, real transform and
 // continuous noise weight. Keep the historical mode oracle reproducible.
-API void develop(float *src,float *dest,int width,int height,uint red,float iso,float variance,
-                 float shot,float r,float b,float limit,int mode,const float *profile){
+API void developForLens(float *src,float *dest,int width,int height,uint red,float iso,float variance,
+                        float shot,float r,float b,float limit,int mode,const float *profile,bool wideStill){
     Calibration c{};
     c.transform=float3x3(v3(1,0,0),v3(0,1,0),v3(0,0,1));
     c.geometry.z=red;c.gains={r,1,b,1};c.limits={.78353f,.83354f,limit,1};c.optics.noise.z=iso;c.optics.noise.x=shot;c.optics.noise.y=variance;
+    c.geometry.w=wideStill ? 0x80000000u : 0u;
     c.optics.noise.w=mode>=3 ? 1.f : 0.f;
     if(profile) {
         for(int k=0;k<3;k++){
@@ -122,7 +123,7 @@ API void develop(float *src,float *dest,int width,int height,uint red,float iso,
             float shadow=mode==0?0.f:(1.f-iso)*shadowMatch(t,i,red,noise,limit);
             float match=red==3 && limit<.0075f && t[i]<c.limits.x*c.gains[ch] ? (profile ? profile[18] : 0.f) : 0.f;
             green[i]=ch==1u?measuredGreen(t,i,max(shadow,c.optics.noise.w),noise,limit,match):(mode==0?legacyGreenAt(t,i,iso,v):(red==3?wideGreen(t,i,iso,v,shadow,limit,noise,match):greenAt(t,i,iso,v)));
-            if(mode>0) green[i]=phaseGreen(t,i,ch,green[i],c,noise,widePhaseWeight(red,limit));
+            if(mode>0) green[i]=phaseGreen(t,i,ch,green[i],c,noise,widePhaseWeight(c));
         }
         for(int py=0;py<16;py++)for(int px=0;px<16;px++){
             int i=(py+5)*26+px+5;
@@ -133,6 +134,10 @@ API void develop(float *src,float *dest,int width,int height,uint red,float iso,
             for(int k=0;k<3;k++)dest[3*((y+py)*width+x+px)+k]=out[k];
         }
     }
+}
+API void develop(float *src,float *dest,int width,int height,uint red,float iso,float variance,
+                 float shot,float r,float b,float limit,int mode,const float *profile){
+    developForLens(src,dest,width,height,red,iso,variance,shot,r,b,limit,mode,profile,true);
 }
 API void process(float *src,float *dest,int width,int height,uint red,float iso,float variance,
                  float shot,float r,float b,float limit,int mode){

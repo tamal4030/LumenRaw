@@ -258,6 +258,7 @@ private struct Submission: @unchecked Sendable {
 // video slot, reused only after the completion handler returns the slot.
 private struct VideoStageTimes: @unchecked Sendable {
     let buffer: MTLCounterSampleBuffer
+    private var recorded: UInt8 = 0
 
     init?(_ device: MTLDevice) {
         guard device.supportsCounterSampling(.atStageBoundary),
@@ -271,15 +272,19 @@ private struct VideoStageTimes: @unchecked Sendable {
         buffer = samples
     }
 
-    func encoder(_ command: MTLCommandBuffer, _ start: Int) -> MTLComputeCommandEncoder? {
+    mutating func encoder(_ command: MTLCommandBuffer, _ start: Int) -> MTLComputeCommandEncoder? {
         let pass = MTLComputePassDescriptor()
         pass.sampleBufferAttachments[0].sampleBuffer = buffer
         pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = start
         pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = start+1
-        return command.makeComputeCommandEncoder(descriptor: pass)
+        guard let encoder = command.makeComputeCommandEncoder(descriptor: pass) else { return nil }
+        recorded |= 1 << (start / 2)
+        return encoder
     }
 
     func report(_ command: MTLCommandBuffer, checkpoint: Bool, first: Int, accepted: Int, total: Int) {
+        // An ordinary fallback encoder leaves this slot's previous samples intact.
+        guard recorded == (checkpoint ? 0b111 : 0b011) else { return }
         let n = checkpoint ? 6 : 4
         guard let data = try? buffer.resolveCounterRange(0..<n), data.count == n*8 else { return }
         let ticks = data.withUnsafeBytes { bytes in
@@ -921,6 +926,10 @@ final class MetalComputeEngine: @unchecked Sendable {
         }
         count += observations.count
         let elapsed = control.progress.elapsed
+#if LR_GPU_DIAGNOSTICS
+        // Capture the command's mask by value. The reusable slot keeps its zero mask.
+        let recordedTimes = activeTimes
+#endif
         inFlight.enter()
         cmd.addCompletedHandler { @Sendable [self, observations] command in
             // Core Video requires both texture views to live through GPU use.
@@ -958,7 +967,7 @@ final class MetalComputeEngine: @unchecked Sendable {
                 }
             }
 #if LR_GPU_DIAGNOSTICS
-            slot.timings?.report(command,checkpoint: checkpoint,first: first,accepted: accepted,total: observations.count)
+            recordedTimes?.report(command,checkpoint: checkpoint,first: first,accepted: accepted,total: observations.count)
 #endif
             // Checkpointed captures have a single GPU slot, released
             // only after this prefix (including rejection bits) is consumed.

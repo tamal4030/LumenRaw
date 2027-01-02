@@ -335,4 +335,14 @@ struct Calibration {
     let geometry: SIMD4<UInt32>
     let limits: SIMD4<Float>
     var optics = OpticalParams()
+
+    // Only demosaicBayer reads this bit. Keep the look index supplied to
+    // the tone pass and the shared 272-byte calibration layout unchanged.
+    func forDemosaic(wideStill: Bool) -> Self {
+        guard wideStill else { return self }
+        var flags = geometry
+        flags.w |= 1 << 31
+        return Self(black: black, reciprocalRange: reciprocalRange, gains: gains,
+                    transform: transform, geometry: flags, limits: limits, optics: optics)
+    }
 }
